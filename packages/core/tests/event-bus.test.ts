@@ -1,7 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import {
   EventBus,
+  type ApprovalMode,
+  type EffortLevel,
   type HarnessEvent,
+  type RewindScope,
   type SessionId,
   type ToolContext,
 } from "../src/index";
@@ -276,5 +279,57 @@ describe("EventBus", () => {
 
     expect(ctx.sessionId).toBe("session-1");
     expect(ctx.permissionCeiling).toBe("ask");
+  });
+
+  it("supports mode.changed, model.changed, checkpoint.created, and session.rewound events", () => {
+    const bus = new EventBus();
+    const captured: HarnessEvent[] = [];
+    bus.subscribe("*", (e) => {
+      captured.push(e);
+    });
+
+    const mode: ApprovalMode = "classifier_auto";
+    const effort: EffortLevel = "high";
+    const scope: RewindScope = "both";
+
+    bus.emit({
+      type: "mode.changed",
+      sessionId: "s-1",
+      mode,
+      previousMode: "manual",
+      reason: "user switch",
+      timestamp: 1,
+    });
+    bus.emit({
+      type: "model.changed",
+      sessionId: "s-1",
+      modelId: "claude-sonnet-4-6",
+      previousModelId: "claude-haiku-4-5",
+      effort,
+      timestamp: 2,
+    });
+    bus.emit({
+      type: "checkpoint.created",
+      sessionId: "s-1",
+      checkpointId: "cp-1",
+      entryId: "e-1",
+      postTurnCommitHash: "abc123",
+      timestamp: 3,
+    });
+    bus.emit({
+      type: "session.rewound",
+      sessionId: "s-1",
+      targetCheckpointId: "cp-1",
+      scope,
+      newHeadEntryId: "e-1",
+      timestamp: 4,
+    });
+
+    expect(captured.map((e) => e.type)).toEqual([
+      "mode.changed",
+      "model.changed",
+      "checkpoint.created",
+      "session.rewound",
+    ]);
   });
 });

@@ -41,6 +41,7 @@ export interface BuiltinToolsDeps {
   codeRunnerTimeoutMs?: number;
   codeRunnerAllowedTools?: readonly string[];
   canInvokeToolInCode?: CodeRunnerOptions["canInvokeTool"];
+  sandboxRunner?: CodeRunnerOptions["sandboxRunner"];
 }
 
 /**
@@ -74,6 +75,7 @@ export function createBuiltinTools(deps: BuiltinToolsDeps = {}): AnyTool[] {
       allowedTools: deps.codeRunnerAllowedTools,
       canInvokeTool: deps.canInvokeToolInCode,
       timeoutMs: deps.codeRunnerTimeoutMs,
+      sandboxRunner: deps.sandboxRunner,
     }),
   ];
 }

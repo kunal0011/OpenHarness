@@ -25,6 +25,19 @@ export type ChannelSource =
 /** Fail-closed permission evaluation outcome. */
 export type PermissionDecision = "allow" | "ask" | "deny";
 
+/** Session approval posture governing tool permission evaluation. */
+export type ApprovalMode =
+  | "manual"
+  | "agent_auto"
+  | "classifier_auto"
+  | "full_auto";
+
+/** Model reasoning effort level. */
+export type EffortLevel = "low" | "medium" | "high" | "max";
+
+/** Target scope for rewinding session state to a checkpoint. */
+export type RewindScope = "both" | "conversation" | "workspace";
+
 /** Token usage statistics reported at the end of a turn or model call. */
 export interface TokenUsage {
   inputTokens: number;
@@ -156,6 +169,38 @@ export type HarnessEvent =
       sessionId: SessionId;
       mode: "steer" | "followUp" | "collect";
       queueDepth: number;
+      timestamp: number;
+    }
+  | {
+      type: "mode.changed";
+      sessionId: SessionId;
+      mode: ApprovalMode;
+      previousMode?: ApprovalMode;
+      reason?: string;
+      timestamp: number;
+    }
+  | {
+      type: "model.changed";
+      sessionId: SessionId;
+      modelId: string;
+      previousModelId?: string;
+      effort?: EffortLevel;
+      timestamp: number;
+    }
+  | {
+      type: "checkpoint.created";
+      sessionId: SessionId;
+      checkpointId: string;
+      entryId: string;
+      postTurnCommitHash?: string;
+      timestamp: number;
+    }
+  | {
+      type: "session.rewound";
+      sessionId: SessionId;
+      targetCheckpointId: string;
+      scope: RewindScope;
+      newHeadEntryId: string | null;
       timestamp: number;
     }
   | {

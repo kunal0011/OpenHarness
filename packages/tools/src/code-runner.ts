@@ -10,6 +10,24 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 262_144;
 const MAX_UNIX_SOCKET_PATH_BYTES = 95;
 
+/** Optional sandboxed child process runner for {@link runCodeInChildProcess}. */
+export type CodeSandboxRunner = (
+  cmd: string[],
+  opts: {
+    cwd: string;
+    env?: Record<string, string>;
+    timeoutMs?: number;
+    abortSignal?: AbortSignal;
+  },
+) => Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  aborted: boolean;
+  durationMs: number;
+}>;
+
 /** Options for {@link runCodeInChildProcess}. */
 export interface CodeRunnerOptions {
   registry: ToolRegistry;
@@ -25,6 +43,8 @@ export interface CodeRunnerOptions {
   timeoutMs?: number;
   /** Maximum bytes captured per stdout/stderr stream. Defaults to `262_144`. */
   maxOutputBytes?: number;
+  /** Optional sandbox runner to execute the child Bun process inside a SandboxBackend. */
+  sandboxRunner?: CodeSandboxRunner;
 }
 
 /** Summary of a single tool invocation made over the UDS RPC bridge. */
@@ -521,41 +541,79 @@ export async function runCodeInChildProcess(
   });
 
   try {
-    proc = Bun.spawn([process.execPath, "run", entryPath], {
-      cwd: context.workspaceDir,
-      stdout: "pipe",
-      stderr: "pipe",
-      env: {
-        PATH: process.env.PATH ?? "",
-        HOME: process.env.HOME ?? "",
-        TMPDIR: process.env.TMPDIR ?? tmpdir(),
-        ...(process.env.BUN_INSTALL
-          ? { BUN_INSTALL: process.env.BUN_INSTALL }
-          : {}),
-        HARNESS_RPC_SOCKET: socketPath,
-        HARNESS_WORKSPACE_DIR: context.workspaceDir,
-        HARNESS_SESSION_ID: context.sessionId,
-        HARNESS_TURN_ID: context.turnId,
-      },
-    });
+    const cmd = [process.execPath, "run", entryPath];
+    const childEnv: Record<string, string> = {
+      PATH: process.env.PATH ?? "",
+      HOME: process.env.HOME ?? "",
+      TMPDIR: process.env.TMPDIR ?? tmpdir(),
+      ...(process.env.BUN_INSTALL
+        ? { BUN_INSTALL: process.env.BUN_INSTALL }
+        : {}),
+      HARNESS_RPC_SOCKET: socketPath,
+      HARNESS_WORKSPACE_DIR: context.workspaceDir,
+      HARNESS_SESSION_ID: context.sessionId,
+      HARNESS_TURN_ID: context.turnId,
+    };
 
-    timer = setTimeout(() => {
-      timedOut = true;
-      executionAbort.abort(new Error(`execute_code timed out after ${timeoutMs}ms`));
-      proc?.kill("SIGKILL");
-    }, timeoutMs);
+    let stdout = "";
+    let stderr = "";
+    let exitCode = -1;
+    let runnerDurationMs: number | undefined;
 
-    const [stdout, stderr, exitCode] = await Promise.all([
-      readBoundedStream(
-        proc.stdout as ReadableStream<Uint8Array> | null,
-        maxOutputBytes,
-      ),
-      readBoundedStream(
-        proc.stderr as ReadableStream<Uint8Array> | null,
-        maxOutputBytes,
-      ),
-      proc.exited,
-    ]);
+    if (options.sandboxRunner) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        executionAbort.abort(
+          new Error(`execute_code timed out after ${timeoutMs}ms`),
+        );
+      }, timeoutMs);
+
+      try {
+        const sandboxResult = await options.sandboxRunner(cmd, {
+          cwd: context.workspaceDir,
+          env: childEnv,
+          timeoutMs,
+          abortSignal: executionAbort.signal,
+        });
+        stdout = sandboxResult.stdout;
+        stderr = sandboxResult.stderr;
+        exitCode = sandboxResult.exitCode;
+        timedOut = timedOut || sandboxResult.timedOut;
+        aborted = aborted || sandboxResult.aborted;
+        runnerDurationMs = sandboxResult.durationMs;
+      } catch (err) {
+        if (!aborted && !timedOut) {
+          throw err;
+        }
+      }
+    } else {
+      proc = Bun.spawn(cmd, {
+        cwd: context.workspaceDir,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: childEnv,
+      });
+
+      timer = setTimeout(() => {
+        timedOut = true;
+        executionAbort.abort(
+          new Error(`execute_code timed out after ${timeoutMs}ms`),
+        );
+        proc?.kill("SIGKILL");
+      }, timeoutMs);
+
+      [stdout, stderr, exitCode] = await Promise.all([
+        readBoundedStream(
+          proc.stdout as ReadableStream<Uint8Array> | null,
+          maxOutputBytes,
+        ),
+        readBoundedStream(
+          proc.stderr as ReadableStream<Uint8Array> | null,
+          maxOutputBytes,
+        ),
+        proc.exited,
+      ]);
+    }
 
     const ok =
       !timedOut &&
@@ -583,7 +641,7 @@ export async function runCodeInChildProcess(
       error,
       timedOut,
       aborted,
-      durationMs: Date.now() - startedAt,
+      durationMs: runnerDurationMs ?? Date.now() - startedAt,
       toolCalls,
     };
   } finally {

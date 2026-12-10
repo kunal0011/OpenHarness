@@ -742,6 +742,81 @@ describe("Core Builtin Tools", () => {
       expect(rpcAborted).toBe(true);
     });
 
+    test("delegates execute_code execution to sandboxRunner when configured while preserving UDS RPC", async () => {
+      await writeFile(join(workspaceDir, "hello.txt"), "sandbox-world\n", "utf8");
+
+      const runnerCalls: Array<{
+        cmd: string[];
+        cwd: string;
+        env?: Record<string, string>;
+        timeoutMs?: number;
+      }> = [];
+
+      const tools = createBuiltinTools({
+        registry,
+        fileTime,
+        resultOffloader,
+        sandboxRunner: async (cmd, opts) => {
+          runnerCalls.push({
+            cmd,
+            cwd: opts.cwd,
+            env: opts.env,
+            timeoutMs: opts.timeoutMs,
+          });
+          const proc = Bun.spawn(cmd, {
+            cwd: opts.cwd,
+            env: opts.env,
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [stdout, stderr, exitCode] = await Promise.all([
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+            proc.exited,
+          ]);
+          return {
+            exitCode,
+            stdout,
+            stderr,
+            timedOut: false,
+            aborted: false,
+            durationMs: 7,
+          };
+        },
+      });
+      registry.registerAll(tools);
+      const executeCode = registry.get("execute_code")!;
+
+      const res = (await executeCode.execute(
+        {
+          code: `
+            const content = await tools.read({ path: "hello.txt" });
+            console.log("from-sandbox");
+            return content.lines[0].text;
+          `,
+          timeoutMs: 2500,
+        },
+        makeContext(workspaceDir),
+      )) as {
+        ok: boolean;
+        stdout: string;
+        returnValue: string;
+        durationMs: number;
+        toolCalls: Array<{ toolName: string; ok: boolean }>;
+      };
+
+      expect(runnerCalls).toHaveLength(1);
+      expect(runnerCalls[0]!.cmd[1]).toBe("run");
+      expect(runnerCalls[0]!.cwd).toBe(workspaceDir);
+      expect(runnerCalls[0]!.timeoutMs).toBe(2500);
+      expect(runnerCalls[0]!.env?.HARNESS_RPC_SOCKET).toBeString();
+      expect(res.ok).toBe(true);
+      expect(res.stdout.trim()).toBe("from-sandbox");
+      expect(res.returnValue).toBe("sandbox-world");
+      expect(res.toolCalls).toHaveLength(1);
+      expect(res.toolCalls[0]!.toolName).toBe("read");
+    });
+
     test("bash strips non-allowlisted host process.env secrets while honoring baseEnv and input.env", async () => {
       const secretKey = "HARNESS_TEST_SECRET_TOKEN";
       const prev = process.env[secretKey];

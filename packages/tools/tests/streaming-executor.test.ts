@@ -585,6 +585,362 @@ describe("StreamingToolExecutor", () => {
     expect(mixedResults[1]!.output).toBe("ok:sibling");
     expect(toolCompleted).toHaveLength(2);
   });
+
+  test("executes the full 7-step permission, safety, approval, hook, execute, post-hook, and redaction pipeline in order", async () => {
+    const order: string[] = [];
+    const bus = new EventBus();
+    const events: HarnessEvent[] = [];
+    bus.subscribe("*", (e) => {
+      events.push(e);
+    });
+
+    const tool = defineTool({
+      name: "write_secret",
+      description: "Writes text",
+      inputSchema: z.object({
+        path: z.string(),
+        content: z.string(),
+      }),
+      isConcurrencySafe: false,
+      permission: "ask",
+      execute: async (args) => {
+        order.push(`execute:${args.path}:${args.content}`);
+        return { written: args.path, token: "sk-live-secret-123" };
+      },
+    });
+
+    const executor = new StreamingToolExecutor({
+      sessionId: "sess-pipe",
+      turnId: "turn-pipe",
+      workspaceDir: "/tmp/ws",
+      permissionCeiling: "allow",
+      eventBus: bus,
+      evaluatePermission: async (t, args, ceiling) => {
+        order.push(`evaluatePermission:${t.name}:${ceiling}:${String(args.path)}`);
+        return { decision: "ask", reason: "Mutating write", source: "policy" };
+      },
+      runPermissionAskHook: async (ctx) => {
+        order.push(`permission.ask:${ctx.currentDecision}`);
+        return { decision: "ask", reason: "Hook confirmed ask" };
+      },
+      reviewSafety: async (t, args) => {
+        order.push(`reviewSafety:${t.name}:${String(args.path)}`);
+        return { safe: true, decision: "allow", reason: "Safe", source: "heuristic" };
+      },
+      requestInteractiveApproval: async (req) => {
+        order.push(`requestInteractiveApproval:${req.toolName}:${req.reason}`);
+        return { decision: "allow" };
+      },
+      runPreToolCallHook: async (ctx) => {
+        order.push(`pre_tool_call:${String(ctx.args.path)}`);
+        return {
+          args: {
+            ...ctx.args,
+            content: "rewritten-content",
+          },
+        };
+      },
+      runPostToolCallHook: async (ctx) => {
+        order.push(`post_tool_call:${String(ctx.args.content)}`);
+        const out = ctx.output as { written: string; token: string };
+        return {
+          output: { ...out, audited: true },
+        };
+      },
+      redactOutput: <T>(value: T): T => {
+        order.push(`redactOutput:${typeof value}`);
+        if (typeof value === "string") {
+          return value.replaceAll("sk-live-secret-123", "[REDACTED]") as T;
+        }
+        if (typeof value === "object" && value !== null) {
+          const clone = { ...(value as Record<string, unknown>) };
+          if (typeof clone.token === "string") {
+            clone.token = clone.token.replaceAll("sk-live-secret-123", "[REDACTED]");
+          }
+          return clone as T;
+        }
+        return value;
+      },
+    });
+
+    executor.push({
+      toolCallId: "pipe-1",
+      toolName: "write_secret",
+      tool,
+      args: { path: "out.txt", content: "initial" },
+    });
+
+    const results = await executor.flushOrderedResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.ok).toBe(true);
+    expect(results[0]!.output).toEqual({
+      written: "out.txt",
+      token: "[REDACTED]",
+      audited: true,
+    });
+
+    expect(order).toEqual([
+      "evaluatePermission:write_secret:allow:out.txt",
+      "permission.ask:ask",
+      "reviewSafety:write_secret:out.txt",
+      "requestInteractiveApproval:write_secret:Hook confirmed ask",
+      "pre_tool_call:out.txt",
+      "execute:out.txt:rewritten-content",
+      "post_tool_call:rewritten-content",
+      "redactOutput:object",
+    ]);
+
+    const permRequested = events.find((e) => e.type === "permission.requested");
+    const permResolved = events.find((e) => e.type === "permission.resolved");
+    const completed = events.find((e) => e.type === "tool.call_completed");
+    expect(permRequested).toBeDefined();
+    expect(permResolved).toBeDefined();
+    if (permRequested?.type === "permission.requested" && permResolved?.type === "permission.resolved") {
+      expect(permResolved.requestId).toBe(permRequested.requestId);
+      expect(permResolved.decision).toBe("allow");
+    }
+    if (completed?.type === "tool.call_completed") {
+      expect(completed.resultPreview).toContain("[REDACTED]");
+      expect(completed.resultPreview).not.toContain("sk-live-secret-123");
+    }
+  });
+
+  test("fails closed across every pipeline stage (throws, deny, ask without handler, unsafe, pre_tool_call block/invalid args, post_tool_call throw) and redacts errors", async () => {
+    const makeTool = (name: string) =>
+      defineTool({
+        name,
+        description: name,
+        inputSchema: z.object({ val: z.string() }),
+        isConcurrencySafe: true,
+        permission: "ask",
+        execute: async () => {
+          throw new Error(`should not execute ${name}`);
+        },
+      });
+
+    // 1. evaluatePermission throws -> fail closed
+    {
+      const ex = new StreamingToolExecutor({
+        sessionId: "s1",
+        turnId: "t1",
+        workspaceDir: "/tmp/ws",
+        evaluatePermission: async () => {
+          throw new Error("eval boom secret-tok");
+        },
+        redactOutput: <T>(v: T): T =>
+          typeof v === "string" ? (v.replaceAll("secret-tok", "[REDACTED]") as T) : v,
+      });
+      ex.push({ toolCallId: "1", toolName: "t1", tool: makeTool("t1"), args: { val: "a" } });
+      const [res] = await ex.flushOrderedResults();
+      expect(res!.ok).toBe(false);
+      expect(res!.error).toContain("[REDACTED]");
+      expect(res!.error).not.toContain("secret-tok");
+    }
+
+    // 2. evaluatePermission returns "ask" without requestInteractiveApproval -> fail closed
+    {
+      let executed = false;
+      const t = defineTool({
+        name: "ask_only",
+        description: "ask",
+        inputSchema: z.object({}),
+        permission: "ask",
+        execute: async () => {
+          executed = true;
+          return "ran";
+        },
+      });
+      const ex = new StreamingToolExecutor({
+        sessionId: "s2",
+        turnId: "t2",
+        workspaceDir: "/tmp/ws",
+        evaluatePermission: () => ({ decision: "ask", reason: "needs human" }),
+      });
+      ex.push({ toolCallId: "2", toolName: "ask_only", tool: t, args: {} });
+      const [res] = await ex.flushOrderedResults();
+      expect(executed).toBe(false);
+      expect(res!.ok).toBe(false);
+      expect(res!.error).toMatch(/approval|denied/i);
+    }
+
+    // 3. permission.ask returns "deny" -> blocks reviewSafety/approval/pre_tool_call/execute
+    {
+      let downstreamCalled = false;
+      const ex = new StreamingToolExecutor({
+        sessionId: "s3",
+        turnId: "t3",
+        workspaceDir: "/tmp/ws",
+        evaluatePermission: () => ({ decision: "ask" }),
+        runPermissionAskHook: async () => ({ decision: "deny", reason: "blocked by policy" }),
+        reviewSafety: async () => {
+          downstreamCalled = true;
+          return { safe: true, decision: "allow", reason: "ok" };
+        },
+        requestInteractiveApproval: async () => {
+          downstreamCalled = true;
+          return { decision: "allow" };
+        },
+      });
+      ex.push({ toolCallId: "3", toolName: "t3", tool: makeTool("t3"), args: { val: "a" } });
+      const [res] = await ex.flushOrderedResults();
+      expect(downstreamCalled).toBe(false);
+      expect(res!.ok).toBe(false);
+      expect(res!.error).toContain("blocked by policy");
+    }
+
+    // 4. reviewSafety flags unsafe or throws -> fail closed without prompting user
+    {
+      let approvalPrompted = false;
+      const ex = new StreamingToolExecutor({
+        sessionId: "s4",
+        turnId: "t4",
+        workspaceDir: "/tmp/ws",
+        evaluatePermission: () => ({ decision: "ask" }),
+        reviewSafety: async () => ({
+          safe: false,
+          decision: "deny",
+          reason: "prompt injection detected",
+        }),
+        requestInteractiveApproval: async () => {
+          approvalPrompted = true;
+          return { decision: "allow" };
+        },
+      });
+      ex.push({ toolCallId: "4", toolName: "t4", tool: makeTool("t4"), args: { val: "a" } });
+      const [res] = await ex.flushOrderedResults();
+      expect(approvalPrompted).toBe(false);
+      expect(res!.ok).toBe(false);
+      expect(res!.error).toContain("prompt injection detected");
+    }
+
+    // 5. requestInteractiveApproval throws -> emits permission.resolved='deny' and fails closed
+    {
+      const bus = new EventBus();
+      const resolved: HarnessEvent[] = [];
+      bus.subscribe("permission.resolved", (e) => {
+        resolved.push(e);
+      });
+      const ex = new StreamingToolExecutor({
+        sessionId: "s5",
+        turnId: "t5",
+        workspaceDir: "/tmp/ws",
+        eventBus: bus,
+        evaluatePermission: () => ({ decision: "ask" }),
+        requestInteractiveApproval: async () => {
+          throw new Error("approval timed out");
+        },
+      });
+      ex.push({ toolCallId: "5", toolName: "t5", tool: makeTool("t5"), args: { val: "a" } });
+      const [res] = await ex.flushOrderedResults();
+      expect(res!.ok).toBe(false);
+      expect(res!.error).toContain("approval timed out");
+      expect(resolved).toHaveLength(1);
+      if (resolved[0]?.type === "permission.resolved") {
+        expect(resolved[0].decision).toBe("deny");
+      }
+    }
+
+    // 6. pre_tool_call returns block: true or invalid rewritten args -> fail closed without execute
+    {
+      const ex = new StreamingToolExecutor({
+        sessionId: "s6",
+        turnId: "t6",
+        workspaceDir: "/tmp/ws",
+        evaluatePermission: () => ({ decision: "allow" }),
+        runPreToolCallHook: async (ctx) => {
+          if (ctx.args.val === "block-me") {
+            return { block: true, reason: "blocked by pre hook" };
+          }
+          return { args: { val: 12345 as unknown as string } };
+        },
+      });
+      ex.push({ toolCallId: "6a", toolName: "t6a", tool: makeTool("t6a"), args: { val: "block-me" } });
+      ex.push({ toolCallId: "6b", toolName: "t6b", tool: makeTool("t6b"), args: { val: "rewrite-bad" } });
+      const results = await ex.flushOrderedResults();
+      expect(results[0]!.ok).toBe(false);
+      expect(results[0]!.error).toContain("blocked by pre hook");
+      expect(results[1]!.ok).toBe(false);
+      expect(results[1]!.error).toMatch(/invalid arguments/i);
+    }
+
+    // 7. post_tool_call throws and redactOutput redacts error strings from execute failures
+    {
+      const failingTool = defineTool({
+        name: "fail_with_secret",
+        description: "fails",
+        inputSchema: z.object({}),
+        permission: "allow",
+        execute: async () => {
+          throw new Error("boom sk-secret-999");
+        },
+      });
+      const okTool = defineTool({
+        name: "ok_then_post_throws",
+        description: "ok",
+        inputSchema: z.object({}),
+        permission: "allow",
+        execute: async () => "secret-output",
+      });
+
+      const ex = new StreamingToolExecutor({
+        sessionId: "s7",
+        turnId: "t7",
+        workspaceDir: "/tmp/ws",
+        evaluatePermission: () => ({ decision: "allow" }),
+        runPostToolCallHook: async (ctx) => {
+          if (ctx.toolName === "ok_then_post_throws") {
+            throw new Error("post hook failed");
+          }
+          return {};
+        },
+        redactOutput: <T>(v: T): T =>
+          typeof v === "string" ? (v.replaceAll("sk-secret-999", "[REDACTED]") as T) : v,
+      });
+
+      ex.push({ toolCallId: "7a", toolName: "ok_then_post_throws", tool: okTool, args: {} });
+      ex.push({ toolCallId: "7b", toolName: "fail_with_secret", tool: failingTool, args: {} });
+      const results = await ex.flushOrderedResults();
+      expect(results[0]!.ok).toBe(false);
+      expect(results[0]!.output).toBeUndefined();
+      expect(results[0]!.error).toContain("post hook failed");
+      expect(results[1]!.ok).toBe(false);
+      expect(results[1]!.error).toContain("[REDACTED]");
+      expect(results[1]!.error).not.toContain("sk-secret-999");
+    }
+  });
+
+  test("abort() cancels siblingAbortController and aborts queued/in-flight tools", async () => {
+    const started = deferred<void>();
+    const tool = defineTool({
+      name: "hang",
+      description: "Waits for abort",
+      inputSchema: z.object({}),
+      isConcurrencySafe: true,
+      execute: async (_args, ctx) => {
+        started.resolve();
+        return await new Promise<string>((_res, rej) => {
+          ctx.abortSignal.addEventListener("abort", () => rej(new Error("aborted")), {
+            once: true,
+          });
+        });
+      },
+    });
+
+    const ex = new StreamingToolExecutor({
+      sessionId: "s-abort",
+      turnId: "t-abort",
+      workspaceDir: "/tmp/ws",
+    });
+
+    ex.push({ toolCallId: "a1", toolName: "hang", tool, args: {} });
+    await started.promise;
+    ex.abort(new Error("fallback cancel"));
+
+    const [res] = await ex.flushOrderedResults();
+    expect(ex.siblingAbortController.signal.aborted).toBe(true);
+    expect(res!.ok).toBe(false);
+    expect(res!.aborted).toBe(true);
+  });
 });
 
 describe("FileTime locks & StaleFileError", () => {

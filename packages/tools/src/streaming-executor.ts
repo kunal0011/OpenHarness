@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   EventBus,
   HarnessEvent,
@@ -11,6 +12,23 @@ import type { AnyTool, InterruptBehavior, ToolRegistry } from "./tool";
 
 const DEFAULT_MAX_CONCURRENCY = 10;
 const PREVIEW_LIMIT = 200;
+
+const DECISION_RANK: Record<PermissionDecision, number> = {
+  deny: 0,
+  ask: 1,
+  allow: 2,
+};
+
+function clampPermission(
+  decision: PermissionDecision,
+  ceiling: PermissionDecision,
+): PermissionDecision {
+  return DECISION_RANK[decision] <= DECISION_RANK[ceiling] ? decision : ceiling;
+}
+
+function isPermissionDecision(value: unknown): value is PermissionDecision {
+  return value === "allow" || value === "ask" || value === "deny";
+}
 
 /** Error reason passed to `siblingAbortController.abort()` when a sibling tool fails fatally. */
 export class SiblingAbortError extends Error {
@@ -71,6 +89,76 @@ export interface StreamingToolExecutorOptions {
   parentSessionId?: SessionId;
   eventBus?: EventBus;
   emit?: (event: HarnessEvent) => void;
+  evaluatePermission?: (
+    tool: AnyTool,
+    args: Record<string, unknown>,
+    ceiling: PermissionDecision,
+  ) =>
+    | Promise<{ decision: PermissionDecision; reason?: string; source?: string }>
+    | { decision: PermissionDecision; reason?: string; source?: string };
+  runPermissionAskHook?: (ctx: {
+    sessionId: SessionId;
+    toolName: string;
+    args: Record<string, unknown>;
+    currentDecision: PermissionDecision;
+  }) =>
+    | Promise<{ decision?: PermissionDecision; reason?: string } | void>
+    | { decision?: PermissionDecision; reason?: string }
+    | void;
+  reviewSafety?: (
+    tool: AnyTool,
+    args: Record<string, unknown>,
+  ) =>
+    | Promise<{
+        safe: boolean;
+        decision: "allow" | "deny";
+        reason: string;
+        source?: string;
+      }>
+    | {
+        safe: boolean;
+        decision: "allow" | "deny";
+        reason: string;
+        source?: string;
+      };
+  requestInteractiveApproval?: (req: {
+    sessionId: SessionId;
+    turnId: TurnId;
+    toolCallId: ToolCallId;
+    toolName: string;
+    args: Record<string, unknown>;
+    reason?: string;
+    abortSignal: AbortSignal;
+  }) =>
+    | Promise<{ decision: PermissionDecision; reason?: string }>
+    | { decision: PermissionDecision; reason?: string };
+  runPreToolCallHook?: (ctx: {
+    sessionId: SessionId;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) =>
+    | Promise<{
+        block?: boolean;
+        reason?: string;
+        args?: Record<string, unknown>;
+      } | void>
+    | {
+        block?: boolean;
+        reason?: string;
+        args?: Record<string, unknown>;
+      }
+    | void;
+  runPostToolCallHook?: (ctx: {
+    sessionId: SessionId;
+    toolName: string;
+    args: Record<string, unknown>;
+    output?: unknown;
+    error?: string;
+  }) =>
+    | Promise<{ output?: unknown; error?: string } | void>
+    | { output?: unknown; error?: string }
+    | void;
+  redactOutput?: <T>(value: T) => T;
 }
 
 type EntryStatus = "queued" | "running" | "completed";
@@ -171,6 +259,13 @@ export class StreamingToolExecutor {
   private readonly parentSessionId?: SessionId;
   private readonly eventBus?: EventBus;
   private readonly externalEmit?: (event: HarnessEvent) => void;
+  private readonly evaluatePermission?: StreamingToolExecutorOptions["evaluatePermission"];
+  private readonly runPermissionAskHook?: StreamingToolExecutorOptions["runPermissionAskHook"];
+  private readonly reviewSafety?: StreamingToolExecutorOptions["reviewSafety"];
+  private readonly requestInteractiveApproval?: StreamingToolExecutorOptions["requestInteractiveApproval"];
+  private readonly runPreToolCallHook?: StreamingToolExecutorOptions["runPreToolCallHook"];
+  private readonly runPostToolCallHook?: StreamingToolExecutorOptions["runPostToolCallHook"];
+  private readonly redactOutput?: StreamingToolExecutorOptions["redactOutput"];
 
   private readonly queue: TrackedTool[] = [];
 
@@ -189,6 +284,13 @@ export class StreamingToolExecutor {
     this.parentSessionId = options.parentSessionId;
     this.eventBus = options.eventBus;
     this.externalEmit = options.emit;
+    this.evaluatePermission = options.evaluatePermission;
+    this.runPermissionAskHook = options.runPermissionAskHook;
+    this.reviewSafety = options.reviewSafety;
+    this.requestInteractiveApproval = options.requestInteractiveApproval;
+    this.runPreToolCallHook = options.runPreToolCallHook;
+    this.runPostToolCallHook = options.runPostToolCallHook;
+    this.redactOutput = options.redactOutput;
   }
 
   get pendingCount(): number {
@@ -381,60 +483,101 @@ export class StreamingToolExecutor {
     const startedAt = Date.now();
 
     if (entry.abortController.signal.aborted) {
-      const error = formatError(
-        entry.abortController.signal.reason ?? "Tool execution aborted",
+      this.failEntry(
+        entry,
+        formatError(entry.abortController.signal.reason ?? "Tool execution aborted"),
+        0,
+        true,
       );
-      entry.result = {
-        toolCallId: entry.toolCallId,
-        toolName: entry.toolName,
-        ok: false,
-        aborted: true,
-        error,
-        durationMs: 0,
-      };
-      this.emitCompleted(entry, entry.result);
       return;
     }
 
     if (entry.validationError !== undefined || !entry.tool) {
-      const error = entry.validationError ?? `Unknown tool "${entry.toolName}"`;
-      entry.result = {
-        toolCallId: entry.toolCallId,
-        toolName: entry.toolName,
-        ok: false,
-        aborted: false,
-        error,
-        durationMs: 0,
-      };
-      this.emitCompleted(entry, entry.result);
+      this.failEntry(
+        entry,
+        entry.validationError ?? `Unknown tool "${entry.toolName}"`,
+        0,
+      );
       return;
     }
 
-    if (this.permissionCeiling === "deny" || entry.tool.permission === "deny") {
-      const error =
-        this.permissionCeiling === "deny"
-          ? `Permission denied for tool "${entry.toolName}": session permission ceiling is "deny"`
-          : `Permission denied for tool "${entry.toolName}": tool permission is "deny"`;
-      entry.result = {
-        toolCallId: entry.toolCallId,
-        toolName: entry.toolName,
-        ok: false,
-        aborted: false,
-        error,
-        durationMs: 0,
-      };
-      this.emitCompleted(entry, entry.result);
+    let typedArgs: unknown = entry.parsedArgs;
+    let effectiveArgs = normalizeArgsRecord(entry.parsedArgs);
+
+    const auth = await this.authorizeEntry(entry, effectiveArgs);
+    if (!auth.allowed) {
+      this.failEntry(entry, auth.reason, 0, Boolean(auth.aborted));
       return;
     }
 
+    if (entry.abortController.signal.aborted) {
+      this.failEntry(
+        entry,
+        formatError(entry.abortController.signal.reason ?? "Tool execution aborted"),
+        0,
+        true,
+      );
+      return;
+    }
+
+    // Step 5: pre_tool_call hook (block or rewrite + revalidate args)
+    if (this.runPreToolCallHook) {
+      try {
+        const preRes = await this.runPreToolCallHook({
+          sessionId: this.sessionId,
+          toolName: entry.toolName,
+          args: effectiveArgs,
+        });
+        if (preRes?.block) {
+          this.failEntry(
+            entry,
+            preRes.reason ?? `Tool "${entry.toolName}" blocked by pre_tool_call hook`,
+            0,
+          );
+          return;
+        }
+        if (preRes?.args !== undefined) {
+          const revalidated = entry.tool.inputSchema.safeParse(preRes.args);
+          if (!revalidated.success) {
+            this.failEntry(
+              entry,
+              `Invalid arguments from pre_tool_call hook for tool "${entry.toolName}": ${revalidated.error.message}`,
+              0,
+            );
+            return;
+          }
+          typedArgs = revalidated.data;
+          effectiveArgs = normalizeArgsRecord(revalidated.data);
+        }
+      } catch (err) {
+        this.failEntry(
+          entry,
+          `pre_tool_call hook failed for tool "${entry.toolName}": ${formatError(err)}`,
+          0,
+        );
+        return;
+      }
+    }
+
+    if (entry.abortController.signal.aborted) {
+      this.failEntry(
+        entry,
+        formatError(entry.abortController.signal.reason ?? "Tool execution aborted"),
+        0,
+        true,
+      );
+      return;
+    }
+
+    // Step 6: Execute tool
     this.emitEvent({
       type: "tool.call_started",
       sessionId: this.sessionId,
       turnId: this.turnId,
       toolCallId: entry.toolCallId,
       toolName: entry.toolName,
-      args: normalizeArgsRecord(entry.rawArgs),
-      timestamp: startedAt,
+      args: effectiveArgs,
+      timestamp: Date.now(),
     });
 
     const context: ToolContext = {
@@ -450,7 +593,7 @@ export class StreamingToolExecutor {
     };
 
     try {
-      const output = await entry.tool.execute(entry.parsedArgs, context);
+      const output = await entry.tool.execute(typedArgs, context);
       const durationMs = Date.now() - startedAt;
 
       if (entry.abortController.signal.aborted) {
@@ -516,6 +659,279 @@ export class StreamingToolExecutor {
       };
     }
 
+    // Step 7: post_tool_call hook + redactOutput
+    if (!entry.result.aborted && this.runPostToolCallHook) {
+      try {
+        const postRes = await this.runPostToolCallHook({
+          sessionId: this.sessionId,
+          toolName: entry.toolName,
+          args: effectiveArgs,
+          output: entry.result.output,
+          error: entry.result.error,
+        });
+        if (postRes) {
+          if (postRes.output !== undefined) {
+            entry.result.output = postRes.output;
+          }
+          if (postRes.error !== undefined) {
+            entry.result.error = postRes.error;
+            entry.result.ok = false;
+          }
+        }
+      } catch (err) {
+        entry.result = {
+          ...entry.result,
+          ok: false,
+          output: undefined,
+          error: `post_tool_call hook failed for tool "${entry.toolName}": ${formatError(err)}`,
+        };
+      }
+    }
+
+    entry.result = this.applyRedaction(entry.result);
+    this.emitCompleted(entry, entry.result);
+  }
+
+  private async authorizeEntry(
+    entry: TrackedTool,
+    args: Record<string, unknown>,
+  ): Promise<{ allowed: true } | { allowed: false; aborted?: boolean; reason: string }> {
+    const tool = entry.tool!;
+
+    // Step 1: Hard ceiling/tool "deny" guard + evaluatePermission
+    if (this.permissionCeiling === "deny" || tool.permission === "deny") {
+      return {
+        allowed: false,
+        reason:
+          this.permissionCeiling === "deny"
+            ? `Permission denied for tool "${entry.toolName}": session permission ceiling is "deny"`
+            : `Permission denied for tool "${entry.toolName}": tool permission is "deny"`,
+      };
+    }
+
+    let decision: PermissionDecision;
+    let reason: string | undefined;
+
+    if (this.evaluatePermission) {
+      try {
+        const evalRes = await this.evaluatePermission(
+          tool,
+          args,
+          this.permissionCeiling,
+        );
+        if (!evalRes || !isPermissionDecision(evalRes.decision)) {
+          return {
+            allowed: false,
+            reason: `Permission denied for tool "${entry.toolName}": invalid permission decision`,
+          };
+        }
+        decision = evalRes.decision;
+        reason = evalRes.reason;
+      } catch (err) {
+        return {
+          allowed: false,
+          reason: `Permission denied for tool "${entry.toolName}": ${formatError(err)}`,
+        };
+      }
+    } else {
+      decision = clampPermission(tool.permission, this.permissionCeiling);
+    }
+
+    if (decision === "deny") {
+      return {
+        allowed: false,
+        reason: reason ?? `Permission denied for tool "${entry.toolName}"`,
+      };
+    }
+
+    // Step 2: permission.ask hook (monotonic "deny"; fail closed on throw)
+    if (this.runPermissionAskHook) {
+      try {
+        const hookRes = await this.runPermissionAskHook({
+          sessionId: this.sessionId,
+          toolName: entry.toolName,
+          args,
+          currentDecision: decision,
+        });
+        if (hookRes?.reason !== undefined) {
+          reason = hookRes.reason;
+        }
+        if (hookRes?.decision !== undefined) {
+          if (!isPermissionDecision(hookRes.decision)) {
+            return {
+              allowed: false,
+              reason: `Permission denied for tool "${entry.toolName}": invalid permission.ask hook decision`,
+            };
+          }
+          decision = hookRes.decision === "deny" ? "deny" : hookRes.decision;
+        }
+      } catch (err) {
+        return {
+          allowed: false,
+          reason: `Permission denied for tool "${entry.toolName}": permission.ask hook failed (${formatError(err)})`,
+        };
+      }
+    }
+
+    if (decision === "deny") {
+      return {
+        allowed: false,
+        reason: reason ?? `Permission denied for tool "${entry.toolName}"`,
+      };
+    }
+
+    // Step 3: Secondary safety review when decision is "ask"
+    if (decision === "ask" && this.reviewSafety) {
+      try {
+        const safety = await this.reviewSafety(tool, args);
+        if (!safety || !safety.safe || safety.decision === "deny") {
+          return {
+            allowed: false,
+            reason:
+              safety?.reason ??
+              `Safety review blocked tool "${entry.toolName}"`,
+          };
+        }
+      } catch (err) {
+        return {
+          allowed: false,
+          reason: `Safety review failed for tool "${entry.toolName}": ${formatError(err)}`,
+        };
+      }
+    }
+
+    // Step 4: Interactive approval when decision is "ask"
+    if (decision === "ask") {
+      if (this.requestInteractiveApproval) {
+        const requestId = randomUUID();
+        this.emitEvent({
+          type: "permission.requested",
+          sessionId: this.sessionId,
+          turnId: this.turnId,
+          requestId,
+          toolName: entry.toolName,
+          args,
+          reason,
+          timestamp: Date.now(),
+        });
+
+        try {
+          const approval = await this.requestInteractiveApproval({
+            sessionId: this.sessionId,
+            turnId: this.turnId,
+            toolCallId: entry.toolCallId,
+            toolName: entry.toolName,
+            args,
+            reason,
+            abortSignal: entry.abortController.signal,
+          });
+
+          if (entry.abortController.signal.aborted) {
+            this.emitPermissionResolved(requestId, "deny");
+            return {
+              allowed: false,
+              aborted: true,
+              reason: formatError(
+                entry.abortController.signal.reason ?? "Tool execution aborted",
+              ),
+            };
+          }
+
+          if (approval?.decision === "allow") {
+            this.emitPermissionResolved(requestId, "allow");
+            decision = "allow";
+          } else {
+            this.emitPermissionResolved(requestId, "deny");
+            return {
+              allowed: false,
+              reason:
+                approval?.reason ??
+                reason ??
+                `Permission denied for tool "${entry.toolName}"`,
+            };
+          }
+        } catch (err) {
+          this.emitPermissionResolved(requestId, "deny");
+          if (entry.abortController.signal.aborted) {
+            return {
+              allowed: false,
+              aborted: true,
+              reason: formatError(
+                entry.abortController.signal.reason ?? "Tool execution aborted",
+              ),
+            };
+          }
+          return {
+            allowed: false,
+            reason: `Interactive approval failed for tool "${entry.toolName}": ${formatError(err)}`,
+          };
+        }
+      } else if (this.evaluatePermission !== undefined) {
+        return {
+          allowed: false,
+          reason: `Permission denied for tool "${entry.toolName}": approval required ("ask") without interactive approval handler${reason ? ` (${reason})` : ""}`,
+        };
+      }
+    }
+
+    return { allowed: true };
+  }
+
+  private emitPermissionResolved(
+    requestId: string,
+    decision: PermissionDecision,
+  ): void {
+    this.emitEvent({
+      type: "permission.resolved",
+      sessionId: this.sessionId,
+      turnId: this.turnId,
+      requestId,
+      decision,
+      timestamp: Date.now(),
+    });
+  }
+
+  private applyRedaction(result: ToolExecutionResult): ToolExecutionResult {
+    if (!this.redactOutput) {
+      return result;
+    }
+    try {
+      return {
+        ...result,
+        output:
+          result.output !== undefined
+            ? this.redactOutput(result.output)
+            : undefined,
+        error:
+          result.error !== undefined
+            ? this.redactOutput(result.error)
+            : undefined,
+      };
+    } catch {
+      return {
+        ...result,
+        ok: false,
+        output: undefined,
+        error: "Output redaction failed",
+      };
+    }
+  }
+
+  private failEntry(
+    entry: TrackedTool,
+    error: string,
+    startedAt: number,
+    aborted = false,
+  ): void {
+    const rawResult: ToolExecutionResult = {
+      toolCallId: entry.toolCallId,
+      toolName: entry.toolName,
+      ok: false,
+      aborted,
+      error,
+      durationMs: startedAt === 0 ? 0 : Date.now() - startedAt,
+    };
+    entry.result = this.applyRedaction(rawResult);
     this.emitCompleted(entry, entry.result);
   }
 

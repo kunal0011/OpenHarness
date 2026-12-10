@@ -18,6 +18,7 @@ export interface CreateExecuteCodeToolOptions {
   canInvokeTool?: CodeRunnerOptions["canInvokeTool"];
   timeoutMs?: number;
   maxOutputBytes?: number;
+  sandboxRunner?: CodeRunnerOptions["sandboxRunner"];
 }
 
 function intersectAllowlists(
@@ -58,6 +59,7 @@ export function createExecuteCodeTool(options: CreateExecuteCodeToolOptions) {
         canInvokeTool: options.canInvokeTool,
         timeoutMs: input.timeoutMs ?? options.timeoutMs,
         maxOutputBytes: options.maxOutputBytes,
+        sandboxRunner: options.sandboxRunner,
       });
     },
   });
