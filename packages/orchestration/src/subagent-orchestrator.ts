@@ -1,0 +1,723 @@
+import type {
+  AgentEngine,
+  EventBus,
+  LaneScheduler,
+  PermissionDecision,
+  SessionId,
+  TokenUsage,
+} from "@harness/core";
+import {
+  clampPermission,
+  type PermissionEngine,
+  type PermissionToolTarget,
+} from "@harness/sandbox";
+
+export type SubagentStatus = "running" | "completed" | "failed" | "cancelled";
+
+/** Error thrown when spawning a subagent would exceed `maxDepth`. */
+export class SubagentDepthError extends Error {
+  readonly depth: number;
+  readonly maxDepth: number;
+
+  constructor(depth: number, maxDepth: number) {
+    super(
+      `Subagent depth ${depth} exceeds maximum allowed depth (${maxDepth})`,
+    );
+    this.name = "SubagentDepthError";
+    this.depth = depth;
+    this.maxDepth = maxDepth;
+  }
+}
+
+/** Error thrown when a parent session exceeds `maxConcurrentChildren`. */
+export class SubagentConcurrencyError extends Error {
+  readonly parentSessionId: SessionId;
+  readonly activeCount: number;
+  readonly maxConcurrentChildren: number;
+
+  constructor(
+    parentSessionId: SessionId,
+    activeCount: number,
+    maxConcurrentChildren: number,
+  ) {
+    super(
+      `Parent session "${parentSessionId}" reached maxConcurrentChildren (${activeCount}/${maxConcurrentChildren})`,
+    );
+    this.name = "SubagentConcurrencyError";
+    this.parentSessionId = parentSessionId;
+    this.activeCount = activeCount;
+    this.maxConcurrentChildren = maxConcurrentChildren;
+  }
+}
+
+/** Error thrown when a shared step budget has been exhausted. */
+export class StepBudgetExceededError extends Error {
+  readonly used: number;
+  readonly maxSteps: number;
+
+  constructor(used: number, maxSteps: number) {
+    super(`Shared step budget exhausted (${used}/${maxSteps} steps used)`);
+    this.name = "StepBudgetExceededError";
+    this.used = used;
+    this.maxSteps = maxSteps;
+  }
+}
+
+/** Shared step budget enforced across a parent session and its descendant subagents. */
+export class StepBudget {
+  readonly maxSteps: number;
+  private _used = 0;
+
+  constructor(maxSteps: number) {
+    if (
+      maxSteps !== Number.POSITIVE_INFINITY &&
+      (!Number.isFinite(maxSteps) || !Number.isInteger(maxSteps) || maxSteps < 1)
+    ) {
+      throw new RangeError(
+        `StepBudget maxSteps must be a positive integer or Infinity, got ${maxSteps}`,
+      );
+    }
+    this.maxSteps = maxSteps;
+  }
+
+  get used(): number {
+    return this._used;
+  }
+
+  get remaining(): number {
+    if (this.maxSteps === Number.POSITIVE_INFINITY) {
+      return Number.POSITIVE_INFINITY;
+    }
+    return Math.max(0, this.maxSteps - this._used);
+  }
+
+  canConsume(steps = 1): boolean {
+    return this.remaining >= steps;
+  }
+
+  assertAvailable(minSteps = 1): void {
+    if (!this.canConsume(minSteps)) {
+      throw new StepBudgetExceededError(this._used, this.maxSteps);
+    }
+  }
+
+  consume(steps: number): void {
+    if (!Number.isFinite(steps) || steps <= 0) {
+      return;
+    }
+    this._used += Math.floor(steps);
+  }
+}
+
+export interface SpawnSubagentRequest {
+  parentSessionId: SessionId;
+  role: string;
+  prompt: string;
+  childSessionId?: SessionId;
+  workspaceDir?: string;
+  parentDepth?: number;
+  /** Parent's granted permission ceiling. Child can never escalate above this. */
+  parentPermissionCeiling?: PermissionDecision;
+  /** Requested ceiling for the child (always clamped to `parentPermissionCeiling`). */
+  permissionCeiling?: PermissionDecision;
+  maxSteps?: number;
+  abortSignal?: AbortSignal;
+  eventBus?: EventBus;
+}
+
+export interface SubagentResult {
+  taskId: string;
+  childSessionId: SessionId;
+  parentSessionId: SessionId;
+  role: string;
+  status: Exclude<SubagentStatus, "running">;
+  ok: boolean;
+  summary: string;
+  text: string;
+  steps: number;
+  usage: TokenUsage;
+  depth: number;
+  permissionCeiling: PermissionDecision;
+  durationMs: number;
+  error?: string;
+  steeredInstructions: string[];
+}
+
+export interface SubagentTaskSnapshot {
+  taskId: string;
+  childSessionId: SessionId;
+  parentSessionId: SessionId;
+  role: string;
+  depth: number;
+  permissionCeiling: PermissionDecision;
+  status: SubagentStatus;
+  createdAt: number;
+  completedAt?: number;
+}
+
+export interface SubagentHandle extends SubagentTaskSnapshot {
+  readonly done: Promise<SubagentResult>;
+}
+
+export interface ParsedTaskNotification {
+  taskId: string;
+  childSessionId: string;
+  role: string;
+  status: Exclude<SubagentStatus, "running">;
+  summary: string;
+}
+
+export type TaskNotificationHandler = (
+  parentSessionId: SessionId,
+  notification: string,
+  result: SubagentResult,
+) => void | Promise<void>;
+
+export interface SubagentOrchestratorOptions {
+  engine: Pick<AgentEngine, "runTurn">;
+  eventBus?: EventBus;
+  laneScheduler?: LaneScheduler;
+  permissionEngine?: PermissionEngine;
+  maxDepth?: number;
+  maxConcurrentChildren?: number;
+  defaultPermissionCeiling?: PermissionDecision;
+  defaultMaxSteps?: number;
+  stepBudget?: StepBudget;
+  onTaskNotification?: TaskNotificationHandler;
+}
+
+const DEFAULT_MAX_DEPTH = 3;
+const DEFAULT_MAX_CONCURRENT_CHILDREN = 4;
+const DEFAULT_MAX_STEPS = 20;
+const SUMMARY_MAX_LENGTH = 500;
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function unescapeXmlAttr(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function unescapeXmlText(value: string): string {
+  return value
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function buildSummary(text: string, error?: string): string {
+  const source = text.trim() || error?.trim() || "(no output)";
+  if (source.length <= SUMMARY_MAX_LENGTH) {
+    return source;
+  }
+  return `${source.slice(0, SUMMARY_MAX_LENGTH - 3)}...`;
+}
+
+/** Formats a subagent outcome as a `<task-notification>` XML payload for parent delivery. */
+export function formatTaskNotification(result: SubagentResult): string {
+  return [
+    `<task-notification task-id="${escapeXmlAttr(result.taskId)}" child-session-id="${escapeXmlAttr(result.childSessionId)}" role="${escapeXmlAttr(result.role)}" status="${escapeXmlAttr(result.status)}">`,
+    `<summary>${escapeXmlText(result.summary)}</summary>`,
+    `</task-notification>`,
+  ].join("\n");
+}
+
+/** Parses a `<task-notification>` XML payload produced by {@link formatTaskNotification}. */
+export function parseTaskNotification(
+  text: string,
+): ParsedTaskNotification | null {
+  const match = text.match(
+    /<task-notification\s+task-id="([^"]*)"\s+child-session-id="([^"]*)"\s+role="([^"]*)"\s+status="(completed|failed|cancelled)"\s*>\s*<summary>([\s\S]*?)<\/summary>\s*<\/task-notification>/,
+  );
+  if (!match) {
+    return null;
+  }
+  const [, taskId, childSessionId, role, status, summary] = match;
+  if (!taskId || !childSessionId || !role || !status || summary === undefined) {
+    return null;
+  }
+  return {
+    taskId: unescapeXmlAttr(taskId),
+    childSessionId: unescapeXmlAttr(childSessionId),
+    role: unescapeXmlAttr(role),
+    status: status as Exclude<SubagentStatus, "running">,
+    summary: unescapeXmlText(summary),
+  };
+}
+
+interface InternalTaskRecord {
+  taskId: string;
+  childSessionId: SessionId;
+  parentSessionId: SessionId;
+  role: string;
+  depth: number;
+  permissionCeiling: PermissionDecision;
+  status: SubagentStatus;
+  createdAt: number;
+  completedAt?: number;
+  abortController: AbortController;
+  cancelReason?: string;
+  steeredInstructions: string[];
+  done: Promise<SubagentResult>;
+  result?: SubagentResult;
+}
+
+function emptyUsage(): TokenUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  };
+}
+
+/**
+ * Manages sync and async subagent lifecycles with non-escalating permission
+ * ceilings, depth and concurrency limits, shared step budgets, steering,
+ * cancellation, and `<task-notification>` delivery back to parent sessions.
+ */
+export class SubagentOrchestrator {
+  private readonly engine: Pick<AgentEngine, "runTurn">;
+  private readonly eventBus?: EventBus;
+  private readonly laneScheduler?: LaneScheduler;
+  private readonly permissionEngine?: PermissionEngine;
+  private readonly maxDepth: number;
+  private readonly maxConcurrentChildren: number;
+  private readonly defaultPermissionCeiling: PermissionDecision;
+  private readonly defaultMaxSteps: number;
+  private readonly stepBudget?: StepBudget;
+  private readonly onTaskNotification?: TaskNotificationHandler;
+
+  private readonly tasks = new Map<string, InternalTaskRecord>();
+  private readonly activeByParent = new Map<SessionId, Set<string>>();
+  private readonly pendingNotifications = new Map<SessionId, string[]>();
+
+  constructor(options: SubagentOrchestratorOptions) {
+    this.engine = options.engine;
+    this.eventBus = options.eventBus;
+    this.laneScheduler = options.laneScheduler;
+    this.permissionEngine = options.permissionEngine;
+    this.maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
+    this.maxConcurrentChildren =
+      options.maxConcurrentChildren ?? DEFAULT_MAX_CONCURRENT_CHILDREN;
+    this.defaultPermissionCeiling =
+      options.defaultPermissionCeiling ?? "ask";
+    this.defaultMaxSteps = options.defaultMaxSteps ?? DEFAULT_MAX_STEPS;
+    this.stepBudget = options.stepBudget;
+    this.onTaskNotification = options.onTaskNotification;
+  }
+
+  /** Spawns an isolated subagent asynchronously and returns a tracked handle. */
+  spawn(request: SpawnSubagentRequest): SubagentHandle {
+    const parentDepth = request.parentDepth ?? 0;
+    const childDepth = parentDepth + 1;
+
+    if (childDepth > this.maxDepth) {
+      throw new SubagentDepthError(childDepth, this.maxDepth);
+    }
+
+    const activeSet = this.activeByParent.get(request.parentSessionId);
+    const activeCount = activeSet?.size ?? 0;
+    if (activeCount >= this.maxConcurrentChildren) {
+      throw new SubagentConcurrencyError(
+        request.parentSessionId,
+        activeCount,
+        this.maxConcurrentChildren,
+      );
+    }
+
+    if (this.stepBudget) {
+      this.stepBudget.assertAvailable(1);
+    }
+
+    const parentCeiling =
+      request.parentPermissionCeiling ?? this.defaultPermissionCeiling;
+    const effectiveCeiling = clampPermission(
+      request.permissionCeiling ?? parentCeiling,
+      parentCeiling,
+    );
+
+    const requestedMaxSteps = request.maxSteps ?? this.defaultMaxSteps;
+    const effectiveMaxSteps = this.stepBudget
+      ? Math.min(requestedMaxSteps, this.stepBudget.remaining)
+      : requestedMaxSteps;
+
+    const taskId = crypto.randomUUID();
+    const childSessionId =
+      request.childSessionId ??
+      `subagent:${request.parentSessionId}:${request.role}:${taskId.slice(0, 8)}`;
+    const createdAt = Date.now();
+    const abortController = new AbortController();
+
+    // Propagate parent abort signal to child
+    let cleanupParentAbort: (() => void) | undefined;
+    if (request.abortSignal) {
+      if (request.abortSignal.aborted) {
+        abortController.abort(request.abortSignal.reason);
+      } else {
+        const onParentAbort = () => {
+          abortController.abort(request.abortSignal?.reason);
+        };
+        request.abortSignal.addEventListener("abort", onParentAbort, {
+          once: true,
+        });
+        cleanupParentAbort = () => {
+          request.abortSignal?.removeEventListener("abort", onParentAbort);
+        };
+      }
+    }
+
+    const bus = request.eventBus ?? this.eventBus;
+
+    if (!activeSet) {
+      this.activeByParent.set(request.parentSessionId, new Set([taskId]));
+    } else {
+      activeSet.add(taskId);
+    }
+
+    bus?.emit({
+      type: "subagent.spawned",
+      sessionId: request.parentSessionId,
+      childSessionId,
+      role: request.role,
+      depth: childDepth,
+      timestamp: createdAt,
+    });
+
+    const record: InternalTaskRecord = {
+      taskId,
+      childSessionId,
+      parentSessionId: request.parentSessionId,
+      role: request.role,
+      depth: childDepth,
+      permissionCeiling: effectiveCeiling,
+      status: "running",
+      createdAt,
+      abortController,
+      steeredInstructions: [],
+      done: Promise.resolve() as unknown as Promise<SubagentResult>,
+    };
+
+    const runPromise = this.executeChild(
+      record,
+      request,
+      effectiveMaxSteps,
+      bus,
+      cleanupParentAbort,
+    );
+    record.done = runPromise;
+    this.tasks.set(taskId, record);
+
+    const handle: SubagentHandle = {
+      taskId: record.taskId,
+      childSessionId: record.childSessionId,
+      parentSessionId: record.parentSessionId,
+      role: record.role,
+      depth: record.depth,
+      permissionCeiling: record.permissionCeiling,
+      get status() {
+        return record.status;
+      },
+      createdAt: record.createdAt,
+      get completedAt() {
+        return record.completedAt;
+      },
+      done: runPromise,
+    };
+
+    return handle;
+  }
+
+  /** Spawns an isolated subagent synchronously and awaits its structured result. */
+  async spawnSubagent(request: SpawnSubagentRequest): Promise<SubagentResult> {
+    const handle = this.spawn(request);
+    return handle.done;
+  }
+
+  /** Injects a mid-run steering instruction into a running subagent. */
+  async steer(taskId: string, instruction: string): Promise<boolean> {
+    const record = this.tasks.get(taskId);
+    if (!record || record.status !== "running") {
+      return false;
+    }
+    record.steeredInstructions.push(instruction);
+
+    if (this.laneScheduler) {
+      try {
+        // Queue a steer marker on the child's session lane without blocking caller
+        void this.laneScheduler
+          .enqueue(
+            record.childSessionId,
+            () => instruction,
+            "steer",
+            { payload: { type: "steer", instruction } },
+          )
+          .catch(() => {
+            // Ignore disposal or overflow errors during teardown
+          });
+      } catch {
+        // Non-fatal if scheduler is disposed
+      }
+    }
+
+    return true;
+  }
+
+  /** Awaits the completion of a specific subagent task and returns its structured result. */
+  async collect(taskId: string): Promise<SubagentResult> {
+    const record = this.tasks.get(taskId);
+    if (!record) {
+      throw new Error(`Unknown subagent task "${taskId}"`);
+    }
+    return record.done;
+  }
+
+  /** Awaits all tracked subagent tasks (optionally filtered by `parentSessionId`). */
+  async collectAll(parentSessionId?: SessionId): Promise<SubagentResult[]> {
+    const matching: Promise<SubagentResult>[] = [];
+    for (const record of this.tasks.values()) {
+      if (
+        parentSessionId !== undefined &&
+        record.parentSessionId !== parentSessionId
+      ) {
+        continue;
+      }
+      matching.push(record.done);
+    }
+    return Promise.all(matching);
+  }
+
+  /** Cancels a running subagent task and triggers cancellation notification. */
+  cancel(taskId: string, reason = "Cancelled by parent"): boolean {
+    const record = this.tasks.get(taskId);
+    if (!record || record.status !== "running") {
+      return false;
+    }
+    record.cancelReason = reason;
+    record.abortController.abort(new Error(reason));
+    return true;
+  }
+
+  /** Lists snapshots of tracked subagent tasks. */
+  list(filter?: {
+    parentSessionId?: SessionId;
+    status?: SubagentStatus;
+  }): SubagentTaskSnapshot[] {
+    const results: SubagentTaskSnapshot[] = [];
+    for (const record of this.tasks.values()) {
+      if (
+        filter?.parentSessionId !== undefined &&
+        record.parentSessionId !== filter.parentSessionId
+      ) {
+        continue;
+      }
+      if (filter?.status !== undefined && record.status !== filter.status) {
+        continue;
+      }
+      results.push({
+        taskId: record.taskId,
+        childSessionId: record.childSessionId,
+        parentSessionId: record.parentSessionId,
+        role: record.role,
+        depth: record.depth,
+        permissionCeiling: record.permissionCeiling,
+        status: record.status,
+        createdAt: record.createdAt,
+        completedAt: record.completedAt,
+      });
+    }
+    return results;
+  }
+
+  /** Drains and returns buffered `<task-notification>` messages for `parentSessionId`. */
+  drainNotifications(parentSessionId: SessionId): string[] {
+    const existing = this.pendingNotifications.get(parentSessionId);
+    if (!existing || existing.length === 0) {
+      return [];
+    }
+    this.pendingNotifications.delete(parentSessionId);
+    return existing;
+  }
+
+  /**
+   * Evaluates tool permission for a child subagent, strictly clamped to its
+   * non-escalating permission ceiling.
+   */
+  evaluateToolPermission(
+    taskId: string,
+    tool: PermissionToolTarget,
+    args: Record<string, unknown> = {},
+  ): PermissionDecision {
+    const record = this.tasks.get(taskId);
+    const ceiling = record?.permissionCeiling ?? "deny";
+    if (this.permissionEngine) {
+      return this.permissionEngine.evaluate(tool, args, ceiling);
+    }
+    return clampPermission(tool.permission ?? "ask", ceiling);
+  }
+
+  private async executeChild(
+    record: InternalTaskRecord,
+    request: SpawnSubagentRequest,
+    maxSteps: number,
+    bus: EventBus | undefined,
+    cleanupParentAbort: (() => void) | undefined,
+  ): Promise<SubagentResult> {
+    const startMs = Date.now();
+
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      if (record.abortController.signal.aborted) {
+        reject(
+          record.abortController.signal.reason ??
+            new Error(record.cancelReason ?? "Subagent aborted"),
+        );
+        return;
+      }
+      record.abortController.signal.addEventListener(
+        "abort",
+        () => {
+          reject(
+            record.abortController.signal.reason ??
+              new Error(record.cancelReason ?? "Subagent aborted"),
+          );
+        },
+        { once: true },
+      );
+    });
+
+    let result: SubagentResult;
+
+    try {
+      const turnPromise = this.engine.runTurn(
+        record.childSessionId,
+        request.prompt,
+        {
+          channel: "subagent",
+          workspaceDir: request.workspaceDir,
+          abortSignal: record.abortController.signal,
+          permissionCeiling: record.permissionCeiling,
+          agentDepth: record.depth,
+          parentSessionId: record.parentSessionId,
+          maxSteps,
+        },
+      );
+      // Prevent unhandled rejection if abort wins the race
+      void turnPromise.catch(() => {});
+
+      const turnResult = await Promise.race([turnPromise, abortPromise]);
+
+      this.stepBudget?.consume(turnResult.steps);
+
+      const summary = buildSummary(turnResult.text);
+      record.status = "completed";
+      record.completedAt = Date.now();
+
+      result = {
+        taskId: record.taskId,
+        childSessionId: record.childSessionId,
+        parentSessionId: record.parentSessionId,
+        role: record.role,
+        status: "completed",
+        ok: true,
+        summary,
+        text: turnResult.text,
+        steps: turnResult.steps,
+        usage: turnResult.usage,
+        depth: record.depth,
+        permissionCeiling: record.permissionCeiling,
+        durationMs: record.completedAt - startMs,
+        steeredInstructions: [...record.steeredInstructions],
+      };
+    } catch (err) {
+      const isCancelled = record.abortController.signal.aborted;
+      const errorMessage =
+        record.cancelReason ??
+        (err instanceof Error ? err.message : String(err));
+      record.status = isCancelled ? "cancelled" : "failed";
+      record.completedAt = Date.now();
+
+      result = {
+        taskId: record.taskId,
+        childSessionId: record.childSessionId,
+        parentSessionId: record.parentSessionId,
+        role: record.role,
+        status: isCancelled ? "cancelled" : "failed",
+        ok: false,
+        summary: buildSummary("", errorMessage),
+        text: "",
+        steps: 0,
+        usage: emptyUsage(),
+        depth: record.depth,
+        permissionCeiling: record.permissionCeiling,
+        durationMs: record.completedAt - startMs,
+        error: errorMessage,
+        steeredInstructions: [...record.steeredInstructions],
+      };
+    } finally {
+      cleanupParentAbort?.();
+      const set = this.activeByParent.get(record.parentSessionId);
+      if (set) {
+        set.delete(record.taskId);
+        if (set.size === 0) {
+          this.activeByParent.delete(record.parentSessionId);
+        }
+      }
+    }
+
+    record.result = result;
+
+    bus?.emit({
+      type: "subagent.completed",
+      sessionId: record.parentSessionId,
+      childSessionId: record.childSessionId,
+      ok: result.ok,
+      summary: result.summary,
+      timestamp: record.completedAt ?? Date.now(),
+    });
+
+    const notification = formatTaskNotification(result);
+    const queue = this.pendingNotifications.get(record.parentSessionId);
+    if (queue) {
+      queue.push(notification);
+    } else {
+      this.pendingNotifications.set(record.parentSessionId, [notification]);
+    }
+
+    if (this.onTaskNotification) {
+      await this.onTaskNotification(record.parentSessionId, notification, result);
+    }
+
+    return result;
+  }
+}
+
+/**
+ * Convenience helper to spawn a single isolated subagent synchronously.
+ */
+export async function spawnSubagent(
+  engine: Pick<AgentEngine, "runTurn">,
+  request: SpawnSubagentRequest,
+): Promise<SubagentResult> {
+  const orchestrator = new SubagentOrchestrator({
+    engine,
+    eventBus: request.eventBus,
+    defaultPermissionCeiling: request.parentPermissionCeiling ?? "ask",
+  });
+  return orchestrator.spawnSubagent(request);
+}

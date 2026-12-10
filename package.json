@@ -14,7 +14,16 @@
     "typecheck": "bunx --bun tsc --noEmit"
   },
   "devDependencies": {
+    "@harness/channels": "workspace:*",
+    "@harness/core": "workspace:*",
+    "@harness/gateway": "workspace:*",
+    "@harness/orchestration": "workspace:*",
+    "@harness/sandbox": "workspace:*",
+    "@harness/storage": "workspace:*",
+    "@harness/tools": "workspace:*",
     "@types/bun": "^1.4.5",
-    "typescript": "^7.0.2"
+    "ai": "^7.1.4",
+    "typescript": "^7.0.2",
+    "zod": "^3.24.2"
   }
 }
