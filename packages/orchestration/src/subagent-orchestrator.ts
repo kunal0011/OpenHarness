@@ -153,10 +153,25 @@ export class StepBudget {
   }
 }
 
+export interface SubagentPermissionEscalationRequest {
+  workerId: string;
+  role: string;
+  parentSessionId: SessionId;
+  childSessionId: SessionId;
+  toolName: string;
+  args: Record<string, unknown>;
+  reason?: string;
+}
+
+export type SubagentPermissionRequestHandler = (
+  request: SubagentPermissionEscalationRequest,
+) => PermissionDecision | Promise<PermissionDecision>;
+
 export interface SpawnSubagentRequest {
   parentSessionId: SessionId;
   role: string;
   prompt: string;
+  workerId?: string;
   childSessionId?: SessionId;
   workspaceDir?: string;
   parentDepth?: number;
@@ -167,6 +182,8 @@ export interface SpawnSubagentRequest {
   maxSteps?: number;
   abortSignal?: AbortSignal;
   eventBus?: EventBus;
+  /** Callback invoked when a worker tool requires interactive/coordinator permission resolution. */
+  onPermissionRequest?: SubagentPermissionRequestHandler;
 }
 
 export interface SubagentResult {
@@ -656,6 +673,26 @@ export class SubagentOrchestrator {
           agentDepth: record.depth,
           parentSessionId: record.parentSessionId,
           maxSteps,
+          requestInteractiveApproval: request.onPermissionRequest
+            ? async (req) => {
+                if (record.permissionCeiling === "deny") {
+                  return {
+                    decision: "deny",
+                    reason: "Subagent permission ceiling is deny",
+                  };
+                }
+                const decision = await request.onPermissionRequest!({
+                  workerId: request.workerId ?? record.taskId,
+                  role: record.role,
+                  parentSessionId: record.parentSessionId,
+                  childSessionId: record.childSessionId,
+                  toolName: req.toolName,
+                  args: req.args,
+                  reason: req.reason,
+                });
+                return { decision };
+              }
+            : undefined,
         },
       );
       // Prevent unhandled rejection if abort wins the race

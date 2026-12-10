@@ -33,3 +33,34 @@ export {
   type CronSchedulerOptions,
   type CronWakeupContext,
 } from "./cron";
+
+export {
+  AuthMiddleware,
+  ForbiddenError,
+  UnauthorizedError,
+  evaluateEffectivePermissions,
+  type ActorIdentity,
+  type AgentCapabilityRole,
+  type AuthMiddlewareOptions,
+  type EffectivePermissions,
+  type VerifiedJwtClaims,
+} from "./auth-middleware";
+
+export {
+  DEFAULT_AWARENESS_TTL_MS,
+  DEFAULT_LEASE_TTL_MS,
+  LeaseConflictError,
+  RoomActor,
+  RoomManager,
+  StaleLeaseEpochError,
+  type AwarenessEntry,
+  type AwarenessPresence,
+  type ConflictPreviewResolutionResult,
+  type EnqueueApprovalInput,
+  type LeaseRecord,
+  type PendingDiffPreview,
+  type RoomActorOptions,
+  type RoomApprovalRecord,
+  type StagedPatchInput,
+  type StagedPatchResult,
+} from "./room-actor";

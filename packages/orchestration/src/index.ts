@@ -11,6 +11,8 @@ export {
   type SpawnSubagentRequest,
   type SubagentHandle,
   type SubagentOrchestratorOptions,
+  type SubagentPermissionEscalationRequest,
+  type SubagentPermissionRequestHandler,
   type SubagentResult,
   type SubagentStatus,
   type SubagentTaskSnapshot,
@@ -47,7 +49,28 @@ export {
   type CoordinatorModeOptions,
   type CoordinatorResult,
   type CoordinatorRunOptions,
+  type CoordinatorWorkerContext,
   type CoordinatorWorkerOutcome,
   type CoordinatorWorkerSpec,
   type CoordinatorWorkerWorktreeInfo,
+  type WorkerPermissionRequest,
+  type WorkerPermissionRequestHandler,
 } from "./coordinator";
+
+export {
+  SwarmMailbox,
+  type MailboxMessage,
+  type SwarmMailboxOptions,
+} from "./mailbox";
+
+export {
+  CyclicDependencyError,
+  SharedTaskGraph,
+  TaskConflictError,
+  TaskDependencyError,
+  TaskNotFoundError,
+  type AddTaskInput,
+  type SharedTaskGraphOptions,
+  type TaskNode,
+  type TaskStatus,
+} from "./task-graph";

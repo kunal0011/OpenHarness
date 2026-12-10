@@ -132,6 +132,19 @@ export interface ResultOffloaderLike {
   maybeOffload<T>(toolCallId: string, output: T): Promise<T | unknown>;
 }
 
+/** Interactive approval callback used when tool execution reaches `"ask"`. */
+export type ToolInteractiveApprovalHandler = (req: {
+  sessionId: SessionId;
+  turnId: TurnId;
+  toolCallId: ToolCallId;
+  toolName: string;
+  args: Record<string, unknown>;
+  reason?: string;
+  abortSignal: AbortSignal;
+}) =>
+  | Promise<{ decision: PermissionDecision; reason?: string }>
+  | { decision: PermissionDecision; reason?: string };
+
 /** Factory creating a per-step `StreamingToolExecutor` instance. */
 export type ToolExecutorFactory = (options: {
   sessionId: SessionId;
@@ -143,6 +156,7 @@ export type ToolExecutorFactory = (options: {
   agentDepth?: number;
   parentSessionId?: SessionId;
   eventBus?: EventBus;
+  requestInteractiveApproval?: ToolInteractiveApprovalHandler;
 }) => ToolExecutorLike;
 
 /** Configuration for {@link AgentEngine}. */
@@ -192,6 +206,7 @@ export interface RunTurnOptions {
   contextBudget?: CompactionBudget;
   maxSteps?: number;
   bypassLane?: boolean;
+  requestInteractiveApproval?: ToolInteractiveApprovalHandler;
 }
 
 /** Result returned when {@link AgentEngine.runTurn} completes. */
@@ -432,6 +447,7 @@ function createInlineFallbackExecutor(options: {
   agentDepth?: number;
   parentSessionId?: SessionId;
   eventBus?: EventBus;
+  requestInteractiveApproval?: ToolInteractiveApprovalHandler;
 }): ToolExecutorLike {
   const queue: Array<{
     toolCallId: ToolCallId;
@@ -507,6 +523,47 @@ function createInlineFallbackExecutor(options: {
         }
 
         if (
+          (options.permissionCeiling === "ask" ||
+            registered.permission === "ask") &&
+          options.requestInteractiveApproval
+        ) {
+          const approval = await options.requestInteractiveApproval({
+            sessionId: options.sessionId,
+            turnId: options.turnId,
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            args: call.args,
+            abortSignal: effectiveSignal,
+          });
+          if (approval.decision !== "allow") {
+            const err =
+              approval.reason ??
+              `Permission denied for tool "${call.toolName}"`;
+            const durationMs = Date.now() - startedAt;
+            options.eventBus?.emit({
+              type: "tool.call_completed",
+              sessionId: options.sessionId,
+              turnId: options.turnId,
+              toolCallId: call.toolCallId,
+              toolName: call.toolName,
+              ok: false,
+              durationMs,
+              error: err,
+              timestamp: Date.now(),
+            });
+            results.push({
+              toolCallId: call.toolCallId,
+              toolName: call.toolName,
+              ok: false,
+              error: err,
+              aborted: false,
+              durationMs,
+            });
+            continue;
+          }
+        }
+
+        if (
           options.permissionCeiling === "deny" ||
           registered.permission === "deny"
         ) {
@@ -535,6 +592,47 @@ function createInlineFallbackExecutor(options: {
             durationMs,
           });
           continue;
+        }
+
+        if (
+          (options.permissionCeiling === "ask" ||
+            registered.permission === "ask") &&
+          options.requestInteractiveApproval
+        ) {
+          const approval = await options.requestInteractiveApproval({
+            sessionId: options.sessionId,
+            turnId: options.turnId,
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            args: call.args,
+            abortSignal: effectiveSignal,
+          });
+          if (approval.decision !== "allow") {
+            const err =
+              approval.reason ??
+              `Permission denied for tool "${call.toolName}"`;
+            const durationMs = Date.now() - startedAt;
+            options.eventBus?.emit({
+              type: "tool.call_completed",
+              sessionId: options.sessionId,
+              turnId: options.turnId,
+              toolCallId: call.toolCallId,
+              toolName: call.toolName,
+              ok: false,
+              durationMs,
+              error: err,
+              timestamp: Date.now(),
+            });
+            results.push({
+              toolCallId: call.toolCallId,
+              toolName: call.toolName,
+              ok: false,
+              error: err,
+              aborted: false,
+              durationMs,
+            });
+            continue;
+          }
         }
 
         try {
@@ -1005,6 +1103,7 @@ export class AgentEngine {
           systemPrompt,
           messages,
           tools: aiTools,
+          requestInteractiveApproval: options.requestInteractiveApproval,
         });
 
         activeCostTracker?.recordUsage(
@@ -1210,6 +1309,7 @@ export class AgentEngine {
     systemPrompt?: string;
     messages: readonly ModelMessage[];
     tools?: ToolSet;
+    requestInteractiveApproval?: ToolInteractiveApprovalHandler;
   }): Promise<{
     modelId: string;
     text: string;
@@ -1284,6 +1384,7 @@ export class AgentEngine {
       messages: readonly ModelMessage[];
       tools?: ToolSet;
       maxRetries: number;
+      requestInteractiveApproval?: ToolInteractiveApprovalHandler;
     },
   ): Promise<{
     text: string;
@@ -1302,6 +1403,7 @@ export class AgentEngine {
           agentDepth: params.agentDepth,
           parentSessionId: params.parentSessionId,
           eventBus: this.eventBus,
+          requestInteractiveApproval: params.requestInteractiveApproval,
         })
       : createInlineFallbackExecutor({
           registry: this.toolRegistry,
@@ -1313,6 +1415,7 @@ export class AgentEngine {
           agentDepth: params.agentDepth,
           parentSessionId: params.parentSessionId,
           eventBus: this.eventBus,
+          requestInteractiveApproval: params.requestInteractiveApproval,
         });
 
     try {

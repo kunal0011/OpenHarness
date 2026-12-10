@@ -58,6 +58,18 @@ import type {
 } from "./channel-adapter";
 import type { CronScheduler } from "./cron";
 import { PairingManager } from "./pairing";
+import {
+  AuthMiddleware,
+  ForbiddenError,
+  UnauthorizedError,
+  type ActorIdentity,
+} from "./auth-middleware";
+import {
+  LeaseConflictError,
+  RoomManager,
+  StaleLeaseEpochError,
+  type AwarenessPresence,
+} from "./room-actor";
 
 export const DEFAULT_GATEWAY_HOST = "127.0.0.1";
 export const DEFAULT_GATEWAY_PORT = 18789;
@@ -119,6 +131,8 @@ export interface GatewayServerOptions {
   tokenVault?: TokenVault;
   appBridgeHost?: AppBridgeHost;
   spaceManager?: SpaceManager;
+  roomManager?: RoomManager;
+  authMiddleware?: AuthMiddleware;
   /** Default fail-closed timeout (ms) for interactive permission prompts. Defaults to 60000ms. */
   permissionTimeoutMs?: number;
   /** Optional custom turn handler used when `agentEngine` is not provided. */
@@ -139,6 +153,8 @@ interface WsClientData {
   clientId: string;
   sessionId?: SessionId;
   unsubscribe?: Unsubscribe;
+  roomSpaceId?: string;
+  actor?: ActorIdentity;
 }
 
 interface PendingPermission {
@@ -343,6 +359,8 @@ export class GatewayServer implements GatewayHandle {
   private readonly tokenVaultInstance?: TokenVault;
   private readonly appBridgeHostInstance?: AppBridgeHost;
   private readonly spaceMgr?: SpaceManager;
+  private readonly roomMgr?: RoomManager;
+  private readonly authMiddlewareInstance?: AuthMiddleware;
   private readonly permissionTimeoutMs: number;
   private readonly onTurn?: (
     request: GatewayTurnRequest,
@@ -383,6 +401,8 @@ export class GatewayServer implements GatewayHandle {
     this.tokenVaultInstance = options.tokenVault;
     this.appBridgeHostInstance = options.appBridgeHost;
     this.spaceMgr = options.spaceManager;
+    this.roomMgr = options.roomManager;
+    this.authMiddlewareInstance = options.authMiddleware;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
     this.onTurn = options.onTurn;
@@ -433,6 +453,14 @@ export class GatewayServer implements GatewayHandle {
 
   getSpaceManager(): SpaceManager | undefined {
     return this.spaceMgr;
+  }
+
+  get roomManager(): RoomManager | undefined {
+    return this.roomMgr;
+  }
+
+  get authMiddleware(): AuthMiddleware | undefined {
+    return this.authMiddlewareInstance;
   }
 
   /** Active bound port (available after `start()`). */
@@ -2550,6 +2578,228 @@ export class GatewayServer implements GatewayHandle {
         return;
       }
 
+      case "room.join": {
+        if (!this.roomMgr) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "RoomManager is not configured",
+          });
+          return;
+        }
+        const spaceId =
+          typeof frame.spaceId === "string" ? frame.spaceId.trim() : "";
+        if (!spaceId) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "room.join requires non-empty spaceId",
+          });
+          return;
+        }
+
+        let actor: ActorIdentity;
+        if (this.authMiddlewareInstance) {
+          const authHeader =
+            typeof frame.authorization === "string"
+              ? frame.authorization
+              : typeof frame.token === "string"
+                ? `Bearer ${frame.token}`
+                : undefined;
+          try {
+            actor = await this.authMiddlewareInstance.authenticateBearer(
+              authHeader,
+              spaceId,
+            );
+          } catch (err) {
+            this.sendRoomWsError(ws, err);
+            return;
+          }
+        } else if (frame.actor && typeof frame.actor === "object") {
+          const rawActor = frame.actor as Record<string, unknown>;
+          const actorId =
+            typeof rawActor.actorId === "string" ? rawActor.actorId : ws.data.clientId;
+          const userId =
+            typeof rawActor.userId === "string" ? rawActor.userId : actorId;
+          const spaceRole = isValidSpaceRole(rawActor.spaceRole)
+            ? rawActor.spaceRole
+            : "viewer";
+          actor = {
+            actorId,
+            actorType: rawActor.actorType === "agent" ? "agent" : "human",
+            userId,
+            spaceRole,
+          };
+        } else {
+          actor = {
+            actorId: ws.data.clientId,
+            actorType: "human",
+            userId: ws.data.clientId,
+            spaceRole: "owner",
+          };
+        }
+
+        const room = this.roomMgr.getOrCreateRoom(spaceId);
+        ws.data.roomSpaceId = spaceId;
+        ws.data.actor = actor;
+
+        this.safeWsSend(ws, {
+          type: "room.joined",
+          spaceId,
+          actor,
+          snapshot: Array.from(room.getYjsStateSnapshot()),
+          awareness: room.listActiveAwareness(),
+        });
+        return;
+      }
+
+      case "room.yjs_update": {
+        const ctx = this.requireJoinedRoom(ws, frame.spaceId);
+        if (!ctx) return;
+
+        let updateBytes: Uint8Array | null = null;
+        if (Array.isArray(frame.update)) {
+          updateBytes = Uint8Array.from(
+            frame.update.filter((n): n is number => typeof n === "number"),
+          );
+        } else if (typeof frame.update === "string") {
+          updateBytes = new Uint8Array(Buffer.from(frame.update, "base64"));
+        }
+        if (!updateBytes) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "room.yjs_update requires update (number[] or base64 string)",
+          });
+          return;
+        }
+
+        try {
+          const result = ctx.room.applyYjsUpdate(ctx.actor, updateBytes);
+          this.safeWsSend(ws, {
+            type: "room.yjs_ack",
+            spaceId: ctx.spaceId,
+            applied: result.applied,
+            stateVector: Array.from(result.stateVector),
+          });
+          this.broadcastRoomFrame(
+            ctx.spaceId,
+            {
+              type: "room.yjs_updated",
+              spaceId: ctx.spaceId,
+              actorId: ctx.actor.actorId,
+              update: Array.from(updateBytes),
+            },
+            ws,
+          );
+        } catch (err) {
+          this.sendRoomWsError(ws, err);
+        }
+        return;
+      }
+
+      case "room.awareness": {
+        const ctx = this.requireJoinedRoom(ws, frame.spaceId);
+        if (!ctx) return;
+        const rawPresence = frame.presence;
+        if (
+          !rawPresence ||
+          typeof rawPresence !== "object" ||
+          Array.isArray(rawPresence)
+        ) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "room.awareness requires presence object",
+          });
+          return;
+        }
+        const entry = ctx.room.updateAwareness(
+          ctx.actor,
+          rawPresence as AwarenessPresence,
+        );
+        this.safeWsSend(ws, {
+          type: "room.awareness_ack",
+          spaceId: ctx.spaceId,
+          entry,
+        });
+        this.broadcastRoomFrame(
+          ctx.spaceId,
+          {
+            type: "room.awareness_updated",
+            spaceId: ctx.spaceId,
+            entry,
+          },
+          ws,
+        );
+        return;
+      }
+
+      case "room.lease_acquire": {
+        const ctx = this.requireJoinedRoom(ws, frame.spaceId);
+        if (!ctx) return;
+        const resourceKey =
+          typeof frame.resourceKey === "string" ? frame.resourceKey.trim() : "";
+        if (!resourceKey) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "room.lease_acquire requires non-empty resourceKey",
+          });
+          return;
+        }
+        const ttlMs =
+          typeof frame.ttlMs === "number" && Number.isFinite(frame.ttlMs)
+            ? frame.ttlMs
+            : undefined;
+        try {
+          const lease = ctx.room.acquireLease(ctx.actor, resourceKey, ttlMs);
+          this.safeWsSend(ws, {
+            type: "room.lease_acquired",
+            spaceId: ctx.spaceId,
+            lease,
+          });
+        } catch (err) {
+          this.sendRoomWsError(ws, err);
+        }
+        return;
+      }
+
+      case "room.approval_resolve": {
+        const ctx = this.requireJoinedRoom(ws, frame.spaceId);
+        if (!ctx) return;
+        const approvalId =
+          typeof frame.approvalId === "string" ? frame.approvalId.trim() : "";
+        const decision = frame.decision;
+        if (!approvalId || (decision !== "allow" && decision !== "deny")) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message:
+              "room.approval_resolve requires approvalId and decision ('allow' | 'deny')",
+          });
+          return;
+        }
+        try {
+          const approval = ctx.room.resolveApproval(
+            ctx.actor,
+            approvalId,
+            decision,
+          );
+          this.safeWsSend(ws, {
+            type: "room.approval_resolved",
+            spaceId: ctx.spaceId,
+            approval,
+          });
+          this.broadcastRoomFrame(
+            ctx.spaceId,
+            {
+              type: "room.approval_resolved",
+              spaceId: ctx.spaceId,
+              approval,
+            },
+            ws,
+          );
+        } catch (err) {
+          this.sendRoomWsError(ws, err);
+        }
+        return;
+      }
+
       default: {
         this.safeWsSend(ws, {
           type: "error",
@@ -2557,6 +2807,93 @@ export class GatewayServer implements GatewayHandle {
         });
       }
     }
+  }
+
+  private requireJoinedRoom(
+    ws: ServerWebSocket<WsClientData>,
+    frameSpaceId: unknown,
+  ): {
+    spaceId: string;
+    actor: ActorIdentity;
+    room: ReturnType<RoomManager["getOrCreateRoom"]>;
+  } | null {
+    if (!this.roomMgr) {
+      this.safeWsSend(ws, {
+        type: "error",
+        message: "RoomManager is not configured",
+      });
+      return null;
+    }
+    const spaceId =
+      typeof frameSpaceId === "string" && frameSpaceId.trim()
+        ? frameSpaceId.trim()
+        : ws.data.roomSpaceId;
+    if (!spaceId || !ws.data.actor || ws.data.roomSpaceId !== spaceId) {
+      this.safeWsSend(ws, {
+        type: "error",
+        code: "UNAUTHORIZED",
+        status: 401,
+        message: "WebSocket client must join the room before mutating state",
+      });
+      return null;
+    }
+    const room = this.roomMgr.getOrCreateRoom(spaceId);
+    return { spaceId, actor: ws.data.actor, room };
+  }
+
+  private broadcastRoomFrame(
+    spaceId: string,
+    payload: Record<string, unknown>,
+    excludeWs?: ServerWebSocket<WsClientData>,
+  ): void {
+    const encoded = JSON.stringify(payload);
+    for (const client of this.wsClients) {
+      if (client === excludeWs) continue;
+      if (client.data.roomSpaceId === spaceId) {
+        this.safeWsSend(client, encoded);
+      }
+    }
+  }
+
+  private sendRoomWsError(
+    ws: ServerWebSocket<WsClientData>,
+    err: unknown,
+  ): void {
+    if (err instanceof UnauthorizedError) {
+      this.safeWsSend(ws, {
+        type: "error",
+        code: "UNAUTHORIZED",
+        status: 401,
+        message: err.message,
+      });
+      return;
+    }
+    if (err instanceof ForbiddenError) {
+      this.safeWsSend(ws, {
+        type: "error",
+        code: "FORBIDDEN",
+        status: 403,
+        message: err.message,
+      });
+      return;
+    }
+    if (
+      err instanceof LeaseConflictError ||
+      err instanceof StaleLeaseEpochError
+    ) {
+      this.safeWsSend(ws, {
+        type: "error",
+        code: "CONFLICT",
+        status: 409,
+        message: err.message,
+      });
+      return;
+    }
+    this.safeWsSend(ws, {
+      type: "error",
+      status: 400,
+      message: err instanceof Error ? err.message : String(err),
+    });
   }
 
   private handleWsClose(ws: ServerWebSocket<WsClientData>): void {

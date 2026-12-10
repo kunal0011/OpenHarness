@@ -10,17 +10,49 @@ import type {
   SubagentOrchestrator,
   SubagentResult,
 } from "./subagent-orchestrator";
+import type { SwarmMailbox } from "./mailbox";
+import type { SharedTaskGraph } from "./task-graph";
 import type { WorktreeHandle, WorktreeManager } from "./worktree-manager";
+
+export interface WorkerPermissionRequest {
+  workerId: string;
+  role: string;
+  parentSessionId: SessionId;
+  childSessionId?: SessionId;
+  toolName: string;
+  args: Record<string, unknown>;
+  reason?: string;
+}
+
+export type WorkerPermissionRequestHandler = (
+  request: WorkerPermissionRequest,
+) => PermissionDecision | Promise<PermissionDecision>;
+
+export interface CoordinatorWorkerContext {
+  workerId: string;
+  role: string;
+  parentSessionId: SessionId;
+  mailbox?: SwarmMailbox;
+  taskGraph?: SharedTaskGraph;
+  requestPermission: (request: {
+    toolName: string;
+    args: Record<string, unknown>;
+    reason?: string;
+    childSessionId?: SessionId;
+  }) => Promise<PermissionDecision>;
+}
 
 export interface CoordinatorWorkerSpec {
   id?: string;
   role: string;
   prompt: string;
+  taskId?: string;
   /** When `true` and a `WorktreeManager` is provided, runs this worker in an isolated git worktree. */
   mutating?: boolean;
   permissionCeiling?: PermissionDecision;
   maxSteps?: number;
   workspaceDir?: string;
+  onPermissionRequest?: WorkerPermissionRequestHandler;
 }
 
 export interface CoordinatorModeOptions {
@@ -29,6 +61,9 @@ export interface CoordinatorModeOptions {
   engine?: Pick<AgentEngine, "runTurn">;
   eventBus?: EventBus;
   defaultPermissionCeiling?: PermissionDecision;
+  mailbox?: SwarmMailbox;
+  taskGraph?: SharedTaskGraph;
+  onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
 }
 
 export interface CoordinatorRunOptions {
@@ -42,6 +77,9 @@ export interface CoordinatorRunOptions {
   /** Run an LLM synthesis turn over collected worker results when `engine` is available. Defaults to `false`. */
   synthesize?: boolean;
   abortSignal?: AbortSignal;
+  mailbox?: SwarmMailbox;
+  taskGraph?: SharedTaskGraph;
+  onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
 }
 
 export interface CoordinatorWorkerWorktreeInfo {
@@ -108,6 +146,9 @@ export class CoordinatorMode {
   private readonly engine?: Pick<AgentEngine, "runTurn">;
   private readonly eventBus?: EventBus;
   private readonly defaultPermissionCeiling: PermissionDecision;
+  readonly mailbox?: SwarmMailbox;
+  readonly taskGraph?: SharedTaskGraph;
+  readonly onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
 
   constructor(options: CoordinatorModeOptions) {
     this.orchestrator = options.orchestrator;
@@ -115,6 +156,55 @@ export class CoordinatorMode {
     this.engine = options.engine;
     this.eventBus = options.eventBus;
     this.defaultPermissionCeiling = options.defaultPermissionCeiling ?? "ask";
+    this.mailbox = options.mailbox;
+    this.taskGraph = options.taskGraph;
+    this.onWorkerPermissionRequest = options.onWorkerPermissionRequest;
+  }
+
+  /** Creates a worker coordination context bound to mailbox, task graph, and permission bubbling. */
+  createWorkerContext(
+    workerId: string,
+    role: string,
+    parentSessionId: SessionId,
+    overrides?: {
+      mailbox?: SwarmMailbox;
+      taskGraph?: SharedTaskGraph;
+      permissionCeiling?: PermissionDecision;
+      onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
+    },
+  ): CoordinatorWorkerContext {
+    const mailbox = overrides?.mailbox ?? this.mailbox;
+    const taskGraph = overrides?.taskGraph ?? this.taskGraph;
+    const handler =
+      overrides?.onWorkerPermissionRequest ?? this.onWorkerPermissionRequest;
+    const ceiling =
+      overrides?.permissionCeiling ?? this.defaultPermissionCeiling;
+
+    return {
+      workerId,
+      role,
+      parentSessionId,
+      mailbox,
+      taskGraph,
+      requestPermission: async (req) => {
+        if (ceiling === "deny") {
+          return "deny";
+        }
+        if (!handler) {
+          return clampPermission("ask", ceiling);
+        }
+        const decision = await handler({
+          workerId,
+          role,
+          parentSessionId,
+          childSessionId: req.childSessionId,
+          toolName: req.toolName,
+          args: req.args,
+          reason: req.reason,
+        });
+        return decision;
+      },
+    };
   }
 
   async run(options: CoordinatorRunOptions): Promise<CoordinatorResult> {
@@ -123,6 +213,10 @@ export class CoordinatorMode {
     const parentCeiling =
       options.parentPermissionCeiling ?? this.defaultPermissionCeiling;
     const mergeWorktrees = options.mergeWorktrees ?? true;
+    const activeMailbox = options.mailbox ?? this.mailbox;
+    const activeTaskGraph = options.taskGraph ?? this.taskGraph;
+    const activePermissionHandler =
+      options.onWorkerPermissionRequest ?? this.onWorkerPermissionRequest;
 
     const createdWorktrees: Array<{
       workerIndex: number;
@@ -164,10 +258,30 @@ export class CoordinatorMode {
           spec.permissionCeiling ?? parentCeiling,
           parentCeiling,
         );
+        const workerCtx = this.createWorkerContext(
+          workerId,
+          spec.role,
+          options.parentSessionId,
+          {
+            mailbox: activeMailbox,
+            taskGraph: activeTaskGraph,
+            permissionCeiling: effectiveCeiling,
+            onWorkerPermissionRequest:
+              spec.onPermissionRequest ?? activePermissionHandler,
+          },
+        );
+        if (spec.taskId && activeTaskGraph) {
+          const existingTasks = await activeTaskGraph.listTasks();
+          const target = existingTasks.find((t) => t.id === spec.taskId);
+          if (target && target.status === "pending") {
+            await activeTaskGraph.claimTask(spec.taskId, workerId);
+          }
+        }
         const handle = this.orchestrator.spawn({
           parentSessionId: options.parentSessionId,
           role: spec.role,
           prompt: spec.prompt,
+          workerId,
           workspaceDir: wt?.path ?? spec.workspaceDir,
           parentDepth,
           parentPermissionCeiling: parentCeiling,
@@ -175,6 +289,13 @@ export class CoordinatorMode {
           maxSteps: spec.maxSteps,
           abortSignal: options.abortSignal,
           eventBus: this.eventBus,
+          onPermissionRequest: (req) =>
+            workerCtx.requestPermission({
+              toolName: req.toolName,
+              args: req.args,
+              reason: req.reason,
+              childSessionId: req.childSessionId,
+            }),
         });
         spawnedHandles.push({ idx, workerId, spec, handle, wt });
       }
@@ -183,6 +304,19 @@ export class CoordinatorMode {
       const settled = await Promise.all(
         spawnedHandles.map(async (entry) => {
           const result = await entry.handle.done;
+          if (entry.spec.taskId && activeTaskGraph) {
+            if (result.ok) {
+              await activeTaskGraph.completeTask(
+                entry.spec.taskId,
+                result.summary,
+              );
+            } else {
+              await activeTaskGraph.failTask(
+                entry.spec.taskId,
+                result.error ?? result.summary,
+              );
+            }
+          }
           return { ...entry, result };
         }),
       );
