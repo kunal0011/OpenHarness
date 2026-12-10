@@ -1,0 +1,79 @@
+# Harness — Full Machine-Readable Reference (`llms-full.txt`)
+
+> Universal Multi-Channel AI Agent Harness (v2). Reference for AI coding agents, CLI automation, Gateway HTTP/SSE/WebSocket clients, and Marketplace integrators.
+
+---
+
+## 1. CLI Subcommands (`harness`)
+
+Binary built across 8 targets via `bun build --compile` (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-x64-musl`, `linux-arm64`, `linux-arm64-musl`, `windows-x64`, `windows-arm64`).
+
+- `harness` / `harness tui` — Launch interactive terminal UI session.
+- `harness ask "<prompt>"` — Execute a single-turn or multi-step headless task (`--json`, `--mode`, `--model`, `--sandbox`, `--session`, `--max-steps`).
+- `harness rpc` — Bidirectional JSON-RPC 2.0 daemon over stdio.
+- `harness acp` — Bidirectional Agent Client Protocol (ACP) server over stdio for IDE integration.
+- `harness web` / `harness gateway` — Start `@harness/gateway` Hono HTTP + SSE + WebSocket server (`--host`, `--port`).
+- `harness marketplace <subcommand>` — Manage registries and extensions:
+  - `search [query]`
+  - `add <source>` / `install <plugin@marketplace>` (`--scope user|project|local`)
+  - `update [id]` / `remove <id>` / `verify` / `list`
+- `harness upgrade` — Self-upgrade verified against `SHA256SUMS.txt` (`--check`, `--version <tag>`).
+- `harness undo` / `harness redo` — Step backward/forward across atomic `JsonlTree` + `ShadowGit` checkpoints.
+
+### Global Flags
+
+- `--session, -s <id>` — Target session ID
+- `--model, -m <modelId>` — Override model alias or provider/model ID
+- `--mode <mode>` — Approval mode (`manual`, `agent_auto`, `classifier_auto`, `full_auto`)
+- `--sandbox <backend>` — `auto | seatbelt | bwrap | docker | microvm | off`
+- `--workspace <dir>` / `--state-dir <dir>` / `--json`
+
+---
+
+## 2. Four Approval Modes (`ApprovalMode`)
+
+1. `manual` — Every mutating or external tool call requires explicit HITL approval.
+2. `agent_auto` — Safe read/edit workspace tools auto-run; shell (`bash`) and high-impact mutations prompt the user.
+3. `classifier_auto` — Two-stage automated safety classifier evaluates risk score & workspace boundary before auto-approving or escalating to HITL.
+4. `full_auto` — Autonomous execution inside configured sandbox boundaries (intended for isolated gVisor/Docker/Seatbelt runs).
+
+---
+
+## 3. Gateway REST, SSE & WebSocket API (`@harness/gateway`)
+
+- `GET /health` — Health & readiness probe (`{ ok: true, ... }`)
+- `GET /event` — Server-Sent Events (SSE) stream of `HarnessEvent` payloads (`Last-Event-ID` supported)
+- `GET /ws?sessionId=<id>&lastEventId=<seq>` — WebSocket event stream & multiplayer CRDT/presence sync
+- `GET /api/sessions` | `POST /api/sessions` | `GET /api/sessions/:id` — Session lifecycle
+- `POST /api/sessions/:id/turns` — Submit user turn / prompt to session
+- `GET /api/sessions/:id/checkpoints` | `POST /api/sessions/:id/rewind` — Atomic `/rewind` checkpoints
+- `GET /api/mode` | `POST /api/mode` — Inspect or switch active `ApprovalMode`
+- `GET /api/model` | `POST /api/model` — Inspect or switch active LLM model
+- `GET /api/pairing` | `POST /api/pairing/approve` | `POST /api/pairing/revoke` — Channel DM pairing
+- `POST /webhooks/:source` — Inbound channel webhooks (Telegram, Slack, Discord)
+- `GET /api/marketplace/catalog` | `GET /api/marketplace/registries` | `POST /api/marketplace/registries` | `POST /api/marketplace/install` | `POST /api/marketplace/remove`
+- `GET /api/agents` — List registered `.agent.md` agents
+- `GET /api/spaces` | `POST /api/spaces` | `GET/PATCH/DELETE /api/spaces/:spaceId` — Remote gVisor Spaces & RBAC/ReBAC Shared Memory Docs (`/members`, `/docs`)
+
+---
+
+## 4. Marketplace Schemas & Deep Links (`@harness/extensibility`)
+
+- **`MarketplaceNameSchema`:** Lowercase ASCII slug `/^[a-z0-9][a-z0-9._-]*$/` (max 128 chars, no `..`).
+- **`PluginIdSchema`:** Composite `<plugin>@<marketplace>` identifier (`PluginId`).
+- **`PluginSourceSchema` (6 Variants):**
+  1. Relative path (`"./plugins/..."`)
+  2. `npm` (`package`, `version?`, `registry?`)
+  3. `pip` (`package`, `version?`, `indexUrl?`)
+  4. `url` (`url`, `sha256?`)
+  5. `github` (`repo`, `ref?`, `sha?`, `path?`)
+  6. `git-subdir` (`url`, `path`, `ref?`, `sha?`)
+- **`MarketplaceCatalog`:** `{ name, plugins: PluginMarketplaceEntry[] }` supporting categories `plugin`, `agent`, `skill`, `mcp`, and `bundle`.
+- **Desktop Deep Link:** `harness://install?kind=<plugin|agent|skill|mcp|bundle>&id=<slug@marketplace>`
+
+---
+
+## 5. Production Cloud & Security Boundaries
+
+- **GCP Architecture (`<$40/mo`):** Cloud Run (`min=0, max=3, concurrency=80`), Firestore Native Always Free, GCS Standard + Litestream SQLite WAL, GCE Spot VMs (`runsc` gVisor + MITM TLS egress proxy + 15-min idle auto-stop), and `$25 / $35 / $40` Pub/Sub budget circuit breakers.
+- **SEP-1865 MCP Canvas:** `<iframe sandbox="allow-scripts">` (never `allow-same-origin`) with strict `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; ...">` communicating over `AppBridge` `postMessage` JSON-RPC.
