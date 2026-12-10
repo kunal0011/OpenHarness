@@ -10,9 +10,13 @@ import {
   StaleFileError,
   StreamingToolExecutor,
   ToolRegistry,
+  bashInputSchema,
   createBuiltinTools,
   defineTool,
+  globInputSchema,
   isOffloadedResultHandle,
+  readInputSchema,
+  safeParseToolInput,
 } from "../src/index";
 
 function makeContext(
@@ -1053,6 +1057,50 @@ describe("Core Builtin Tools", () => {
       expect(results[2]!.ok).toBe(true);
       expect(results[3]!.ok).toBe(false);
       expect(results[3]!.error).toContain("Invalid arguments");
+    });
+
+    test("safeParseToolInput drops optional 0 or empty-string placeholders while preserving required field errors", () => {
+      const globRes = safeParseToolInput(globInputSchema, {
+        pattern: "**/*.ts",
+        cwd: "",
+        dot: false,
+        maxResults: 0,
+      });
+      expect(globRes.success).toBe(true);
+      if (globRes.success) {
+        expect(globRes.data.maxResults).toBeUndefined();
+      }
+
+      const readRes = safeParseToolInput(readInputSchema, {
+        path: "package.json",
+        offset: 0,
+        limit: 0,
+      });
+      expect(readRes.success).toBe(true);
+      if (readRes.success) {
+        expect(readRes.data.offset).toBeUndefined();
+        expect(readRes.data.limit).toBeUndefined();
+      }
+
+      const bashRes = safeParseToolInput(bashInputSchema, {
+        command: "ls",
+        timeoutMs: 0,
+        cwd: "",
+      });
+      expect(bashRes.success).toBe(true);
+      if (bashRes.success) {
+        expect(bashRes.data.timeoutMs).toBeUndefined();
+      }
+
+      const invalidGlob = safeParseToolInput(globInputSchema, {
+        pattern: "",
+      });
+      expect(invalidGlob.success).toBe(false);
+
+      const invalidBash = safeParseToolInput(bashInputSchema, {
+        command: "",
+      });
+      expect(invalidBash.success).toBe(false);
     });
   });
 });

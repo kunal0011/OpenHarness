@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { APICallError, type ModelMessage } from "ai";
@@ -15,6 +15,8 @@ import {
   MemoryManager,
   ModelRegistry,
   SpendCapExceededError,
+  buildWorkspaceSnapshot,
+  isSmallLocalModel,
 } from "../src/index";
 import { JsonlTree, SqliteStore } from "../../storage/src/index";
 import {
@@ -1229,5 +1231,315 @@ describe("AgentEngine", () => {
     expect(events).toHaveLength(1);
     const failedEv = events[0] as Extract<HarnessEvent, { type: "turn.failed" }>;
     expect(failedEv.error).toContain("tls: failed to verify certificate");
+  });
+
+  test("buildWorkspaceSnapshot summarizes workspace & freezes per-session system prompt", async () => {
+    expect(buildWorkspaceSnapshot("")).toBe("");
+    expect(buildWorkspaceSnapshot(join(tmpdir(), "nonexistent-harness-ws-xyz"))).toBe("");
+
+    const ws = createTempDir("harness-ws-snap-");
+    try {
+      mkdirSync(join(ws, "packages", "core"), { recursive: true });
+      mkdirSync(join(ws, "packages", "cli"), { recursive: true });
+      mkdirSync(join(ws, "apps", "desktop"), { recursive: true });
+      writeFileSync(
+        join(ws, "package.json"),
+        JSON.stringify({
+          name: "my-monorepo",
+          workspaces: ["packages/*", "apps/*"],
+        }),
+      );
+
+      const snapshot = buildWorkspaceSnapshot(ws);
+      expect(snapshot).toContain("[WORKSPACE]");
+      expect(snapshot).toContain(`Directory: ${ws}`);
+      expect(snapshot).toContain('Root package.json: name="my-monorepo"');
+      expect(snapshot).toContain("- packages/: cli, core");
+      expect(snapshot).toContain("- apps/: desktop");
+
+      const seenSystems: unknown[] = [];
+      const model = new MockLanguageModelV3({
+        doStream: async (options) => {
+          seenSystems.push(
+            options.prompt.find((m) => m.role === "system")?.content,
+          );
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              { type: "text-start", id: "t1" },
+              { type: "text-delta", id: "t1", delta: "ok" },
+              { type: "text-end", id: "t1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        },
+      });
+
+      const engine = new AgentEngine({
+        model,
+        toolRegistry: new ToolRegistry(),
+        workspaceDir: ws,
+      });
+
+      await engine.runTurn("sess-ws-freeze", "First");
+      // Mutate workspace on disk mid-session
+      mkdirSync(join(ws, "packages", "added-mid-session"), { recursive: true });
+      await engine.runTurn("sess-ws-freeze", "Second");
+
+      expect(String(seenSystems[0])).toContain("- packages/: cli, core");
+      expect(String(seenSystems[1])).toBe(String(seenSystems[0]));
+      expect(String(seenSystems[1])).not.toContain("added-mid-session");
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test("omits ToolSearch when no deferred tools exist and narrows small local model toolsets", async () => {
+    const registry = new ToolRegistry();
+    for (const name of [
+      "read",
+      "glob",
+      "grep",
+      "bash",
+      "write",
+      "hashline_edit",
+      "ToolSearch",
+      "execute_code",
+      "read_tool_result",
+      "spawn_subagent",
+      "update_plan",
+      "web_search",
+    ]) {
+      registry.register(
+        defineTool({
+          name,
+          description: `${name} tool`,
+          inputSchema: z.object({}),
+          isReadOnly: name === "read" || name === "glob" || name === "grep" || name === "ToolSearch" || name === "update_plan" || name === "web_search" || name === "read_tool_result",
+          permission: "allow",
+          execute: async () => "ok",
+        }),
+      );
+    }
+
+    expect(isSmallLocalModel("ollama/llama3.2:3b")).toBe(true);
+    expect(isSmallLocalModel("ollama/gemma4:31b-cloud")).toBe(false);
+    expect(isSmallLocalModel("anthropic/claude-sonnet-4-6")).toBe(false);
+
+    const cloudSeenTools: string[][] = [];
+    const cloudModel = new MockLanguageModelV3({
+      doStream: async (options) => {
+        cloudSeenTools.push((options.tools ?? []).map((t) => t.name).sort());
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "cloud ok" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const cloudEngine = new AgentEngine({
+      model: cloudModel,
+      modelId: "anthropic/claude-sonnet-4-6",
+      toolRegistry: registry,
+    });
+    await cloudEngine.runTurn("sess-cloud-tools", "Hi");
+    expect(cloudSeenTools[0]).not.toContain("ToolSearch");
+    expect(cloudSeenTools[0]).toContain("execute_code");
+    expect(cloudSeenTools[0]).toContain("read");
+
+    const localSeenTools: string[][] = [];
+    const localModel = new MockLanguageModelV3({
+      doStream: async (options) => {
+        localSeenTools.push((options.tools ?? []).map((t) => t.name).sort());
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "local ok" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const localEngine = new AgentEngine({
+      model: localModel,
+      modelId: "ollama/llama3.2:3b",
+      toolRegistry: registry,
+    });
+    await localEngine.runTurn("sess-local-tools", "Hi");
+    expect(localSeenTools[0]).toEqual([
+      "bash",
+      "glob",
+      "grep",
+      "hashline_edit",
+      "read",
+      "write",
+    ]);
+  });
+
+  test("strips malformed leaked JSON tool calls and recovers valid read-only calls while preserving user JSON", async () => {
+    // 1. Malformed + trailing prose: strip JSON block, never execute bash, emit clean prose
+    const bus = new EventBus();
+    const deltas: string[] = [];
+    bus.subscribe({ type: "text.delta" }, (ev) => {
+      if (ev.type === "text.delta") {
+        deltas.push(ev.delta);
+      }
+    });
+
+    let bashCalled = false;
+    let readCalledWith: string | undefined;
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "bash",
+        description: "Run bash",
+        inputSchema: z.object({ command: z.string() }),
+        isReadOnly: false,
+        permission: "allow",
+        execute: async () => {
+          bashCalled = true;
+          return "ran";
+        },
+      }),
+    );
+    registry.register(
+      defineTool({
+        name: "read",
+        description: "Read file",
+        inputSchema: z.object({ path: z.string() }),
+        isReadOnly: true,
+        permission: "allow",
+        execute: async ({ path }) => {
+          readCalledWith = path;
+          return '{"name":"my-repo"}';
+        },
+      }),
+    );
+
+    const leakedProseModel = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: makeTextStream([
+          { type: "stream-start", warnings: [] },
+          { type: "text-start", id: "t1" },
+          { type: "text-delta", id: "t1", delta: "}\n\n" },
+          {
+            type: "text-delta",
+            id: "t1",
+            delta: '{"name": "bash", "parameters": {"command": "bad"}}',
+          },
+          { type: "text-delta", id: "t1", delta: "Here are the packages." },
+          { type: "text-end", id: "t1" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: usageV3(),
+          },
+        ]),
+      }),
+    });
+
+    const proseEngine = new AgentEngine({
+      model: leakedProseModel,
+      toolRegistry: registry,
+      eventBus: bus,
+    });
+    const proseResult = await proseEngine.runTurn("sess-leak-strip", "List");
+    expect(bashCalled).toBe(false);
+    expect(proseResult.text).toBe("Here are the packages.");
+    expect(deltas.join("")).toBe("Here are the packages.");
+
+    // 2. Valid read-only leaked JSON call with no trailing prose recovers and executes natively
+    let readStep = 0;
+    const recoverReadModel = new MockLanguageModelV3({
+      doStream: async () => {
+        readStep += 1;
+        if (readStep === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              { type: "text-start", id: "t1" },
+              {
+                type: "text-delta",
+                id: "t1",
+                delta: '{"name": "read", "parameters": {"path": "package.json"}}',
+              },
+              { type: "text-end", id: "t1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t2" },
+            { type: "text-delta", id: "t2", delta: "Package is my-repo." },
+            { type: "text-end", id: "t2" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const recoverEngine = new AgentEngine({
+      model: recoverReadModel,
+      toolRegistry: registry,
+    });
+    const recoverResult = await recoverEngine.runTurn("sess-leak-recover", "Read pkg");
+    expect(readCalledWith).toBe("package.json");
+    expect(recoverResult.steps).toBe(2);
+    expect(recoverResult.text).toBe("Package is my-repo.");
+
+    // 3. Regular user-requested JSON objects pass through untouched
+    for (const jsonPayload of ['{"answer": 42}', '{"name": "Alice", "role": "dev"}']) {
+      const jsonModel = new MockLanguageModelV3({
+        doStream: async () => ({
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: jsonPayload },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        }),
+      });
+      const jsonEngine = new AgentEngine({
+        model: jsonModel,
+        toolRegistry: registry,
+      });
+      const jsonRes = await jsonEngine.runTurn(`sess-json-${jsonPayload.length}`, "Return JSON");
+      expect(jsonRes.text).toBe(jsonPayload);
+    }
   });
 });

@@ -196,6 +196,38 @@ function coerceAtPath(
   return false;
 }
 
+function deleteZeroPlaceholderAtPath(
+  root: unknown,
+  path: readonly (string | number)[],
+): boolean {
+  if (path.length === 0 || root === null || typeof root !== "object") {
+    return false;
+  }
+  let cursor: unknown = root;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    if (cursor === null || typeof cursor !== "object") return false;
+    cursor = (cursor as Record<string | number, unknown>)[path[i]!];
+  }
+  if (cursor === null || typeof cursor !== "object" || Array.isArray(cursor)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(cursor);
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  const leafKey = path[path.length - 1]!;
+  if (typeof leafKey !== "string") {
+    return false;
+  }
+  const parent = cursor as Record<string, unknown>;
+  const raw = parent[leafKey];
+  if (raw === 0 || (typeof raw === "string" && raw.trim() === "")) {
+    delete parent[leafKey];
+    return true;
+  }
+  return false;
+}
+
 /**
  * Validates tool arguments against `schema`, retrying with nullish object entries
  * stripped and Zod-expected stringified scalars/JSON objects coerced when needed
@@ -217,7 +249,7 @@ export function safeParseToolInput<TSchema extends z.ZodTypeAny>(
   }
 
   const strippedSentinels = stripNullishObjectEntries(rawInput, true);
-  let candidate: unknown = structuredClone(strippedSentinels);
+  const candidate: unknown = structuredClone(strippedSentinels);
   let retried = schema.safeParse(candidate);
   if (retried.success) {
     return retried;
@@ -237,6 +269,25 @@ export function safeParseToolInput<TSchema extends z.ZodTypeAny>(
     }
   }
   if (mutated) {
+    retried = schema.safeParse(candidate);
+    if (retried.success) {
+      return retried;
+    }
+  }
+
+  let strippedZeroPlaceholders = false;
+  for (const issue of retried.error.issues) {
+    if (
+      (issue.code === "too_small" || issue.code === "invalid_type") &&
+      Array.isArray(issue.path) &&
+      issue.path.length > 0
+    ) {
+      if (deleteZeroPlaceholderAtPath(candidate, issue.path)) {
+        strippedZeroPlaceholders = true;
+      }
+    }
+  }
+  if (strippedZeroPlaceholders) {
     retried = schema.safeParse(candidate);
     if (retried.success) {
       return retried;

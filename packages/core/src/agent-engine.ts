@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   APICallError,
   RetryError,
@@ -88,7 +90,7 @@ export interface TranscriptTreeLike {
 }
 
 export const DEFAULT_SYSTEM_PROMPT =
-  "You are Harness, a helpful AI assistant. Answer conversational, general knowledge, and simple math questions directly in plain text without calling tools or printing raw JSON tool calls. Only invoke a tool when the user explicitly asks to read, write, edit, search, or run commands in the workspace, filesystem, shell, or web. When calling a tool, use the native tool-calling interface and omit optional parameters you do not need.";
+  "You are Harness, a helpful AI coding assistant. Answer conversational, general knowledge, and simple math questions directly in plain text without calling tools. If the [WORKSPACE] context below already answers the user's question (such as top-level files or workspace packages), answer directly from [WORKSPACE] without calling tools. Only call a tool (`read`, `glob`, `grep`, or `bash`) when you need file contents or details not already shown in [WORKSPACE]. Never invent files, packages, or ecosystems that are not in the workspace, and never print raw JSON tool calls in your response text.";
 
 /** Structural interface matching `@harness/tools` `AnyTool`. */
 export interface ToolLike {
@@ -436,6 +438,337 @@ function extractIndexableText(message: ModelMessage): string {
   return chunks.join("\n");
 }
 
+const WORKSPACE_IGNORE_ENTRIES = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  "dist",
+  "build",
+  ".DS_Store",
+  ".turbo",
+  ".cache",
+  "coverage",
+]);
+
+const WORKSPACE_MAX_ENTRIES = 24;
+
+function listDirectoryChildren(
+  dir: string,
+  options: { dirsOnly?: boolean } = {},
+): { entries: string[]; totalCount: number } {
+  const dirents = readdirSync(dir, { withFileTypes: true });
+  const dirs: string[] = [];
+  const files: string[] = [];
+
+  for (const entry of dirents) {
+    if (WORKSPACE_IGNORE_ENTRIES.has(entry.name)) {
+      continue;
+    }
+    if (options.dirsOnly && entry.name.startsWith(".")) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      dirs.push(`${entry.name}/`);
+    } else if (!options.dirsOnly) {
+      files.push(entry.name);
+    }
+  }
+
+  dirs.sort((a, b) => a.localeCompare(b));
+  files.sort((a, b) => a.localeCompare(b));
+  const combined = [...dirs, ...files];
+  return {
+    entries: combined.slice(0, WORKSPACE_MAX_ENTRIES),
+    totalCount: combined.length,
+  };
+}
+
+function formatCappedEntries(entries: string[], totalCount: number): string {
+  if (entries.length === 0) {
+    return "(empty)";
+  }
+  const suffix =
+    totalCount > entries.length
+      ? `, +${totalCount - entries.length} more`
+      : "";
+  return `${entries.join(", ")}${suffix}`;
+}
+
+/**
+ * Builds a compact, grounded workspace orientation snapshot (~60-120 tokens)
+ * for system-prompt injection, including top-level entries and expanded
+ * `package.json` `workspaces` roots when present.
+ */
+export function buildWorkspaceSnapshot(workspaceDir: string): string {
+  if (!workspaceDir || !existsSync(workspaceDir)) {
+    return "";
+  }
+
+  try {
+    const top = listDirectoryChildren(workspaceDir);
+    const lines: string[] = [
+      "[WORKSPACE]",
+      `Directory: ${workspaceDir}`,
+      `Top-level: ${formatCappedEntries(top.entries, top.totalCount)}`,
+    ];
+
+    const pkgPath = join(workspaceDir, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const raw = readFileSync(pkgPath, "utf8");
+        const parsed = JSON.parse(raw) as {
+          name?: unknown;
+          workspaces?: unknown;
+        };
+        const pkgName =
+          typeof parsed.name === "string" && parsed.name.trim().length > 0
+            ? parsed.name.trim()
+            : undefined;
+        const rawWorkspaces = Array.isArray(parsed.workspaces)
+          ? parsed.workspaces
+          : parsed.workspaces &&
+              typeof parsed.workspaces === "object" &&
+              Array.isArray((parsed.workspaces as { packages?: unknown }).packages)
+            ? (parsed.workspaces as { packages: unknown[] }).packages
+            : [];
+        const workspacePatterns = rawWorkspaces.filter(
+          (item): item is string =>
+            typeof item === "string" && item.trim().length > 0,
+        );
+
+        const pkgMetaParts: string[] = [];
+        if (pkgName) {
+          pkgMetaParts.push(`name="${pkgName}"`);
+        }
+        if (workspacePatterns.length > 0) {
+          pkgMetaParts.push(`workspaces=[${workspacePatterns.join(", ")}]`);
+        }
+        if (pkgMetaParts.length > 0) {
+          lines.push(`Root package.json: ${pkgMetaParts.join(", ")}`);
+        }
+
+        const packageLines: string[] = [];
+        for (const pattern of workspacePatterns) {
+          const normalized = pattern.trim().replace(/\\/g, "/");
+          if (!normalized.endsWith("/*")) {
+            continue;
+          }
+          const rootRel = normalized.slice(0, -2).replace(/\/+$/, "");
+          if (!rootRel) {
+            continue;
+          }
+          const rootAbs = join(workspaceDir, rootRel);
+          if (!existsSync(rootAbs)) {
+            continue;
+          }
+          try {
+            const children = listDirectoryChildren(rootAbs, { dirsOnly: true });
+            if (children.entries.length > 0) {
+              const cleanNames = children.entries.map((d) =>
+                d.endsWith("/") ? d.slice(0, -1) : d,
+              );
+              packageLines.push(
+                `- ${rootRel}/: ${formatCappedEntries(cleanNames, children.totalCount)}`,
+              );
+            }
+          } catch {
+            // Skip unreadable workspace root
+          }
+        }
+
+        if (packageLines.length > 0) {
+          lines.push("Workspace packages:");
+          lines.push(...packageLines);
+        }
+      } catch {
+        // Ignore malformed package.json
+      }
+    }
+
+    return lines.join("\n");
+  } catch {
+    return "";
+  }
+}
+
+const SMALL_LOCAL_MODEL_SIZE_RE =
+  /(?:^|[:\-_])(?:0\.5|1|1\.5|2|3|4|6|7|8|9|10|11|12|13|14)b(?:$|[:\-_])/;
+const LARGE_LOCAL_MODEL_SIZE_RE = /(?:27|30|32|34|70|72|120|405)b/;
+
+/**
+ * Returns `true` when `modelId` identifies a small local Ollama model whose
+ * small context / parameter budget benefits from a focused core toolset.
+ */
+export function isSmallLocalModel(modelId: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  if (!id) {
+    return false;
+  }
+  const isOllama =
+    id.startsWith("ollama/") || id.startsWith("openai-compatible/ollama");
+  if (!isOllama || id.endsWith("-cloud")) {
+    return false;
+  }
+  if (SMALL_LOCAL_MODEL_SIZE_RE.test(id)) {
+    return true;
+  }
+  return !LARGE_LOCAL_MODEL_SIZE_RE.test(id);
+}
+
+const SMALL_MODEL_EXCLUDED_TOOLS = new Set([
+  "ToolSearch",
+  "execute_code",
+  "read_tool_result",
+  "spawn_subagent",
+  "update_plan",
+  "web_search",
+]);
+
+function hasDeferredTools(
+  registry: ToolRegistryLike,
+  sessionId: SessionId,
+): boolean {
+  const all = registry.list({ includeDeferred: true, sessionId }).length;
+  const active = registry.list({ includeDeferred: false, sessionId }).length;
+  return all > active;
+}
+
+const MAX_LEAKED_TOOL_CALL_CHARS = 1500;
+const LEAKED_NAME_KEY_PREFIX_RE = /^\s*(?:"(?:n(?:a(?:m(?:e)?)?)?)?)?$/;
+
+export interface LeakedToolCallParseResult {
+  status: "incomplete" | "none" | "matched";
+  toolName?: string;
+  input?: Record<string, unknown>;
+  remainder?: string;
+  malformed?: boolean;
+}
+
+/**
+ * Inspects a buffered text prefix for a raw JSON tool call leaked into
+ * assistant plain text (e.g. `{"name": "bash", "parameters": ...}`).
+ */
+export function extractLeadingLeakedToolCall(
+  buffer: string,
+  knownToolNames: ReadonlySet<string>,
+): LeakedToolCallParseResult {
+  let idx = 0;
+  while (idx < buffer.length && /\s/.test(buffer[idx]!)) {
+    idx += 1;
+  }
+  if (buffer[idx] === "}") {
+    idx += 1;
+    while (idx < buffer.length && /\s/.test(buffer[idx]!)) {
+      idx += 1;
+    }
+    if (idx >= buffer.length) {
+      return buffer.length < MAX_LEAKED_TOOL_CALL_CHARS
+        ? { status: "incomplete" }
+        : { status: "none" };
+    }
+  }
+  if (idx >= buffer.length) {
+    return buffer.length < MAX_LEAKED_TOOL_CALL_CHARS
+      ? { status: "incomplete" }
+      : { status: "none" };
+  }
+  if (buffer[idx] !== "{") {
+    return { status: "none" };
+  }
+
+  const openIdx = idx;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let endIdx = -1;
+
+  for (let i = openIdx; i < buffer.length; i += 1) {
+    const ch = buffer[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (endIdx === -1) {
+    if (buffer.length >= MAX_LEAKED_TOOL_CALL_CHARS) {
+      return { status: "none" };
+    }
+    const inside = buffer.slice(openIdx + 1);
+    if (
+      inside.includes('"name"') ||
+      LEAKED_NAME_KEY_PREFIX_RE.test(inside)
+    ) {
+      return { status: "incomplete" };
+    }
+    return { status: "none" };
+  }
+
+  const candidate = buffer.slice(openIdx, endIdx + 1);
+  const remainder = buffer.slice(endIdx + 1);
+
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed)
+    ) {
+      const obj = parsed as Record<string, unknown>;
+      if (
+        typeof obj.name === "string" &&
+        knownToolNames.has(obj.name) &&
+        ("parameters" in obj || "arguments" in obj)
+      ) {
+        const rawArgs =
+          "parameters" in obj ? obj.parameters : obj.arguments;
+        if (
+          rawArgs &&
+          typeof rawArgs === "object" &&
+          !Array.isArray(rawArgs)
+        ) {
+          return {
+            status: "matched",
+            toolName: obj.name,
+            input: normalizeInputRecord(rawArgs),
+            remainder,
+          };
+        }
+        return { status: "matched", malformed: true, remainder };
+      }
+    }
+    return { status: "none" };
+  } catch {
+    const nameMatch = candidate.match(/"name"\s*:\s*"([^"]+)"/);
+    if (
+      nameMatch?.[1] &&
+      knownToolNames.has(nameMatch[1]) &&
+      (candidate.includes('"parameters"') ||
+        candidate.includes('"arguments"'))
+    ) {
+      return { status: "matched", malformed: true, remainder };
+    }
+    return { status: "none" };
+  }
+}
+
 const READ_ONLY_TOOL_NAMES = new Set([
   "read",
   "glob",
@@ -458,17 +791,42 @@ function isAbortLikeError(error: unknown): boolean {
   return msg.includes("aborted") || msg.includes("cancelled");
 }
 
+function shouldIncludeToolForModel(
+  t: ToolLike,
+  planMode: PlanMode,
+  deferredPresent: boolean,
+  smallLocal: boolean,
+): boolean {
+  if (planMode === "plan" && !isToolAllowedInPlanMode(t)) {
+    return false;
+  }
+  if (t.name === "ToolSearch" && !deferredPresent) {
+    return false;
+  }
+  if (smallLocal && SMALL_MODEL_EXCLUDED_TOOLS.has(t.name)) {
+    if (!(planMode === "plan" && t.name === "update_plan")) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function buildAiToolSet(
   registry: ToolRegistryLike | undefined,
   sessionId: SessionId,
   planMode: PlanMode = "act",
+  modelId?: string,
 ): ToolSet | undefined {
   if (!registry) {
     return undefined;
   }
+  const deferredPresent = hasDeferredTools(registry, sessionId);
+  const smallLocal = modelId ? isSmallLocalModel(modelId) : false;
   const activeTools = registry
     .list({ includeDeferred: false, sessionId })
-    .filter((t) => (planMode === "plan" ? isToolAllowedInPlanMode(t) : true));
+    .filter((t) =>
+      shouldIncludeToolForModel(t, planMode, deferredPresent, smallLocal),
+    );
   if (activeTools.length === 0) {
     return undefined;
   }
@@ -487,13 +845,18 @@ function syncActivatedTools(
   registry: ToolRegistryLike | undefined,
   sessionId: SessionId,
   planMode: PlanMode = "act",
+  modelId?: string,
 ): ToolSet | undefined {
   if (!registry) {
     return current;
   }
+  const deferredPresent = hasDeferredTools(registry, sessionId);
+  const smallLocal = modelId ? isSmallLocalModel(modelId) : false;
   const activeTools = registry
     .list({ includeDeferred: false, sessionId })
-    .filter((t) => (planMode === "plan" ? isToolAllowedInPlanMode(t) : true));
+    .filter((t) =>
+      shouldIncludeToolForModel(t, planMode, deferredPresent, smallLocal),
+    );
   if (activeTools.length === 0) {
     return current;
   }
@@ -797,6 +1160,7 @@ export class AgentEngine {
   private readonly createToolExecutor?: ToolExecutorFactory;
   private readonly resultOffloader?: ResultOffloaderLike;
   private readonly memoryManager: MemoryManager;
+  private readonly workspaceSnapshots = new Map<SessionId, string>();
   private readonly compaction: CompactionPipeline;
   private readonly workspaceDir: string;
   private readonly baseSystemPrompt?: string;
@@ -999,10 +1363,29 @@ export class AgentEngine {
     return this.tree;
   }
 
-  private buildFrozenSystemPrompt(snapshot: FrozenMemorySnapshot): string | undefined {
+  private getOrLoadWorkspaceSnapshot(
+    sessionId: SessionId,
+    workspaceDir: string,
+  ): string {
+    const existing = this.workspaceSnapshots.get(sessionId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const snapshot = buildWorkspaceSnapshot(workspaceDir);
+    this.workspaceSnapshots.set(sessionId, snapshot);
+    return snapshot;
+  }
+
+  private buildFrozenSystemPrompt(
+    snapshot: FrozenMemorySnapshot,
+    workspaceSnapshot: string,
+  ): string | undefined {
     const parts: string[] = [];
     if (this.baseSystemPrompt && this.baseSystemPrompt.trim().length > 0) {
       parts.push(this.baseSystemPrompt.trimEnd());
+    }
+    if (workspaceSnapshot.length > 0) {
+      parts.push(workspaceSnapshot);
     }
     if (snapshot.systemPromptPrefix.length > 0) {
       parts.push(snapshot.systemPromptPrefix);
@@ -1124,12 +1507,19 @@ export class AgentEngine {
     const budget = options.contextBudget ?? this.contextBudget;
     const tree = this.resolveTree(sessionId);
 
-    // 1. Freeze MEMORY.md / USER.md / AGENTS.md snapshot once at session start
+    // 1. Freeze MEMORY.md / USER.md / AGENTS.md and workspace orientation once at session start
     const snapshot = this.memoryManager.getOrLoadSessionSnapshot(
       sessionId,
       workspaceDir,
     );
-    const basePrompt = this.buildFrozenSystemPrompt(snapshot);
+    const workspaceSnapshot = this.getOrLoadWorkspaceSnapshot(
+      sessionId,
+      workspaceDir,
+    );
+    const basePrompt = this.buildFrozenSystemPrompt(
+      snapshot,
+      workspaceSnapshot,
+    );
     const systemPrompt =
       effectivePlanMode === "plan"
         ? `${basePrompt ? `${basePrompt}\n\n` : ""}[PLAN MODE ACTIVE] You are in read-only planning mode. Only inspect files, search code, and maintain a structured step list via \`update_plan\`. Do not modify files or run mutating shell commands until the user switches back to Act mode.`
@@ -1173,6 +1563,7 @@ export class AgentEngine {
       this.toolRegistry,
       sessionId,
       effectivePlanMode,
+      this.currentModelId,
     );
 
     const totalUsage: TokenUsage = {
@@ -1235,6 +1626,7 @@ export class AgentEngine {
           this.toolRegistry,
           sessionId,
           effectivePlanMode,
+          this.currentModelId,
         );
 
         const stepOutcome = await this.runStepWithFallback({
@@ -1611,6 +2003,36 @@ export class AgentEngine {
 
       let text = "";
       const toolCalls: PendingToolCall[] = [];
+      const recoveredLeakedCalls: Array<{
+        toolName: string;
+        input: Record<string, unknown>;
+      }> = [];
+      const knownToolNames = new Set<string>(Object.keys(params.tools ?? {}));
+      if (this.toolRegistry) {
+        for (const registered of this.toolRegistry.list({
+          includeDeferred: true,
+          sessionId: params.sessionId,
+        })) {
+          knownToolNames.add(registered.name);
+        }
+      }
+      let pendingPrefix = "";
+      let prefixResolved = false;
+
+      const emitTextDelta = (delta: string): void => {
+        if (delta.length === 0) {
+          return;
+        }
+        text += delta;
+        this.eventBus?.emit({
+          type: "text.delta",
+          sessionId: params.sessionId,
+          turnId: params.turnId,
+          delta,
+          timestamp: Date.now(),
+        });
+      };
+
       const usage: TokenUsage = {
         inputTokens: 0,
         outputTokens: 0,
@@ -1621,14 +2043,43 @@ export class AgentEngine {
       for await (const part of result.fullStream) {
         switch (part.type) {
           case "text-delta": {
-            text += part.text;
-            this.eventBus?.emit({
-              type: "text.delta",
-              sessionId: params.sessionId,
-              turnId: params.turnId,
-              delta: part.text,
-              timestamp: Date.now(),
-            });
+            if (prefixResolved || toolCalls.length > 0) {
+              emitTextDelta(part.text);
+              break;
+            }
+            pendingPrefix += part.text;
+            while (pendingPrefix.length > 0 && !prefixResolved) {
+              const parsed = extractLeadingLeakedToolCall(
+                pendingPrefix,
+                knownToolNames,
+              );
+              if (parsed.status === "incomplete") {
+                break;
+              }
+              if (parsed.status === "none") {
+                prefixResolved = true;
+                emitTextDelta(pendingPrefix);
+                pendingPrefix = "";
+                break;
+              }
+              if (
+                !parsed.malformed &&
+                parsed.toolName &&
+                parsed.input &&
+                params.tools &&
+                Object.prototype.hasOwnProperty.call(
+                  params.tools,
+                  parsed.toolName,
+                ) &&
+                (parsed.remainder ?? "").trim().length === 0
+              ) {
+                recoveredLeakedCalls.push({
+                  toolName: parsed.toolName,
+                  input: parsed.input,
+                });
+              }
+              pendingPrefix = (parsed.remainder ?? "").replace(/^\s+/, "");
+            }
             break;
           }
           case "reasoning-delta": {
@@ -1642,6 +2093,22 @@ export class AgentEngine {
             break;
           }
           case "tool-call": {
+            if (pendingPrefix.length > 0 && !prefixResolved) {
+              while (pendingPrefix.length > 0) {
+                const parsed = extractLeadingLeakedToolCall(
+                  pendingPrefix,
+                  knownToolNames,
+                );
+                if (parsed.status === "matched") {
+                  pendingPrefix = (parsed.remainder ?? "").replace(/^\s+/, "");
+                  continue;
+                }
+                emitTextDelta(pendingPrefix);
+                pendingPrefix = "";
+                break;
+              }
+              prefixResolved = true;
+            }
             const args = normalizeInputRecord(part.input);
             toolCalls.push({
               toolCallId: part.toolCallId,
@@ -1669,6 +2136,65 @@ export class AgentEngine {
           }
           case "error": {
             throw part.error;
+          }
+        }
+      }
+
+      if (pendingPrefix.length > 0) {
+        while (pendingPrefix.length > 0) {
+          const parsed = extractLeadingLeakedToolCall(
+            pendingPrefix,
+            knownToolNames,
+          );
+          if (parsed.status === "matched") {
+            if (
+              !parsed.malformed &&
+              parsed.toolName &&
+              parsed.input &&
+              params.tools &&
+              Object.prototype.hasOwnProperty.call(
+                params.tools,
+                parsed.toolName,
+              ) &&
+              (parsed.remainder ?? "").trim().length === 0 &&
+              toolCalls.length === 0
+            ) {
+              recoveredLeakedCalls.push({
+                toolName: parsed.toolName,
+                input: parsed.input,
+              });
+            }
+            pendingPrefix = (parsed.remainder ?? "").replace(/^\s+/, "");
+            continue;
+          }
+          emitTextDelta(pendingPrefix);
+          pendingPrefix = "";
+          break;
+        }
+      }
+
+      if (
+        toolCalls.length === 0 &&
+        recoveredLeakedCalls.length > 0 &&
+        text.trim().length === 0
+      ) {
+        for (const call of recoveredLeakedCalls) {
+          const hasTool =
+            params.tools &&
+            Object.prototype.hasOwnProperty.call(params.tools, call.toolName);
+          const registered = this.toolRegistry?.get(call.toolName);
+          if (hasTool && registered?.isReadOnly === true) {
+            const toolCallId = `recovered-${crypto.randomUUID()}`;
+            toolCalls.push({
+              toolCallId,
+              toolName: call.toolName,
+              input: call.input,
+            });
+            executor.push({
+              toolCallId,
+              toolName: call.toolName,
+              args: call.input,
+            });
           }
         }
       }
