@@ -13,7 +13,9 @@ COPY packages/tools/package.json packages/tools/
 COPY packages/channels/package.json packages/channels/
 COPY packages/orchestration/package.json packages/orchestration/
 COPY packages/cli/package.json packages/cli/
+COPY apps/desktop/package.json apps/desktop/
 COPY apps/envd/package.json apps/envd/
+COPY apps/web/package.json apps/web/
 
 RUN bun install --frozen-lockfile --ignore-scripts
 
@@ -25,26 +27,8 @@ COPY packages/sandbox packages/sandbox
 COPY packages/storage packages/storage
 COPY packages/tools packages/tools
 
-# Generate cloud entrypoint and bundle @harness/gateway for minimal runtime footprint
-RUN cat <<'EOF' > /src/gateway-cloud-entry.ts
-import { GatewayServer } from "@harness/gateway";
-
-const server = new GatewayServer({ cloudMode: true });
-await server.start();
-
-let stopping = false;
-const shutdown = async () => {
-  if (stopping) return;
-  stopping = true;
-  await server.stop();
-  process.exit(0);
-};
-
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-EOF
-
-RUN bun build /src/gateway-cloud-entry.ts \
+# Bundle @harness/gateway cloud entrypoint for minimal runtime footprint
+RUN bun build packages/gateway/src/cloud-entry.ts \
   --target=bun \
   --minify \
   --outfile=/out/gateway.js

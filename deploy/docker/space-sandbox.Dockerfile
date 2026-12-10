@@ -12,7 +12,9 @@ COPY packages/tools/package.json packages/tools/
 COPY packages/channels/package.json packages/channels/
 COPY packages/orchestration/package.json packages/orchestration/
 COPY packages/cli/package.json packages/cli/
+COPY apps/desktop/package.json apps/desktop/
 COPY apps/envd/package.json apps/envd/
+COPY apps/web/package.json apps/web/
 
 RUN bun install --frozen-lockfile --ignore-scripts
 
@@ -46,7 +48,7 @@ let stopping = false;
 const shutdown = async () => {
   if (stopping) return;
   stopping = true;
-  await server.stop();
+  await server.shutdown();
   process.exit(0);
 };
 

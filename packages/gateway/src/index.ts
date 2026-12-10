@@ -71,3 +71,8 @@ export {
   type StagedPatchInput,
   type StagedPatchResult,
 } from "./room-actor";
+
+export {
+  createCloudGatewayFromEnv,
+  type CloudGatewayRuntime,
+} from "./cloud-entry";
