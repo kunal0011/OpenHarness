@@ -30,7 +30,7 @@ export const StatusBar = React.memo(function StatusBar({
     <footer className="statusbar" aria-label="Workbench Status Bar">
       <div className="statusbar-left">
         <span className={`statusbar-item status-conn is-${connectionState}`}>
-          ● {connectionState === "connected" ? "Harness Daemon Ready" : connectionState}
+          ● {connectionState === "connected" ? "Braid Daemon Ready" : connectionState}
         </span>
 
         {gitStatus.isGitRepo && gitStatus.branch && (

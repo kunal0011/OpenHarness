@@ -408,7 +408,7 @@ export function XtermTerminal({
           <div className="dock-list-scroll logs-mono">
             {daemonLogs.length === 0 ? (
               <div className="empty-state-compact">
-                Daemon output appears here when launched by Harness Desktop.
+                Daemon output appears here when launched by Braid Desktop.
               </div>
             ) : (
               daemonLogs.map((entry, idx) => (

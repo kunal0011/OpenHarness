@@ -163,7 +163,7 @@ function refreshDockAndTrayMenus(): void {
       { label: daemonLabel, enabled: false },
       { type: "separator" },
       {
-        label: "Show Harness Workbench",
+        label: "Show Braid",
         click: () => focusOrSummonWindow(),
       },
       {
@@ -201,7 +201,7 @@ function refreshDockAndTrayMenus(): void {
       { role: "quit" },
     ]);
     tray.setContextMenu(trayMenu);
-    tray.setToolTip(`Harness Workbench — ${daemonLabel}`);
+    tray.setToolTip(`Braid — ${daemonLabel}`);
   }
 }
 
@@ -731,7 +731,7 @@ async function createMainWindow(
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#0a0a0d" : "#f8fafc",
-    title: "Harness Workbench",
+    title: "Braid",
     show: false,
     ...(existsSync(iconPath) ? { icon: iconPath } : {}),
     ...(process.platform === "darwin"

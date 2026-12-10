@@ -7,7 +7,7 @@ export interface HarnessLogoProps {
 }
 
 /**
- * Geometric Harness brand emblem — intertwined precision rails & Veridian node,
+ * Minimal woven Braid emblem — three-strand intertwined emerald-cyan ribbon,
  * paired with the rasterized macOS app icon when `variant="app"` is used.
  */
 export function HarnessLogo({
@@ -20,10 +20,10 @@ export function HarnessLogo({
   if (variant === "app") {
     return (
       <img
-        src="./harness-logo.png"
+        src="./braid-logo.png"
         width={size}
         height={size}
-        alt="Harness"
+        alt="Braid"
         className={`harness-logo-img ${className}`.trim()}
         draggable={false}
       />
@@ -41,24 +41,26 @@ export function HarnessLogo({
     >
       <defs>
         <linearGradient id={gradId} x1="4" y1="3" x2="20" y2="21" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#5EEAD4" />
-          <stop offset="55%" stopColor="#14B8A6" />
+          <stop offset="0%" stopColor="#6EE7B7" />
+          <stop offset="50%" stopColor="#2DD4BF" />
           <stop offset="100%" stopColor="#0D9488" />
         </linearGradient>
       </defs>
       <path
-        d="M5.5 4.25V19.75M8.75 4.25V12.6M15.25 11.4V19.75M18.5 4.25V19.75"
+        d="M12 4.25C15.1 4.25 16.6 6.95 15.1 9.55L10.3 17.85C8.8 20.45 5.45 19.85 4.85 16.95C4.3 14.3 6.2 12.1 8.95 12.1H15.8"
         stroke={`url(#${gradId})`}
-        strokeWidth="2.1"
+        strokeWidth="2.15"
         strokeLinecap="round"
+        strokeLinejoin="round"
       />
       <path
-        d="M5.5 16.5C8.5 14.5 15.5 9.5 18.5 7.5"
+        d="M15.05 12.1C17.8 12.1 19.7 14.3 19.15 16.95C18.55 19.85 15.2 20.45 13.7 17.85L8.9 9.55C7.4 6.95 8.9 4.25 12 4.25"
         stroke={`url(#${gradId})`}
-        strokeWidth="2.1"
+        strokeWidth="2.15"
         strokeLinecap="round"
+        strokeLinejoin="round"
+        opacity="0.88"
       />
-      <circle cx="12" cy="12" r="2.1" fill="#5EEAD4" />
     </svg>
   );
 
@@ -76,3 +78,5 @@ export function HarnessLogo({
 
   return svg;
 }
+
+export const BraidLogo = HarnessLogo;

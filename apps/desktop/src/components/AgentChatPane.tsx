@@ -502,7 +502,7 @@ export function AgentChatPane({
                     {msg.role === "user"
                       ? "You"
                       : msg.role === "assistant"
-                        ? "Harness"
+                        ? "Braid"
                         : "System"}
                   </span>
                   {showTokenUsage && msg.usage && (

@@ -421,6 +421,45 @@ function normalizeInputRecord(input: unknown): Record<string, unknown> {
   return {};
 }
 
+export function repairToolCallArgs(
+  toolName: string,
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  if (toolName !== "glob") {
+    return input;
+  }
+  const out: Record<string, unknown> = { ...input };
+  const hasNonEmptyString = (val: unknown): val is string =>
+    typeof val === "string" && val.trim().length > 0;
+
+  if (!hasNonEmptyString(out.pattern)) {
+    for (const alias of ["query", "glob", "filePattern", "filter", "match"]) {
+      const candidate = out[alias];
+      if (hasNonEmptyString(candidate)) {
+        out.pattern = candidate.trim();
+        break;
+      }
+    }
+  }
+
+  for (const dirAlias of ["path", "dir", "directory"]) {
+    const candidate = out[dirAlias];
+    if (!hasNonEmptyString(candidate)) continue;
+    const trimmed = candidate.trim();
+    if (!hasNonEmptyString(out.pattern) && /[*?[\]]/.test(trimmed)) {
+      out.pattern = trimmed;
+    } else if (!hasNonEmptyString(out.cwd)) {
+      out.cwd = trimmed;
+    }
+  }
+
+  if (!hasNonEmptyString(out.pattern)) {
+    out.pattern = "*";
+  }
+
+  return out;
+}
+
 function extractIndexableText(message: ModelMessage): string {
   if (typeof message.content === "string") {
     return message.content;
@@ -2259,7 +2298,10 @@ export class AgentEngine {
               }
               prefixResolved = true;
             }
-            const args = normalizeInputRecord(part.input);
+            const args = repairToolCallArgs(
+              part.toolName,
+              normalizeInputRecord(part.input),
+            );
             toolCalls.push({
               toolCallId: part.toolCallId,
               toolName: part.toolName,
@@ -2337,15 +2379,16 @@ export class AgentEngine {
           const registered = this.toolRegistry?.get(call.toolName);
           if (hasTool && registered?.isReadOnly === true) {
             const toolCallId = `recovered-${crypto.randomUUID()}`;
+            const repairedInput = repairToolCallArgs(call.toolName, call.input);
             toolCalls.push({
               toolCallId,
               toolName: call.toolName,
-              input: call.input,
+              input: repairedInput,
             });
             executor.push({
               toolCallId,
               toolName: call.toolName,
-              args: call.input,
+              args: repairedInput,
             });
           } else {
             strippedMalformedToolCall = true;

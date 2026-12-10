@@ -18,6 +18,7 @@ import {
   buildWorkspaceSnapshot,
   formatToolOutputForModel,
   isSmallLocalModel,
+  repairToolCallArgs,
 } from "../src/index";
 import { JsonlTree, SqliteStore } from "../../storage/src/index";
 import {
@@ -1767,5 +1768,26 @@ describe("AgentEngine", () => {
     expect(retryRes.steps).toBe(2);
     expect(retryRes.text).toBe("Clean retry answer.");
     expect(JSON.stringify(seenMessagesB[1])).toContain("Do not print raw JSON tool calls");
+  });
+
+  test("repairToolCallArgs normalizes empty and aliased glob inputs", () => {
+    expect(repairToolCallArgs("glob", {})).toEqual({ pattern: "*" });
+    expect(repairToolCallArgs("glob", { path: "apps" })).toEqual({
+      path: "apps",
+      cwd: "apps",
+      pattern: "*",
+    });
+    expect(repairToolCallArgs("glob", { path: "packages/*" })).toEqual({
+      path: "packages/*",
+      pattern: "packages/*",
+    });
+    expect(repairToolCallArgs("glob", { query: "*.ts" })).toEqual({
+      query: "*.ts",
+      pattern: "*.ts",
+    });
+    expect(repairToolCallArgs("glob", { pattern: "**/*.ts" })).toEqual({
+      pattern: "**/*.ts",
+    });
+    expect(repairToolCallArgs("read", {})).toEqual({});
   });
 });

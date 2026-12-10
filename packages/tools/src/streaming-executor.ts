@@ -950,6 +950,7 @@ export class StreamingToolExecutor {
       turnId: this.turnId,
       toolCallId: entry.toolCallId,
       toolName: entry.toolName,
+      args: normalizeArgsRecord(entry.parsedArgs ?? entry.rawArgs),
       ok: result.ok,
       durationMs: result.durationMs,
       resultPreview: result.ok ? buildResultPreview(result.output) : undefined,

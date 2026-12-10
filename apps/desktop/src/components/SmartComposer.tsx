@@ -317,7 +317,7 @@ export function SmartComposer({
             ? "Plan mode: explore repo & draft execution plan… (@ to attach file, / for commands)"
             : isRunning
               ? "Agent running — type steering instruction (Enter) or Stop…"
-              : "Ask Harness anything… (@ to attach files, / for commands, Shift+Enter newline)"
+              : "Ask Braid anything… (@ to attach files, / for commands, Shift+Enter newline)"
         }
         rows={3}
       />

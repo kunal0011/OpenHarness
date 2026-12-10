@@ -1,6 +1,6 @@
 appId: dev.harness.desktop
-productName: Harness
-copyright: Copyright © 2026 Harness Contributors
+productName: Braid
+copyright: Copyright © 2026 Braid Contributors
 directories:
   output: dist-pack
   buildResources: resources

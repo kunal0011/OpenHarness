@@ -118,7 +118,7 @@ export function TitleBar({
           <span className="titlebar-logo" aria-hidden="true">
             <HarnessLogo size={20} variant="app" />
           </span>
-          <span className="titlebar-name">Harness</span>
+          <span className="titlebar-name">Braid</span>
         </div>
 
         <button

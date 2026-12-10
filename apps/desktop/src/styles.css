@@ -938,6 +938,13 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
+.project-row .badge {
+  background: transparent;
+  border: none;
+  padding: 0 4px;
+  color: var(--text-muted);
+}
+
 .activity-badge {
   font-variant-numeric: tabular-nums;
 }
@@ -964,28 +971,32 @@ textarea {
 .session-item {
   width: 100%;
   text-align: left;
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
-  border-radius: 7px;
-  padding: 6px 8px;
+  border-radius: 6px;
+  padding: 5px 8px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease;
 }
 
 .session-item:hover {
-  background: var(--bg-hover);
+  background: color-mix(in oklab, var(--bg-hover) 68%, transparent);
 }
 
 .session-item.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
+  background: color-mix(in oklab, var(--bg-elevated) 88%, transparent);
 }
 
 .session-title {
   font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.session-item.active .session-title {
   font-weight: 500;
   color: var(--text-primary);
 }
@@ -3184,19 +3195,24 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  border-radius: 7px;
-  border: 1px solid transparent;
-  padding: 2px 5px 2px 3px;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  border: none;
+  border-radius: 6px;
+  padding: 3px 6px 3px 2px;
+  background: transparent;
+  transition: background-color 120ms ease;
 }
 
 .project-row:hover {
-  background: var(--bg-hover);
+  background: color-mix(in oklab, var(--bg-hover) 56%, transparent);
 }
 
 .project-row.is-active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
+  background: transparent;
+}
+
+.project-row.is-active .project-name {
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .project-row-btn {
@@ -3577,6 +3593,20 @@ textarea {
   gap: 6px;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.tool-read-subrow-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tool-sub-error {
+  color: var(--danger-fg);
+  font-size: 11px;
+  margin-top: 2px;
+  padding-left: 16px;
+  word-break: break-word;
 }
 
 .tool-sub-name {

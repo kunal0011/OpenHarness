@@ -600,7 +600,7 @@ export function App({
             !document.hasFocus()
           ) {
             void bridge?.showNotification?.({
-              title: "Harness Turn Completed",
+              title: "Braid Turn Completed",
               body: "Agent finished execution in your workspace.",
               sessionId: ev.sessionId,
             });
@@ -658,7 +658,7 @@ export function App({
             !document.hasFocus()
           ) {
             void bridge?.showNotification?.({
-              title: "Harness Turn Failed",
+              title: "Braid Turn Failed",
               body: ev.error,
               sessionId: ev.sessionId,
               urgent: true,
@@ -745,6 +745,7 @@ export function App({
         case "tool.call_completed": {
           if (ev.sessionId !== activeSessionRef.current) break;
           const output = ev.error ?? ev.resultPreview;
+          const fallbackArgs = ev.args ? JSON.stringify(ev.args) : "{}";
           setTerminalEntries((prev) => {
             const idx = prev.findIndex((item) => item.id === ev.toolCallId);
             const updated: TerminalLogEntry = {
@@ -754,16 +755,43 @@ export function App({
               output,
               durationMs: ev.durationMs,
               timestamp: ev.timestamp,
-              argsPreview: idx >= 0 ? prev[idx]?.argsPreview : undefined,
+              argsPreview:
+                idx >= 0 ? (prev[idx]?.argsPreview ?? fallbackArgs) : fallbackArgs,
             };
             if (idx === -1) return [...prev, updated];
             const copy = [...prev];
             copy[idx] = updated;
             return copy;
           });
-          setMessages((prev) =>
-            prev.map((m) => {
-              if (m.id !== `asst-${ev.turnId}`) return m;
+          setMessages((prev) => {
+            const targetId = `asst-${ev.turnId}`;
+            const exists = prev.some((m) => m.id === targetId);
+            const completedCard = {
+              id: ev.toolCallId,
+              turnId: ev.turnId,
+              toolName: ev.toolName,
+              argsPreview: fallbackArgs,
+              status: (ev.ok ? "completed" : "failed") as
+                | "completed"
+                | "failed",
+              output,
+              durationMs: ev.durationMs,
+            };
+            if (!exists) {
+              return [
+                ...prev,
+                {
+                  id: targetId,
+                  role: "assistant" as const,
+                  text: "",
+                  turnId: ev.turnId,
+                  toolCalls: [completedCard],
+                  timestamp: ev.timestamp,
+                },
+              ];
+            }
+            return prev.map((m) => {
+              if (m.id !== targetId) return m;
               const existingCards = m.toolCalls ?? [];
               const hasCard = existingCards.some((c) => c.id === ev.toolCallId);
               const nextCards = hasCard
@@ -774,28 +802,19 @@ export function App({
                           status: (ev.ok ? "completed" : "failed") as
                             | "completed"
                             | "failed",
+                          argsPreview:
+                            card.argsPreview === "{}" && ev.args
+                              ? fallbackArgs
+                              : card.argsPreview,
                           output,
                           durationMs: ev.durationMs,
                         }
                       : card,
                   )
-                : [
-                    ...existingCards,
-                    {
-                      id: ev.toolCallId,
-                      turnId: ev.turnId,
-                      toolName: ev.toolName,
-                      argsPreview: "{}",
-                      status: (ev.ok ? "completed" : "failed") as
-                        | "completed"
-                        | "failed",
-                      output,
-                      durationMs: ev.durationMs,
-                    },
-                  ];
+                : [...existingCards, completedCard];
               return { ...m, toolCalls: nextCards };
-            }),
-          );
+            });
+          });
           break;
         }
         case "diff.proposed": {

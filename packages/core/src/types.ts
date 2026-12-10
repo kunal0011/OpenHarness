@@ -181,6 +181,7 @@ export type HarnessEvent =
       turnId: TurnId;
       toolCallId: ToolCallId;
       toolName: string;
+      args?: Record<string, unknown>;
       ok: boolean;
       durationMs: number;
       resultPreview?: string;

@@ -50,6 +50,7 @@ import { ProjectThreadStrip } from "../src/components/ProjectThreadStrip";
 import { RightCodePane } from "../src/components/RightCodePane";
 import {
   ToolActivityGroup,
+  formatToolArgsSummary,
   groupToolCallsForDisplay,
 } from "../src/components/ToolActivityGroup";
 import { PlanProgressCard } from "../src/components/PlanProgressCard";
@@ -610,7 +611,7 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(termHtml).toContain("tests passed");
 
     const appHtml = renderToStaticMarkup(React.createElement(App, {}));
-    expect(appHtml).toContain("Harness");
+    expect(appHtml).toContain("Braid");
     expect(appHtml).toContain("Terminal");
     expect(appHtml).toContain("Search files, threads, commands");
 
@@ -763,7 +764,7 @@ describe("Desktop UI Components & DaemonClient", () => {
         onOpenPalette: () => {},
       }),
     );
-    expect(statusHtml).toContain("Harness Daemon Ready");
+    expect(statusHtml).toContain("Braid Daemon Ready");
 
     const mktHtml = renderToStaticMarkup(
       React.createElement(MarketplaceView, {
@@ -1283,7 +1284,7 @@ describe("Desktop UI Components & DaemonClient", () => {
     const logoAppHtml = renderToStaticMarkup(
       React.createElement(HarnessLogo, { size: 44, variant: "app" }),
     );
-    expect(logoAppHtml).toContain("./harness-logo.png");
+    expect(logoAppHtml).toContain("./braid-logo.png");
     const logoBadgeHtml = renderToStaticMarkup(
       React.createElement(HarnessLogo, { size: 16, variant: "badge" }),
     );
@@ -1438,6 +1439,32 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(toolGroupHtml).toContain("Explored");
     expect(toolGroupHtml).toContain("hashline_edit");
+
+    expect(formatToolArgsSummary("glob", '{"pattern":"*"}')).toBe("*");
+    expect(formatToolArgsSummary("glob", "{}")).toBe("workspace files");
+    expect(formatToolArgsSummary("glob", '{"pattern":"*.ts","cwd":"apps"}')).toBe(
+      "*.ts in apps",
+    );
+
+    const failedGlobGroupHtml = renderToStaticMarkup(
+      React.createElement(ToolActivityGroup, {
+        toolCalls: [
+          {
+            id: "g-fail",
+            toolName: "glob",
+            argsPreview: "{}",
+            status: "failed",
+            output: "Invalid pattern",
+            durationMs: 2,
+          },
+        ],
+      }),
+    );
+    expect(failedGlobGroupHtml).toContain("tool-icon-fail");
+    expect(failedGlobGroupHtml).toContain("workspace files");
+    expect(failedGlobGroupHtml).not.toContain(">{}<");
+    expect(failedGlobGroupHtml).toContain("tool-sub-error");
+    expect(failedGlobGroupHtml).toContain("Invalid pattern");
 
     const planHtml = renderToStaticMarkup(
       React.createElement(PlanProgressCard, {
@@ -1601,7 +1628,7 @@ describe("Desktop UI Components & DaemonClient", () => {
       }),
     );
     expect(titleBarHtml).toContain("<svg");
-    expect(titleBarHtml).toContain("Harness");
+    expect(titleBarHtml).toContain("Braid");
     expect(titleBarHtml).toContain("Agent");
     expect(titleBarHtml).toContain("Review");
     expect(titleBarHtml).not.toContain("<span>IDE</span>");

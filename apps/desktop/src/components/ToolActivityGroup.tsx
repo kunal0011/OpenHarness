@@ -84,6 +84,48 @@ function extractFilePathFromArgs(argsPreview: string): string | null {
   return null;
 }
 
+export function formatToolArgsSummary(
+  toolName: string,
+  argsPreview: string,
+): string {
+  const trimmed = argsPreview.trim();
+  if (!trimmed || trimmed === "{}") {
+    return toolName === "glob" ? "workspace files" : "";
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (toolName === "glob") {
+      const pattern =
+        typeof parsed.pattern === "string" && parsed.pattern.trim()
+          ? parsed.pattern.trim()
+          : "";
+      const cwd =
+        typeof parsed.cwd === "string" && parsed.cwd.trim()
+          ? parsed.cwd.trim()
+          : "";
+      if (!pattern) return cwd ? `files in ${cwd}` : "workspace files";
+      return cwd ? `${pattern} in ${cwd}` : pattern;
+    }
+    if (toolName === "grep") {
+      const pattern =
+        typeof parsed.pattern === "string" ? parsed.pattern.trim() : "";
+      const path =
+        typeof parsed.path === "string" ? parsed.path.trim() : "";
+      if (!pattern) return path;
+      return path ? `${pattern} in ${path}` : pattern;
+    }
+    if (toolName === "read") {
+      return typeof parsed.path === "string" ? parsed.path.trim() : trimmed;
+    }
+    if (toolName === "web_search") {
+      return typeof parsed.query === "string" ? parsed.query.trim() : trimmed;
+    }
+  } catch {
+    // Ignore non-JSON preview
+  }
+  return trimmed;
+}
+
 export interface ToolActivityGroupProps {
   toolCalls: readonly ToolCallCardItem[];
   onOpenFilePath?: (path: string) => void;
@@ -111,7 +153,7 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
             (sum, i) => sum + (i.durationMs ?? 0),
             0,
           );
-          const open = expandedGroups[segIdx] ?? false;
+          const open = expandedGroups[segIdx] ?? failed;
 
           return (
             <div
@@ -152,20 +194,35 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
                 <div className="tool-read-group-items">
                   {seg.items.map((item) => {
                     const targetPath = extractFilePathFromArgs(item.argsPreview);
+                    const formattedArgs = formatToolArgsSummary(
+                      item.toolName,
+                      item.argsPreview,
+                    );
                     return (
-                      <div key={item.id} className="tool-read-subrow">
-                        <Eye size={11} className="muted-icon" />
-                        <span className="tool-sub-name">{item.toolName}</span>
-                        {targetPath && onOpenFilePath ? (
-                          <button
-                            type="button"
-                            className="tool-sub-path-btn"
-                            onClick={() => onOpenFilePath(targetPath)}
-                          >
-                            {targetPath}
-                          </button>
-                        ) : (
-                          <span className="tool-sub-args">{item.argsPreview}</span>
+                      <div key={item.id} className="tool-read-subrow-wrap">
+                        <div className="tool-read-subrow">
+                          {item.status === "failed" ? (
+                            <XCircle size={11} className="tool-icon-fail" />
+                          ) : item.status === "running" ? (
+                            <Loader2 size={11} className="spin tool-icon-running" />
+                          ) : (
+                            <Eye size={11} className="muted-icon" />
+                          )}
+                          <span className="tool-sub-name">{item.toolName}</span>
+                          {targetPath && onOpenFilePath ? (
+                            <button
+                              type="button"
+                              className="tool-sub-path-btn"
+                              onClick={() => onOpenFilePath(targetPath)}
+                            >
+                              {targetPath}
+                            </button>
+                          ) : formattedArgs ? (
+                            <span className="tool-sub-args">{formattedArgs}</span>
+                          ) : null}
+                        </div>
+                        {item.status === "failed" && item.output && (
+                          <div className="tool-sub-error">{item.output}</div>
                         )}
                       </div>
                     );

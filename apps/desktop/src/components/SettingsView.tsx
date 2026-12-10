@@ -105,7 +105,7 @@ const CATEGORIES: ReadonlyArray<{
   {
     id: "daemon",
     label: "Daemon & Cloud",
-    subtitle: "Local Harness sidecar supervision and remote Space attachment",
+    subtitle: "Local Braid sidecar supervision and remote Space attachment",
     Icon: Server,
   },
   {
@@ -331,7 +331,7 @@ export function SettingsView({
         <div className="settings-nav-header">
           <div>
             <h2 className="settings-title">Settings</h2>
-            <div className="settings-subtitle-sm">Harness Desktop v0.2</div>
+            <div className="settings-subtitle-sm">Braid Desktop v0.2</div>
           </div>
           {onClose && (
             <button
@@ -582,7 +582,7 @@ export function SettingsView({
                     Global Quick-Summon Hotkey
                   </label>
                   <div className="setting-desc">
-                    System-wide OS shortcut to summon Harness Workbench from any app.
+                    System-wide OS shortcut to summon Braid from any app.
                   </div>
                 </div>
                 <div className="setting-control setting-control-wide">
