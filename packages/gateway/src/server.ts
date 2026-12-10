@@ -1,0 +1,977 @@
+import { Hono } from "hono";
+import type { Server, ServerWebSocket } from "bun";
+import {
+  EventBus,
+  LaneScheduler,
+  type AgentEngine,
+  type ChannelSource,
+  type HarnessEvent,
+  type PermissionDecision,
+  type QueueMode,
+  type SessionId,
+  type TurnId,
+  type Unsubscribe,
+} from "@harness/core";
+import type {
+  CreateSessionInput,
+  PairingStatus,
+  SessionRecord,
+  SqliteStore,
+} from "@harness/storage";
+import type {
+  ChannelAdapter,
+  GatewayHandle,
+  InboundDispatchResult,
+  InboundMessage,
+} from "./channel-adapter";
+import type { CronScheduler } from "./cron";
+import { PairingManager } from "./pairing";
+
+export const DEFAULT_GATEWAY_HOST = "127.0.0.1";
+export const DEFAULT_GATEWAY_PORT = 18789;
+const DEFAULT_PERMISSION_TIMEOUT_MS = 60_000;
+
+/** Request payload for submitting a turn through the Gateway. */
+export interface GatewayTurnRequest {
+  sessionId: SessionId;
+  input: string;
+  channel?: ChannelSource;
+  turnId?: TurnId;
+  mode?: QueueMode;
+  workspaceDir?: string;
+  permissionCeiling?: PermissionDecision;
+}
+
+/** Interactive permission prompt request sent to remote WebSocket clients. */
+export interface PermissionPromptRequest {
+  requestId?: string;
+  sessionId: SessionId;
+  turnId: TurnId;
+  toolName: string;
+  args: Record<string, unknown>;
+  reason?: string;
+  timeoutMs?: number;
+}
+
+/** Configuration options for {@link GatewayServer}. */
+export interface GatewayServerOptions {
+  /** Bind address. Defaults to `"127.0.0.1"` (loopback-only, fail-closed). */
+  hostname?: string;
+  /** Bind port. Defaults to `18789` (use `0` in tests for an ephemeral port). */
+  port?: number;
+  eventBus?: EventBus;
+  laneScheduler?: LaneScheduler;
+  agentEngine?: Pick<AgentEngine, "runTurn">;
+  store?: SqliteStore;
+  pairing?: PairingManager;
+  cron?: CronScheduler;
+  /** Default fail-closed timeout (ms) for interactive permission prompts. Defaults to 60000ms. */
+  permissionTimeoutMs?: number;
+  /** Optional custom turn handler used when `agentEngine` is not provided. */
+  onTurn?: (request: GatewayTurnRequest) => unknown | Promise<unknown>;
+  /** Optional webhook handler invoked inside `LaneScheduler` for `POST /webhooks/:source`. */
+  onWebhook?: (
+    source: string,
+    payload: unknown,
+    headers: Record<string, string>,
+  ) => unknown | Promise<unknown>;
+}
+
+/** Per-connection metadata attached to Bun WebSocket clients. */
+interface WsClientData {
+  clientId: string;
+  sessionId?: SessionId;
+  unsubscribe?: Unsubscribe;
+}
+
+interface PendingPermission {
+  requestId: string;
+  sessionId: SessionId;
+  turnId: TurnId;
+  resolve: (decision: PermissionDecision) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveSseStream {
+  unsubscribe: Unsubscribe;
+  close: () => void;
+}
+
+function isValidPermissionDecision(value: unknown): value is PermissionDecision {
+  return value === "allow" || value === "ask" || value === "deny";
+}
+
+function isValidQueueMode(value: unknown): value is QueueMode {
+  return value === "steer" || value === "followUp" || value === "collect";
+}
+
+/**
+ * Local-first HTTP, SSE, and WebSocket control plane built on Hono and `Bun.serve`.
+ * Default-binds to `127.0.0.1:18789`, streams `EventBus` events over `/event` and `/ws`,
+ * mediates remote interactive permission approvals, routes sessions/webhooks into
+ * `LaneScheduler`, and enforces zero-trust `PairingManager` checks for external channels.
+ */
+export class GatewayServer implements GatewayHandle {
+  readonly hostname: string;
+  readonly configuredPort: number;
+  readonly eventBus: EventBus;
+  readonly laneScheduler: LaneScheduler;
+  readonly pairing: PairingManager;
+  readonly app: Hono;
+
+  private readonly agentEngine?: Pick<AgentEngine, "runTurn">;
+  private readonly store?: SqliteStore;
+  private readonly cron?: CronScheduler;
+  private readonly permissionTimeoutMs: number;
+  private readonly onTurn?: (
+    request: GatewayTurnRequest,
+  ) => unknown | Promise<unknown>;
+  private readonly onWebhook?: (
+    source: string,
+    payload: unknown,
+    headers: Record<string, string>,
+  ) => unknown | Promise<unknown>;
+
+  private readonly memorySessions = new Map<SessionId, SessionRecord>();
+  private readonly adapters = new Map<string, ChannelAdapter>();
+  private readonly adapterUnsubs = new Map<string, Unsubscribe>();
+  private readonly wsClients = new Set<ServerWebSocket<WsClientData>>();
+  private readonly sseStreams = new Set<ActiveSseStream>();
+  private readonly pendingPermissions = new Map<string, PendingPermission>();
+
+  private server: Server<WsClientData> | null = null;
+  private started = false;
+
+  constructor(options: GatewayServerOptions = {}) {
+    this.hostname = options.hostname ?? DEFAULT_GATEWAY_HOST;
+    this.configuredPort = options.port ?? DEFAULT_GATEWAY_PORT;
+    this.eventBus = options.eventBus ?? new EventBus();
+    this.laneScheduler =
+      options.laneScheduler ?? new LaneScheduler({ eventBus: this.eventBus });
+    this.agentEngine = options.agentEngine;
+    this.store = options.store;
+    this.pairing =
+      options.pairing ?? new PairingManager({ store: options.store });
+    this.cron = options.cron;
+    this.permissionTimeoutMs =
+      options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
+    this.onTurn = options.onTurn;
+    this.onWebhook = options.onWebhook;
+
+    this.app = this.buildApp();
+  }
+
+  /** Active bound port (available after `start()`). */
+  get port(): number {
+    return this.server?.port ?? this.configuredPort;
+  }
+
+  /** Base HTTP URL of the running gateway. */
+  get url(): string {
+    return `http://${this.hostname}:${this.port}`;
+  }
+
+  /** Starts the Hono HTTP/SSE/WS server, registered channel adapters, and optional CronScheduler. */
+  async start(): Promise<{ hostname: string; port: number; url: string }> {
+    if (this.started && this.server) {
+      return {
+        hostname: this.hostname,
+        port: this.port,
+        url: this.url,
+      };
+    }
+
+    const self = this;
+    this.server = Bun.serve<WsClientData>({
+      hostname: this.hostname,
+      port: this.configuredPort,
+      fetch(req, server) {
+        const url = new URL(req.url);
+        if (url.pathname === "/ws") {
+          const sessionId = url.searchParams.get("sessionId") ?? undefined;
+          const upgraded = server.upgrade(req, {
+            data: {
+              clientId: crypto.randomUUID(),
+              sessionId,
+            },
+          });
+          if (upgraded) {
+            return undefined;
+          }
+          return new Response("WebSocket upgrade failed", { status: 400 });
+        }
+        return self.app.fetch(req);
+      },
+      websocket: {
+        open(ws) {
+          self.handleWsOpen(ws);
+        },
+        message(ws, message) {
+          void self.handleWsMessage(ws, message);
+        },
+        close(ws) {
+          self.handleWsClose(ws);
+        },
+      },
+    });
+
+    this.started = true;
+
+    for (const adapter of this.adapters.values()) {
+      await this.startAdapter(adapter);
+    }
+
+    this.cron?.start();
+
+    return {
+      hostname: this.hostname,
+      port: this.port,
+      url: this.url,
+    };
+  }
+
+  /** Stops the HTTP/WS server, closes SSE streams, denies pending permissions, and stops adapters. */
+  async stop(): Promise<void> {
+    if (!this.started) {
+      return;
+    }
+    this.started = false;
+
+    this.cron?.stop();
+
+    // Fail-closed all pending permission requests
+    for (const [requestId, pending] of this.pendingPermissions.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingPermissions.delete(requestId);
+      pending.resolve("deny");
+    }
+
+    // Close active SSE streams
+    for (const stream of Array.from(this.sseStreams)) {
+      stream.close();
+    }
+    this.sseStreams.clear();
+
+    // Close active WS clients
+    for (const ws of Array.from(this.wsClients)) {
+      ws.data.unsubscribe?.();
+      ws.data.unsubscribe = undefined;
+      try {
+        ws.close(1001, "Gateway shutting down");
+      } catch {
+        // Ignore already-closed sockets
+      }
+    }
+    this.wsClients.clear();
+
+    // Stop registered adapters
+    for (const [id, unsub] of this.adapterUnsubs.entries()) {
+      unsub();
+      this.adapterUnsubs.delete(id);
+    }
+    for (const adapter of this.adapters.values()) {
+      await adapter.stop();
+    }
+
+    if (this.server) {
+      this.server.stop(true);
+      this.server = null;
+    }
+  }
+
+  /** Registers a {@link ChannelAdapter}. Starts it immediately if the gateway is already running. */
+  registerAdapter(adapter: ChannelAdapter): void {
+    this.adapters.set(adapter.id, adapter);
+    if (this.started) {
+      void this.startAdapter(adapter);
+    }
+  }
+
+  /** Unregisters and stops a {@link ChannelAdapter}. */
+  async unregisterAdapter(adapterId: string): Promise<void> {
+    const adapter = this.adapters.get(adapterId);
+    if (!adapter) {
+      return;
+    }
+    this.adapterUnsubs.get(adapterId)?.();
+    this.adapterUnsubs.delete(adapterId);
+    await adapter.stop();
+    this.adapters.delete(adapterId);
+  }
+
+  getAdapter(adapterId: string): ChannelAdapter | undefined {
+    return this.adapters.get(adapterId);
+  }
+
+  listAdapters(): ChannelAdapter[] {
+    return Array.from(this.adapters.values());
+  }
+
+  /**
+   * Routes an inbound channel message through zero-trust pairing checks
+   * and into `LaneScheduler` / `AgentEngine`.
+   */
+  async handleInbound(message: InboundMessage): Promise<InboundDispatchResult> {
+    if (!this.pairing.isAllowed(message.channel, message.peerId)) {
+      const record = this.pairing.requestPairing(
+        message.channel,
+        message.peerId,
+        message.metadata ?? null,
+      );
+      return {
+        accepted: false,
+        pairingRequired: true,
+        pairingCode: record.code ?? undefined,
+      };
+    }
+
+    const sessionId =
+      message.sessionId ?? `${message.channel}:${message.peerId}`;
+    this.ensureSessionRecord(sessionId, message.channel);
+
+    try {
+      const result = await this.dispatchTurn({
+        sessionId,
+        input: message.text,
+        channel: message.channel,
+      });
+      return {
+        accepted: true,
+        sessionId,
+        result,
+      };
+    } catch (err) {
+      return {
+        accepted: false,
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Emits a `permission.requested` event, broadcasts a `permission.request` frame
+   * over WebSocket, and awaits a remote `permission.response` (fail-closed to `"deny"` on timeout).
+   */
+  requestPermission(
+    request: PermissionPromptRequest,
+  ): Promise<PermissionDecision> {
+    const requestId = request.requestId ?? crypto.randomUUID();
+    const timeoutMs = request.timeoutMs ?? this.permissionTimeoutMs;
+    const timestamp = Date.now();
+
+    const event: HarnessEvent = {
+      type: "permission.requested",
+      sessionId: request.sessionId,
+      turnId: request.turnId,
+      requestId,
+      toolName: request.toolName,
+      args: request.args,
+      reason: request.reason,
+      timestamp,
+    };
+    this.eventBus.emit(event);
+
+    const wsFrame = JSON.stringify({
+      type: "permission.request",
+      requestId,
+      sessionId: request.sessionId,
+      turnId: request.turnId,
+      toolName: request.toolName,
+      args: request.args,
+      reason: request.reason,
+      timestamp,
+    });
+
+    for (const ws of this.wsClients) {
+      if (
+        ws.data.sessionId === undefined ||
+        ws.data.sessionId === request.sessionId
+      ) {
+        try {
+          ws.send(wsFrame);
+        } catch {
+          // Ignore broken socket
+        }
+      }
+    }
+
+    return new Promise<PermissionDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        const pending = this.pendingPermissions.get(requestId);
+        if (!pending) return;
+        this.pendingPermissions.delete(requestId);
+        this.eventBus.emit({
+          type: "permission.resolved",
+          sessionId: pending.sessionId,
+          turnId: pending.turnId,
+          requestId,
+          decision: "deny",
+          timestamp: Date.now(),
+        });
+        pending.resolve("deny");
+      }, timeoutMs);
+
+      this.pendingPermissions.set(requestId, {
+        requestId,
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        resolve,
+        timer,
+      });
+    });
+  }
+
+  /** Resolves a pending interactive permission prompt and emits `permission.resolved`. */
+  resolvePermission(requestId: string, decision: PermissionDecision): boolean {
+    const pending = this.pendingPermissions.get(requestId);
+    if (!pending) {
+      return false;
+    }
+    clearTimeout(pending.timer);
+    this.pendingPermissions.delete(requestId);
+
+    this.eventBus.emit({
+      type: "permission.resolved",
+      sessionId: pending.sessionId,
+      turnId: pending.turnId,
+      requestId,
+      decision,
+      timestamp: Date.now(),
+    });
+    pending.resolve(decision);
+    return true;
+  }
+
+  /** Dispatches a turn through `LaneScheduler` into `AgentEngine` or `onTurn`. */
+  async dispatchTurn(request: GatewayTurnRequest): Promise<unknown> {
+    const mode: QueueMode = request.mode ?? "followUp";
+    const channel: ChannelSource = request.channel ?? "web";
+
+    this.ensureSessionRecord(request.sessionId, channel, request.workspaceDir);
+
+    return this.laneScheduler.enqueue(
+      request.sessionId,
+      async () => {
+        if (this.agentEngine) {
+          return this.agentEngine.runTurn(request.sessionId, request.input, {
+            turnId: request.turnId,
+            channel,
+            workspaceDir: request.workspaceDir,
+            permissionCeiling: request.permissionCeiling,
+            bypassLane: true,
+          });
+        }
+        if (this.onTurn) {
+          return this.onTurn({ ...request, channel, mode });
+        }
+        return {
+          sessionId: request.sessionId,
+          turnId: request.turnId ?? crypto.randomUUID(),
+          accepted: true,
+        };
+      },
+      mode,
+      { payload: request.input },
+    );
+  }
+
+  private async startAdapter(adapter: ChannelAdapter): Promise<void> {
+    const maybeUnsub = adapter.onInboundMessage((msg) => {
+      void this.handleInbound(msg);
+    });
+    if (typeof maybeUnsub === "function") {
+      this.adapterUnsubs.set(adapter.id, maybeUnsub);
+    }
+    await adapter.start(this);
+  }
+
+  private buildApp(): Hono {
+    const app = new Hono();
+
+    app.get("/health", (c) => {
+      return c.json({
+        ok: true,
+        hostname: this.hostname,
+        port: this.port,
+      });
+    });
+
+    app.get("/event", (c) => {
+      const sessionId = c.req.query("sessionId") ?? undefined;
+      const encoder = new TextEncoder();
+      let streamHandle: ActiveSseStream | null = null;
+
+      const body = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          let closed = false;
+
+          const closeStream = () => {
+            if (closed) return;
+            closed = true;
+            if (streamHandle) {
+              streamHandle.unsubscribe();
+              this.sseStreams.delete(streamHandle);
+            }
+            try {
+              controller.close();
+            } catch {
+              // Already closed
+            }
+          };
+
+          const filter = sessionId ? { type: "*" as const, sessionId } : { type: "*" as const };
+          const unsubscribe = this.eventBus.subscribe(filter, (event) => {
+            if (closed) return;
+            try {
+              const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+              controller.enqueue(encoder.encode(payload));
+            } catch {
+              closeStream();
+            }
+          });
+
+          streamHandle = { unsubscribe, close: closeStream };
+          this.sseStreams.add(streamHandle);
+
+          // Flush headers immediately with an SSE comment heartbeat
+          controller.enqueue(encoder.encode(": connected\n\n"));
+
+          c.req.raw.signal.addEventListener("abort", () => {
+            closeStream();
+          });
+        },
+        cancel: () => {
+          streamHandle?.close();
+        },
+      });
+
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+        },
+      });
+    });
+
+    app.get("/api/sessions", (c) => {
+      const limitParam = c.req.query("limit");
+      const limit = limitParam ? Number.parseInt(limitParam, 10) : 50;
+      const safeLimit = Number.isFinite(limit) && limit > 0 ? limit : 50;
+      const sessions = this.listSessionRecords(safeLimit);
+      return c.json({ sessions });
+    });
+
+    app.post("/api/sessions", async (c) => {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        // Empty JSON body is allowed for creating a default session
+      }
+
+      const input: CreateSessionInput = {
+        id: typeof body.id === "string" ? body.id : undefined,
+        title: typeof body.title === "string" ? body.title : null,
+        channel:
+          typeof body.channel === "string"
+            ? (body.channel as ChannelSource)
+            : "web",
+        workspaceDir:
+          typeof body.workspaceDir === "string" ? body.workspaceDir : null,
+        metadata:
+          body.metadata &&
+          typeof body.metadata === "object" &&
+          !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : null,
+      };
+
+      const session = this.createSessionRecord(input);
+      return c.json({ session }, 201);
+    });
+
+    app.get("/api/sessions/:id", (c) => {
+      const id = c.req.param("id");
+      const session = this.getSessionRecord(id);
+      if (!session) {
+        return c.json({ error: "Session not found" }, 404);
+      }
+      return c.json({ session });
+    });
+
+    app.post("/api/sessions/:id/turns", async (c) => {
+      const sessionId = c.req.param("id");
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const input = typeof body.input === "string" ? body.input : "";
+      if (!input.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'input' must be a non-empty string" },
+          400,
+        );
+      }
+
+      const mode = isValidQueueMode(body.mode) ? body.mode : "followUp";
+      const channel: ChannelSource =
+        typeof body.channel === "string"
+          ? (body.channel as ChannelSource)
+          : "web";
+      const permissionCeiling = isValidPermissionDecision(
+        body.permissionCeiling,
+      )
+        ? body.permissionCeiling
+        : undefined;
+
+      try {
+        const result = await this.dispatchTurn({
+          sessionId,
+          input,
+          channel,
+          mode,
+          turnId: typeof body.turnId === "string" ? body.turnId : undefined,
+          workspaceDir:
+            typeof body.workspaceDir === "string"
+              ? body.workspaceDir
+              : undefined,
+          permissionCeiling,
+        });
+        return c.json({ ok: true, sessionId, result });
+      } catch (err) {
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          500,
+        );
+      }
+    });
+
+    app.post("/webhooks/:source", async (c) => {
+      const source = c.req.param("source");
+      const contentType = c.req.header("content-type") ?? "";
+      let payload: unknown;
+      if (contentType.includes("application/json")) {
+        try {
+          payload = await c.req.json();
+        } catch {
+          return c.json({ ok: false, error: "Invalid JSON payload" }, 400);
+        }
+      } else {
+        payload = await c.req.text();
+      }
+
+      const headers: Record<string, string> = {};
+      c.req.raw.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+
+      const bodyObj =
+        payload && typeof payload === "object" && !Array.isArray(payload)
+          ? (payload as Record<string, unknown>)
+          : null;
+      const sessionId: SessionId =
+        bodyObj && typeof bodyObj.sessionId === "string"
+          ? bodyObj.sessionId
+          : `webhook:${source}`;
+
+      void this.laneScheduler
+        .enqueue(
+          sessionId,
+          async () => {
+            if (this.onWebhook) {
+              return this.onWebhook(source, payload, headers);
+            }
+            if (this.agentEngine) {
+              const prompt =
+                bodyObj && typeof bodyObj.prompt === "string"
+                  ? bodyObj.prompt
+                  : `Webhook event from "${source}": ${typeof payload === "string" ? payload : JSON.stringify(payload)}`;
+              return this.agentEngine.runTurn(sessionId, prompt, {
+                channel: "rpc",
+                bypassLane: true,
+              });
+            }
+            return undefined;
+          },
+          "followUp",
+          { payload },
+        )
+        .catch((err) => {
+          this.eventBus.emit({
+            type: "error",
+            sessionId,
+            message: `Webhook "${source}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            code: "WEBHOOK_ERROR",
+            recoverable: true,
+            timestamp: Date.now(),
+          });
+        });
+
+      return c.json({ ok: true, source, sessionId, queued: true }, 202);
+    });
+
+    app.get("/api/pairing", (c) => {
+      const statusParam = c.req.query("status");
+      const status =
+        statusParam === "pending" ||
+        statusParam === "approved" ||
+        statusParam === "rejected" ||
+        statusParam === "expired"
+          ? (statusParam as PairingStatus)
+          : undefined;
+      return c.json({ pairings: this.pairing.listPairings(status) });
+    });
+
+    app.post("/api/pairing/approve", async (c) => {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const code = typeof body.code === "string" ? body.code : "";
+      const approved = this.pairing.approveCode(code);
+      if (!approved) {
+        return c.json(
+          { ok: false, error: "Invalid or expired pairing code" },
+          404,
+        );
+      }
+      return c.json({ ok: true, pairing: approved });
+    });
+
+    app.post("/api/pairing/revoke", async (c) => {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const channel =
+        typeof body.channel === "string" ? (body.channel as ChannelSource) : "";
+      const peerId = typeof body.peerId === "string" ? body.peerId : "";
+      if (!channel || !peerId) {
+        return c.json(
+          { ok: false, error: "Both 'channel' and 'peerId' are required" },
+          400,
+        );
+      }
+      const revoked = this.pairing.revokePeer(channel, peerId);
+      return c.json({ ok: revoked });
+    });
+
+    return app;
+  }
+
+  private handleWsOpen(ws: ServerWebSocket<WsClientData>): void {
+    this.wsClients.add(ws);
+    this.subscribeWsClient(ws);
+    ws.send(
+      JSON.stringify({
+        type: "connected",
+        clientId: ws.data.clientId,
+        sessionId: ws.data.sessionId ?? null,
+      }),
+    );
+  }
+
+  private subscribeWsClient(ws: ServerWebSocket<WsClientData>): void {
+    ws.data.unsubscribe?.();
+    const filter = ws.data.sessionId
+      ? { type: "*" as const, sessionId: ws.data.sessionId }
+      : { type: "*" as const };
+    ws.data.unsubscribe = this.eventBus.subscribe(filter, (event) => {
+      try {
+        ws.send(JSON.stringify({ type: "event", event }));
+      } catch {
+        // Socket likely closed
+      }
+    });
+  }
+
+  private async handleWsMessage(
+    ws: ServerWebSocket<WsClientData>,
+    raw: string | Buffer,
+  ): Promise<void> {
+    let frame: Record<string, unknown>;
+    try {
+      const text = typeof raw === "string" ? raw : raw.toString("utf8");
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        ws.send(JSON.stringify({ type: "error", message: "Invalid frame" }));
+        return;
+      }
+      frame = parsed as Record<string, unknown>;
+    } catch {
+      ws.send(JSON.stringify({ type: "error", message: "Malformed JSON" }));
+      return;
+    }
+
+    switch (frame.type) {
+      case "ping": {
+        ws.send(JSON.stringify({ type: "pong", timestamp: Date.now() }));
+        return;
+      }
+
+      case "subscribe": {
+        ws.data.sessionId =
+          typeof frame.sessionId === "string" && frame.sessionId.length > 0
+            ? frame.sessionId
+            : undefined;
+        this.subscribeWsClient(ws);
+        ws.send(
+          JSON.stringify({
+            type: "subscribed",
+            sessionId: ws.data.sessionId ?? null,
+          }),
+        );
+        return;
+      }
+
+      case "permission.response": {
+        const requestId =
+          typeof frame.requestId === "string" ? frame.requestId : "";
+        const decision = frame.decision;
+        if (!requestId || !isValidPermissionDecision(decision)) {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              message:
+                "permission.response requires string requestId and decision ('allow' | 'ask' | 'deny')",
+            }),
+          );
+          return;
+        }
+        const resolved = this.resolvePermission(requestId, decision);
+        ws.send(
+          JSON.stringify({
+            type: "permission.ack",
+            requestId,
+            resolved,
+          }),
+        );
+        return;
+      }
+
+      case "turn.submit": {
+        const sessionId =
+          typeof frame.sessionId === "string" ? frame.sessionId : "";
+        const input = typeof frame.input === "string" ? frame.input : "";
+        if (!sessionId || !input.trim()) {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              message: "turn.submit requires non-empty sessionId and input",
+            }),
+          );
+          return;
+        }
+        try {
+          const result = await this.dispatchTurn({
+            sessionId,
+            input,
+            turnId: typeof frame.turnId === "string" ? frame.turnId : undefined,
+            channel:
+              typeof frame.channel === "string"
+                ? (frame.channel as ChannelSource)
+                : "web",
+            mode: isValidQueueMode(frame.mode) ? frame.mode : "followUp",
+          });
+          ws.send(
+            JSON.stringify({
+              type: "turn.result",
+              sessionId,
+              result,
+            }),
+          );
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              message: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+        return;
+      }
+
+      default: {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: `Unknown WebSocket frame type "${String(frame.type)}"`,
+          }),
+        );
+      }
+    }
+  }
+
+  private handleWsClose(ws: ServerWebSocket<WsClientData>): void {
+    ws.data.unsubscribe?.();
+    ws.data.unsubscribe = undefined;
+    this.wsClients.delete(ws);
+  }
+
+  private createSessionRecord(input: CreateSessionInput): SessionRecord {
+    if (this.store) {
+      return this.store.createSession(input);
+    }
+    const now = Date.now();
+    const record: SessionRecord = {
+      id: input.id ?? crypto.randomUUID(),
+      title: input.title ?? null,
+      channel: input.channel ?? "web",
+      workspaceDir: input.workspaceDir ?? null,
+      headEntryId: input.headEntryId ?? null,
+      createdAt: now,
+      updatedAt: now,
+      metadata: input.metadata ?? null,
+    };
+    this.memorySessions.set(record.id, record);
+    return { ...record };
+  }
+
+  private getSessionRecord(id: SessionId): SessionRecord | null {
+    if (this.store) {
+      return this.store.getSession(id);
+    }
+    const rec = this.memorySessions.get(id);
+    return rec ? { ...rec } : null;
+  }
+
+  private listSessionRecords(limit: number): SessionRecord[] {
+    if (this.store) {
+      return this.store.listSessions(limit);
+    }
+    return Array.from(this.memorySessions.values())
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
+  }
+
+  private ensureSessionRecord(
+    sessionId: SessionId,
+    channel: ChannelSource,
+    workspaceDir?: string,
+  ): void {
+    if (this.getSessionRecord(sessionId)) {
+      return;
+    }
+    this.createSessionRecord({
+      id: sessionId,
+      channel,
+      workspaceDir: workspaceDir ?? null,
+    });
+  }
+}

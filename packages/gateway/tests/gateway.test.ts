@@ -1,0 +1,568 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { EventBus, LaneScheduler, type HarnessEvent } from "@harness/core";
+import { SqliteStore } from "@harness/storage";
+import {
+  CronScheduler,
+  DEFAULT_GATEWAY_HOST,
+  DEFAULT_GATEWAY_PORT,
+  GatewayServer,
+  PairingManager,
+  matchesCronExpression,
+  type ChannelAdapter,
+  type InboundMessage,
+  type OutboundChunk,
+  type OutboundTarget,
+} from "../src/index";
+
+/** Helper to read SSE chunks until predicate is satisfied or timeout expires. */
+async function readSseEvents(
+  response: Response,
+  count: number,
+  timeoutMs = 3000,
+): Promise<Array<{ event: string; data: unknown }>> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error("Response has no readable body");
+  }
+  const decoder = new TextDecoder();
+  const parsed: Array<{ event: string; data: unknown }> = [];
+  let buffer = "";
+
+  const deadline = Date.now() + timeoutMs;
+
+  try {
+    while (parsed.length < count) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `Timed out waiting for ${count} SSE events (received ${parsed.length})`,
+        );
+      }
+
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("SSE read chunk timeout")),
+            remaining,
+          ),
+        ),
+      ]);
+
+      if (chunk.done) {
+        break;
+      }
+
+      buffer += decoder.decode(chunk.value, { stream: true });
+      const blocks = buffer.split("\n\n");
+      buffer = blocks.pop() ?? "";
+
+      for (const block of blocks) {
+        const lines = block
+          .split("\n")
+          .filter((l) => l.length > 0 && !l.startsWith(":"));
+        if (lines.length === 0) continue;
+
+        let eventName = "message";
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            eventName = line.slice("event:".length).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice("data:".length).trim());
+          }
+        }
+        if (dataLines.length > 0) {
+          parsed.push({
+            event: eventName,
+            data: JSON.parse(dataLines.join("\n")),
+          });
+        }
+      }
+    }
+  } finally {
+    await reader.cancel();
+  }
+
+  return parsed;
+}
+
+describe("GatewayServer HTTP, SSE, WebSocket & Control Plane", () => {
+  const activeServers: GatewayServer[] = [];
+  const activeStores: SqliteStore[] = [];
+
+  afterEach(async () => {
+    while (activeServers.length > 0) {
+      const srv = activeServers.pop();
+      await srv?.stop();
+    }
+    while (activeStores.length > 0) {
+      const store = activeStores.pop();
+      store?.close();
+    }
+  });
+
+  test("defaults to loopback 127.0.0.1 and port 18789", () => {
+    expect(DEFAULT_GATEWAY_HOST).toBe("127.0.0.1");
+    expect(DEFAULT_GATEWAY_PORT).toBe(18789);
+
+    const server = new GatewayServer();
+    expect(server.hostname).toBe("127.0.0.1");
+    expect(server.configuredPort).toBe(18789);
+  });
+
+  test("streams EventBus events over GET /event SSE with optional sessionId filter", async () => {
+    const eventBus = new EventBus();
+    const server = new GatewayServer({ port: 0, eventBus });
+    activeServers.push(server);
+    const { url } = await server.start();
+
+    const controller = new AbortController();
+    const response = await fetch(`${url}/event?sessionId=sess-target`, {
+      signal: controller.signal,
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+
+    const readPromise = readSseEvents(response, 2);
+
+    // Give the SSE stream a tick to register its EventBus listener
+    await Bun.sleep(25);
+
+    const ignoredEvent: HarnessEvent = {
+      type: "text.delta",
+      sessionId: "sess-other",
+      turnId: "t-0",
+      delta: "should-not-appear",
+      timestamp: Date.now(),
+    };
+    const matchingEvent1: HarnessEvent = {
+      type: "turn.started",
+      sessionId: "sess-target",
+      turnId: "t-1",
+      channel: "web",
+      timestamp: Date.now(),
+    };
+    const matchingEvent2: HarnessEvent = {
+      type: "text.delta",
+      sessionId: "sess-target",
+      turnId: "t-1",
+      delta: "hello sse",
+      timestamp: Date.now(),
+    };
+
+    eventBus.emit(ignoredEvent);
+    eventBus.emit(matchingEvent1);
+    eventBus.emit(matchingEvent2);
+
+    const events = await readPromise;
+    controller.abort();
+
+    expect(events).toHaveLength(2);
+    expect(events[0]?.event).toBe("turn.started");
+    expect((events[0]?.data as HarnessEvent).sessionId).toBe("sess-target");
+    expect(events[1]?.event).toBe("text.delta");
+    expect(
+      (events[1]?.data as Extract<HarnessEvent, { type: "text.delta" }>).delta,
+    ).toBe("hello sse");
+  });
+
+  test("handles WebSocket remote permission approval and denial roundtrips", async () => {
+    const eventBus = new EventBus();
+    const observedEvents: HarnessEvent[] = [];
+    eventBus.subscribe("*", (evt) => {
+      observedEvents.push(evt);
+    });
+
+    const server = new GatewayServer({
+      port: 0,
+      eventBus,
+      permissionTimeoutMs: 2000,
+    });
+    activeServers.push(server);
+    const { port } = await server.start();
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const receivedFrames: Array<Record<string, unknown>> = [];
+
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", (err) => reject(err));
+    });
+
+    ws.addEventListener("message", (event) => {
+      const frame = JSON.parse(String(event.data)) as Record<string, unknown>;
+      receivedFrames.push(frame);
+
+      if (frame.type === "permission.request") {
+        const decision = frame.toolName === "bash" ? "allow" : "deny";
+        ws.send(
+          JSON.stringify({
+            type: "permission.response",
+            requestId: frame.requestId,
+            decision,
+          }),
+        );
+      }
+    });
+
+    // Wait briefly for initial connected frame
+    await Bun.sleep(25);
+
+    const allowDecision = await server.requestPermission({
+      sessionId: "sess-ws",
+      turnId: "turn-1",
+      toolName: "bash",
+      args: { command: "echo hi" },
+      reason: "Execute shell command",
+    });
+    expect(allowDecision).toBe("allow");
+
+    const denyDecision = await server.requestPermission({
+      sessionId: "sess-ws",
+      turnId: "turn-1",
+      toolName: "delete_file",
+      args: { path: "/etc/hosts" },
+      reason: "Dangerous write",
+    });
+    expect(denyDecision).toBe("deny");
+
+    ws.close();
+
+    expect(
+      receivedFrames.some((f) => f.type === "connected"),
+    ).toBe(true);
+    expect(
+      observedEvents.filter((e) => e.type === "permission.requested"),
+    ).toHaveLength(2);
+    expect(
+      observedEvents.filter((e) => e.type === "permission.resolved"),
+    ).toHaveLength(2);
+  });
+
+  test("fails closed to deny when permission request times out", async () => {
+    const server = new GatewayServer({
+      port: 0,
+      permissionTimeoutMs: 60,
+    });
+    activeServers.push(server);
+    await server.start();
+
+    const decision = await server.requestPermission({
+      sessionId: "sess-timeout",
+      turnId: "turn-timeout",
+      toolName: "bash",
+      args: { command: "rm -rf /" },
+    });
+
+    expect(decision).toBe("deny");
+  });
+
+  test("serves /api/sessions, /api/sessions/:id/turns, and /webhooks/:source via LaneScheduler", async () => {
+    const store = new SqliteStore(":memory:");
+    activeStores.push(store);
+    const laneScheduler = new LaneScheduler();
+    const webhookLog: Array<{ source: string; payload: unknown }> = [];
+
+    const server = new GatewayServer({
+      port: 0,
+      store,
+      laneScheduler,
+      onTurn: async ({ sessionId, input }) => ({
+        sessionId,
+        reply: `echo:${input}`,
+      }),
+      onWebhook: async (source, payload) => {
+        webhookLog.push({ source, payload });
+        return { handled: true };
+      },
+    });
+    activeServers.push(server);
+    const { url } = await server.start();
+
+    // Create session
+    const createRes = await fetch(`${url}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Test Session", channel: "web" }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      session: { id: string; title: string };
+    };
+    expect(created.session.title).toBe("Test Session");
+
+    // List sessions
+    const listRes = await fetch(`${url}/api/sessions`);
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as {
+      sessions: Array<{ id: string }>;
+    };
+    expect(listed.sessions.some((s) => s.id === created.session.id)).toBe(true);
+
+    // Submit turn
+    const turnRes = await fetch(
+      `${url}/api/sessions/${created.session.id}/turns`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ input: "ping" }),
+      },
+    );
+    expect(turnRes.status).toBe(200);
+    const turnBody = (await turnRes.json()) as {
+      ok: boolean;
+      result: { reply: string };
+    };
+    expect(turnBody.ok).toBe(true);
+    expect(turnBody.result.reply).toBe("echo:ping");
+
+    // Webhook ingestion
+    const hookRes = await fetch(`${url}/webhooks/github`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "opened", pr: 42 }),
+    });
+    expect(hookRes.status).toBe(202);
+    await Bun.sleep(25);
+    expect(webhookLog).toHaveLength(1);
+    expect(webhookLog[0]?.source).toBe("github");
+    expect(webhookLog[0]?.payload).toEqual({ action: "opened", pr: 42 });
+  });
+
+  test("registers ChannelAdapter and gates inbound external messages with PairingManager", async () => {
+    const store = new SqliteStore(":memory:");
+    activeStores.push(store);
+    const pairing = new PairingManager({ store });
+    const receivedTurns: Array<{ sessionId: string; input: string }> = [];
+
+    const server = new GatewayServer({
+      port: 0,
+      store,
+      pairing,
+      onTurn: async ({ sessionId, input }) => {
+        receivedTurns.push({ sessionId, input });
+        return { ok: true };
+      },
+    });
+    activeServers.push(server);
+
+    const outbound: Array<{ target: OutboundTarget; chunk: OutboundChunk }> =
+      [];
+    let inboundCb: ((msg: InboundMessage) => void | Promise<void>) | null =
+      null;
+
+    const adapter: ChannelAdapter = {
+      id: "telegram",
+      name: "Telegram",
+      channel: "telegram",
+      start() {},
+      stop() {},
+      sendMessage(target, chunk) {
+        outbound.push({ target, chunk });
+      },
+      onInboundMessage(handler) {
+        inboundCb = handler;
+        return () => {
+          inboundCb = null;
+        };
+      },
+    };
+
+    server.registerAdapter(adapter);
+    await server.start();
+    expect(inboundCb).not.toBeNull();
+
+    // Unpaired peer is blocked and issued a pairing code
+    const blocked = await server.handleInbound({
+      channel: "telegram",
+      peerId: "tg-user-99",
+      text: "hello bot",
+    });
+    expect(blocked.accepted).toBe(false);
+    expect(blocked.pairingRequired).toBe(true);
+    expect(blocked.pairingCode).toBeTruthy();
+    expect(receivedTurns).toHaveLength(0);
+
+    // Approve code -> next message is accepted and routed
+    const approved = pairing.approveCode(blocked.pairingCode!);
+    expect(approved?.status).toBe("approved");
+
+    const allowed = await server.handleInbound({
+      channel: "telegram",
+      peerId: "tg-user-99",
+      text: "now paired",
+    });
+    expect(allowed.accepted).toBe(true);
+    expect(receivedTurns).toHaveLength(1);
+    expect(receivedTurns[0]?.input).toBe("now paired");
+    expect(outbound.length).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("PairingManager", () => {
+  const stores: SqliteStore[] = [];
+
+  afterEach(() => {
+    while (stores.length > 0) {
+      stores.pop()?.close();
+    }
+  });
+
+  test("enforces fail-closed DM pairing approval, one-time code consumption, and revocation", () => {
+    const store = new SqliteStore(":memory:");
+    stores.push(store);
+    let nowMs = 1_700_000_000_000;
+
+    const pairing = new PairingManager({
+      store,
+      codeTtlMs: 60_000,
+      now: () => nowMs,
+    });
+
+    expect(pairing.isAllowed("slack", "U123")).toBe(false);
+
+    const pending = pairing.requestPairing("slack", "U123");
+    expect(pending.status).toBe("pending");
+    expect(pending.code).toBeTruthy();
+    expect(pairing.isAllowed("slack", "U123")).toBe(false);
+
+    // Wrong code is rejected
+    expect(pairing.approveCode("WRONG1")).toBeNull();
+    expect(pairing.isAllowed("slack", "U123")).toBe(false);
+
+    // Valid code approves peer and clears one-time code
+    const approved = pairing.approveCode(pending.code!);
+    expect(approved).not.toBeNull();
+    expect(approved?.status).toBe("approved");
+    expect(approved?.code).toBeNull();
+    expect(pairing.isAllowed("slack", "U123")).toBe(true);
+
+    // Reusing consumed code fails
+    expect(pairing.approveCode(pending.code!)).toBeNull();
+
+    // Revoking immediately blocks peer
+    expect(pairing.revokePeer("slack", "U123")).toBe(true);
+    expect(pairing.isAllowed("slack", "U123")).toBe(false);
+  });
+
+  test("rejects expired pairing codes", () => {
+    const store = new SqliteStore(":memory:");
+    stores.push(store);
+    let nowMs = 1_700_000_000_000;
+
+    const pairing = new PairingManager({
+      store,
+      codeTtlMs: 5_000,
+      now: () => nowMs,
+    });
+
+    const pending = pairing.requestPairing("discord", "D456");
+    nowMs += 10_000; // advance past TTL
+
+    expect(pairing.approveCode(pending.code!)).toBeNull();
+    expect(pairing.isAllowed("discord", "D456")).toBe(false);
+    expect(pairing.getPairing("discord", "D456")?.status).toBe("expired");
+  });
+
+  test("supports static allowedUsers allowlists and in-memory fallback", () => {
+    const pairing = new PairingManager({
+      allowedUsers: {
+        telegram: ["admin-1"],
+      },
+    });
+
+    expect(pairing.isAllowed("telegram", "admin-1")).toBe(true);
+    expect(pairing.isAllowed("telegram", "stranger")).toBe(false);
+    expect(pairing.isAllowed("slack", "admin-1")).toBe(false);
+
+    const req = pairing.requestPairing("telegram", "stranger");
+    expect(pairing.approveCode(req.code!)?.status).toBe("approved");
+    expect(pairing.isAllowed("telegram", "stranger")).toBe(true);
+  });
+});
+
+describe("CronScheduler", () => {
+  const schedulers: CronScheduler[] = [];
+
+  afterEach(() => {
+    while (schedulers.length > 0) {
+      schedulers.pop()?.stop();
+    }
+  });
+
+  test("matches standard 5-field cron expressions", () => {
+    const date = new Date(2026, 3, 15, 9, 30, 0); // Wed Apr 15 2026 09:30 (day 3)
+    expect(matchesCronExpression("* * * * *", date)).toBe(true);
+    expect(matchesCronExpression("30 9 15 4 3", date)).toBe(true);
+    expect(matchesCronExpression("*/15 9-17 * * 1-5", date)).toBe(true);
+    expect(matchesCronExpression("0,30 9 * * *", date)).toBe(true);
+    expect(matchesCronExpression("15 9 * * *", date)).toBe(false);
+    expect(matchesCronExpression("30 10 * * *", date)).toBe(false);
+    expect(matchesCronExpression("30 9 * * 0", date)).toBe(false);
+  });
+
+  test("deterministic no_agent pre-check skips LLM when condition is false and wakes when true", async () => {
+    const laneScheduler = new LaneScheduler();
+    let llmWakeups = 0;
+    const wakeupPrompts: string[] = [];
+    let conditionMet = false;
+
+    const cron = new CronScheduler({
+      laneScheduler,
+      onWakeup: async (ctx) => {
+        llmWakeups += 1;
+        wakeupPrompts.push(ctx.prompt);
+        return { woken: true };
+      },
+    });
+    schedulers.push(cron);
+
+    cron.register({
+      id: "ci-monitor",
+      schedule: "*/5 * * * *",
+      prompt: "Investigate failing CI build",
+      noAgent: true,
+      preCheck: async () => conditionMet,
+    });
+
+    // Condition is false -> must NOT wake LLM
+    const skippedResult = await cron.triggerNow("ci-monitor");
+    expect(skippedResult.skipped).toBe(true);
+    expect(skippedResult.reason).toBe("precheck_false");
+    expect(llmWakeups).toBe(0);
+
+    // Condition becomes true -> routes wakeup into LaneScheduler & wakes LLM
+    conditionMet = true;
+    const wokenResult = await cron.triggerNow("ci-monitor");
+    expect(wokenResult.skipped).toBe(false);
+    expect(llmWakeups).toBe(1);
+    expect(wakeupPrompts).toEqual(["Investigate failing CI build"]);
+  });
+
+  test("executes interval jobs when started and stops cleanly", async () => {
+    let calls = 0;
+    const cron = new CronScheduler({
+      onWakeup: async () => {
+        calls += 1;
+      },
+    });
+    schedulers.push(cron);
+
+    cron.register({
+      id: "fast-poll",
+      intervalMs: 30,
+      prompt: "Check status",
+    });
+
+    cron.start();
+    await Bun.sleep(105);
+    cron.stop();
+
+    const countAfterStop = calls;
+    expect(countAfterStop).toBeGreaterThanOrEqual(2);
+
+    await Bun.sleep(70);
+    expect(calls).toBe(countAfterStop);
+  });
+});
