@@ -37,6 +37,67 @@ export interface CheckpointManagerLike {
   ): Promise<ForkCheckpointResult>;
 }
 
+/** Summary of a registered marketplace returned by {@link MarketplaceManagerLike}. */
+export interface MarketplaceListItem {
+  name: string;
+  source: unknown;
+  installLocation: string;
+  lastUpdated: string;
+  pluginCount?: number;
+}
+
+/** Catalog search entry returned by {@link MarketplaceManagerLike}. */
+export interface CatalogSearchItem {
+  pluginId: string;
+  marketplace: string;
+  entry: {
+    name: string;
+    description?: string;
+    version?: string;
+    category?: string;
+    tags?: string[];
+  };
+  installed?: boolean;
+  blocked?: boolean;
+}
+
+/** Installed plugin entry returned by {@link MarketplaceManagerLike}. */
+export interface InstalledPluginListItem {
+  pluginId: string;
+  scope: string;
+  projectPath?: string;
+  installPath: string;
+  version: string;
+  sha256?: string;
+}
+
+/** Structural interface matching `@harness/extensibility` `MarketplaceManager`. */
+export interface MarketplaceManagerLike {
+  listMarketplaces(): Promise<MarketplaceListItem[]> | MarketplaceListItem[];
+  searchCatalog(
+    query?: string,
+    filters?: { category?: string; marketplace?: string; tag?: string },
+  ): Promise<CatalogSearchItem[]> | CatalogSearchItem[];
+  installPlugin(
+    pluginId: string,
+    opts?: {
+      scope?: "managed" | "user" | "project" | "local";
+      projectPath?: string;
+    },
+  ): Promise<unknown>;
+  removePlugin(
+    pluginId: string,
+    opts?: {
+      scope?: "managed" | "user" | "project" | "local";
+      projectPath?: string;
+    },
+  ): Promise<unknown>;
+  listInstalled(filter?: {
+    scope?: "managed" | "user" | "project" | "local";
+    projectPath?: string;
+  }): Promise<InstalledPluginListItem[]> | InstalledPluginListItem[];
+}
+
 /** Supported interactive and RPC slash commands. */
 export type SlashCommandName =
   | "/undo"
@@ -47,6 +108,7 @@ export type SlashCommandName =
   | "/handoff"
   | "/mode"
   | "/model"
+  | "/plugin"
   | "/help"
   | "/clear"
   | "/exit"
@@ -58,6 +120,7 @@ export interface SlashCommandContext {
   workspaceDir: string;
   shadowGit?: ShadowGit;
   checkpointManager?: CheckpointManagerLike;
+  marketplaceManager?: MarketplaceManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
   getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -96,6 +159,9 @@ export interface SlashCommandResult {
   compaction?: CompactionResult;
   mode?: ApprovalMode;
   modelId?: string;
+  plugins?: InstalledPluginListItem[];
+  marketplaces?: MarketplaceListItem[];
+  searchResults?: CatalogSearchItem[];
   shouldExit?: boolean;
   shouldClear?: boolean;
 }
@@ -122,6 +188,7 @@ const KNOWN_COMMANDS = new Set<string>([
   "/handoff",
   "/mode",
   "/model",
+  "/plugin",
   "/help",
   "/clear",
   "/exit",
@@ -377,6 +444,7 @@ export async function executeSlashCommand(
           "  /handoff  Summarize current session and hand off to a fresh session",
           "  /mode     Inspect or switch approval mode (manual|agent_auto|classifier_auto|full_auto)",
           "  /model    Inspect or switch active model ID",
+          "  /plugin   Manage plugins (list | search [query] | install <id> | remove <id>)",
           "  /clear    Clear transcript view",
           "  /help     Show this help message",
           "  /exit     Exit the CLI",
@@ -848,6 +916,192 @@ export async function executeSlashCommand(
         return {
           handled: true,
           command: "/model",
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    case "/plugin": {
+      if (!ctx.marketplaceManager) {
+        return {
+          handled: true,
+          command: "/plugin",
+          ok: false,
+          message: "MarketplaceManager is not configured for this session.",
+        };
+      }
+
+      const args = trimmed.slice(cmd.length).trim();
+      const tokens = args ? args.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "list").toLowerCase();
+
+      try {
+        if (sub === "list") {
+          const [installed, marketplaces] = await Promise.all([
+            ctx.marketplaceManager.listInstalled(),
+            ctx.marketplaceManager.listMarketplaces(),
+          ]);
+          const lines: string[] = [];
+          lines.push(`Installed plugins (${installed.length}):`);
+          if (installed.length === 0) {
+            lines.push("  (none)");
+          } else {
+            for (const p of installed) {
+              lines.push(
+                `  - ${p.pluginId} (${p.version}, scope: ${p.scope}${p.projectPath ? `, project: ${p.projectPath}` : ""})`,
+              );
+            }
+          }
+          lines.push(`Marketplaces (${marketplaces.length}):`);
+          if (marketplaces.length === 0) {
+            lines.push("  (none)");
+          } else {
+            for (const m of marketplaces) {
+              lines.push(
+                `  - ${m.name} (${m.pluginCount ?? 0} plugin(s))`,
+              );
+            }
+          }
+          return {
+            handled: true,
+            command: "/plugin",
+            ok: true,
+            plugins: installed,
+            marketplaces,
+            message: lines.join("\n"),
+          };
+        }
+
+        if (sub === "search") {
+          const query = tokens.slice(1).join(" ").trim() || undefined;
+          const results = await ctx.marketplaceManager.searchCatalog(query);
+          if (results.length === 0) {
+            return {
+              handled: true,
+              command: "/plugin",
+              ok: true,
+              searchResults: [],
+              message: query
+                ? `No plugins found matching "${query}".`
+                : "No plugins found in known marketplaces.",
+            };
+          }
+          const lines = results.map(
+            (r) =>
+              `  - ${r.pluginId}${r.entry.version ? `@${r.entry.version}` : ""}${r.installed ? " [installed]" : ""}${r.blocked ? " [blocked]" : ""}${r.entry.description ? ` — ${r.entry.description}` : ""}`,
+          );
+          return {
+            handled: true,
+            command: "/plugin",
+            ok: true,
+            searchResults: results,
+            message: [`Catalog matches (${results.length}):`, ...lines].join("\n"),
+          };
+        }
+
+        if (sub === "install" || sub === "remove") {
+          const rest = tokens.slice(1);
+          let targetId: string | undefined;
+          let scope: "managed" | "user" | "project" | "local" | undefined;
+          for (let i = 0; i < rest.length; i += 1) {
+            const tok = rest[i]!;
+            if (tok === "--scope" && rest[i + 1]) {
+              const s = rest[i + 1]!;
+              if (
+                s === "managed" ||
+                s === "user" ||
+                s === "project" ||
+                s === "local"
+              ) {
+                scope = s;
+              }
+              i += 1;
+            } else if (!targetId) {
+              targetId = tok;
+            }
+          }
+
+          if (!targetId) {
+            return {
+              handled: true,
+              command: "/plugin",
+              ok: false,
+              message: `Usage: /plugin ${sub} <plugin@marketplace> [--scope user|project|local]`,
+            };
+          }
+
+          if (sub === "install") {
+            await ctx.marketplaceManager.installPlugin(targetId, {
+              ...(scope ? { scope } : {}),
+              projectPath: ctx.workspaceDir,
+            });
+            return {
+              handled: true,
+              command: "/plugin",
+              ok: true,
+              message: `Installed plugin ${targetId}.`,
+            };
+          }
+
+          if (scope) {
+            await ctx.marketplaceManager.removePlugin(targetId, {
+              scope,
+              projectPath: ctx.workspaceDir,
+            });
+          } else {
+            const [wsInstalled, userInstalled] = await Promise.all([
+              ctx.marketplaceManager.listInstalled({ projectPath: ctx.workspaceDir }),
+              ctx.marketplaceManager.listInstalled({ scope: "user" }),
+            ]);
+            const seen = new Set<string>();
+            const matching = [...wsInstalled, ...userInstalled].filter((item) => {
+              if (item.pluginId !== targetId) return false;
+              const k = `${item.scope}:${item.projectPath ?? ""}`;
+              if (seen.has(k)) return false;
+              seen.add(k);
+              return true;
+            });
+            if (matching.length > 0) {
+              for (const item of matching) {
+                const matchedScope = item.scope;
+                if (
+                  matchedScope === "user" ||
+                  matchedScope === "project" ||
+                  matchedScope === "local" ||
+                  matchedScope === "managed"
+                ) {
+                  await ctx.marketplaceManager.removePlugin(targetId, {
+                    scope: matchedScope,
+                    projectPath: item.projectPath ?? ctx.workspaceDir,
+                  });
+                }
+              }
+            } else {
+              await ctx.marketplaceManager.removePlugin(targetId, {
+                projectPath: ctx.workspaceDir,
+              });
+            }
+          }
+          return {
+            handled: true,
+            command: "/plugin",
+            ok: true,
+            message: `Removed plugin ${targetId}.`,
+          };
+        }
+
+        return {
+          handled: true,
+          command: "/plugin",
+          ok: false,
+          message:
+            "Usage: /plugin [list | search [query] | install <id> | remove <id>]",
+        };
+      } catch (err) {
+        return {
+          handled: true,
+          command: "/plugin",
           ok: false,
           message: err instanceof Error ? err.message : String(err),
         };

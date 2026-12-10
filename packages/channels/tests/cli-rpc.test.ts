@@ -1596,4 +1596,237 @@ describe("CLI & Headless JSON-RPC", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("executeSlashCommand handles /plugin list|search|install|remove and harness marketplace CLI --json", async () => {
+    const dir = createTempDir("harness-plugin-cli-");
+    const stateDir = join(dir, "state");
+    const workspace = join(dir, "workspace");
+    const mktDir = join(dir, "mkt");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(mktDir, ".harness-plugin"), { recursive: true });
+    mkdirSync(join(mktDir, "plugins", "demo", ".harness-plugin"), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(mktDir, "plugins", "demo", ".harness-plugin", "plugin.json"),
+      JSON.stringify({ name: "demo", version: "1.0.0", description: "Demo plugin" }),
+      "utf8",
+    );
+    writeFileSync(
+      join(mktDir, ".harness-plugin", "marketplace.json"),
+      JSON.stringify({
+        name: "acme",
+        plugins: [
+          {
+            name: "demo",
+            source: "./plugins/demo",
+            description: "Demo helper plugin",
+            version: "1.0.0",
+            category: "utilities",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const captureStream = () => {
+      let text = "";
+      const stream = new PassThrough();
+      stream.on("data", (chunk) => {
+        text += chunk.toString("utf8");
+      });
+      return { stream, getText: () => text };
+    };
+
+    try {
+      // Unconfigured /plugin returns clean handled error
+      expect(isSlashCommand("/plugin")).toBe(true);
+      const unconfigured = await executeSlashCommand("/plugin", {
+        sessionId: "sess-plugin",
+        workspaceDir: workspace,
+      });
+      expect(unconfigured.handled).toBe(true);
+      expect(unconfigured.ok).toBe(false);
+
+      // CLI: harness marketplace add ... --json
+      const addOut = captureStream();
+      const addErr = captureStream();
+      const addCode = await runCli(
+        [
+          "marketplace",
+          "add",
+          "acme",
+          mktDir,
+          "--state-dir",
+          stateDir,
+          "--workspace",
+          workspace,
+          "--json",
+        ],
+        { stdout: addOut.stream, stderr: addErr.stream, sandboxActive: false },
+      );
+      expect(addCode).toBe(0);
+      const addJson = JSON.parse(addOut.getText().trim());
+      expect(addJson.ok).toBe(true);
+      expect(addJson.name).toBe("acme");
+
+      // CLI: harness marketplace search demo --json
+      const searchOut = captureStream();
+      const searchCode = await runCli(
+        [
+          "marketplace",
+          "search",
+          "demo",
+          "--state-dir",
+          stateDir,
+          "--workspace",
+          workspace,
+          "--json",
+        ],
+        { stdout: searchOut.stream, stderr: captureStream().stream, sandboxActive: false },
+      );
+      expect(searchCode).toBe(0);
+      const searchJson = JSON.parse(searchOut.getText().trim());
+      expect(searchJson.ok).toBe(true);
+      expect(searchJson.results.length).toBe(1);
+      expect(searchJson.results[0].pluginId).toBe("demo@acme");
+
+      // CLI: harness marketplace install demo@acme --scope project --json
+      const installOut = captureStream();
+      const installCode = await runCli(
+        [
+          "marketplace",
+          "install",
+          "demo@acme",
+          "--scope",
+          "project",
+          "--state-dir",
+          stateDir,
+          "--workspace",
+          workspace,
+          "--json",
+        ],
+        { stdout: installOut.stream, stderr: captureStream().stream, sandboxActive: false },
+      );
+      expect(installCode).toBe(0);
+      const installJson = JSON.parse(installOut.getText().trim());
+      expect(installJson.ok).toBe(true);
+
+      // CLI: harness marketplace list --json
+      const listOut = captureStream();
+      const listCode = await runCli(
+        [
+          "marketplace",
+          "list",
+          "--state-dir",
+          stateDir,
+          "--workspace",
+          workspace,
+          "--json",
+        ],
+        { stdout: listOut.stream, stderr: captureStream().stream, sandboxActive: false },
+      );
+      expect(listCode).toBe(0);
+      const listJson = JSON.parse(listOut.getText().trim());
+      expect(listJson.ok).toBe(true);
+      expect(listJson.marketplaces.length).toBe(1);
+      expect(listJson.installed.length).toBe(1);
+
+      // CLI: harness marketplace verify --json
+      const verifyOut = captureStream();
+      const verifyCode = await runCli(
+        [
+          "marketplace",
+          "verify",
+          "--state-dir",
+          stateDir,
+          "--workspace",
+          workspace,
+          "--json",
+        ],
+        { stdout: verifyOut.stream, stderr: captureStream().stream, sandboxActive: false },
+      );
+      expect(verifyCode).toBe(0);
+      const verifyJson = JSON.parse(verifyOut.getText().trim());
+      expect(verifyJson.ok).toBe(true);
+      expect(verifyJson.valid).toBe(true);
+
+      // CLI: harness marketplace update acme --json
+      const updateOut = captureStream();
+      const updateCode = await runCli(
+        [
+          "marketplace",
+          "update",
+          "acme",
+          "--state-dir",
+          stateDir,
+          "--workspace",
+          workspace,
+          "--json",
+        ],
+        { stdout: updateOut.stream, stderr: captureStream().stream, sandboxActive: false },
+      );
+      expect(updateCode).toBe(0);
+      expect(JSON.parse(updateOut.getText().trim()).ok).toBe(true);
+
+      // Slash command /plugin against MarketplaceManager
+      const { MarketplaceManager } = await import("../../extensibility/src/index");
+      const manager = new MarketplaceManager({ stateDir, workspaceDir: workspace });
+
+      const slashList = await executeSlashCommand("/plugin list", {
+        sessionId: "sess-plugin",
+        workspaceDir: workspace,
+        marketplaceManager: manager,
+      });
+      expect(slashList.handled).toBe(true);
+      expect(slashList.ok).toBe(true);
+      expect(slashList.message).toContain("demo@acme");
+      expect(slashList.message).toContain("acme");
+
+      const slashSearch = await executeSlashCommand("/plugin search demo", {
+        sessionId: "sess-plugin",
+        workspaceDir: workspace,
+        marketplaceManager: manager,
+      });
+      expect(slashSearch.ok).toBe(true);
+      expect(slashSearch.message).toContain("demo@acme");
+
+      const slashRemove = await executeSlashCommand("/plugin remove demo@acme", {
+        sessionId: "sess-plugin",
+        workspaceDir: workspace,
+        marketplaceManager: manager,
+      });
+      expect(slashRemove.ok).toBe(true);
+
+      const slashInstall = await executeSlashCommand("/plugin install demo@acme", {
+        sessionId: "sess-plugin",
+        workspaceDir: workspace,
+        marketplaceManager: manager,
+      });
+      expect(slashInstall.ok).toBe(true);
+
+      // CLI: harness marketplace remove demo@acme --scope project --json
+      const rmOut = captureStream();
+      const rmCode = await runCli(
+        [
+          "marketplace",
+          "remove",
+          "demo@acme",
+          "--scope",
+          "project",
+          "--state-dir",
+          stateDir,
+          "--workspace",
+          workspace,
+          "--json",
+        ],
+        { stdout: rmOut.stream, stderr: captureStream().stream, sandboxActive: false },
+      );
+      expect(rmCode).toBe(0);
+      expect(JSON.parse(rmOut.getText().trim()).ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

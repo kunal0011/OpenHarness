@@ -103,6 +103,15 @@ export const PluginSourceSchema = z.union([
 ]);
 export type PluginSource = z.infer<typeof PluginSourceSchema>;
 
+const PluginDependencyItemSchema = z.union([
+  PluginIdSchema,
+  z.object({
+    plugin: PluginIdSchema,
+    version: SemverOrRefSchema.optional(),
+    optional: z.boolean().optional(),
+  }),
+]);
+
 /** Entry describing a single plugin inside a marketplace catalog. */
 export const PluginMarketplaceEntrySchema = z.object({
   name: MarketplaceNameSchema,
@@ -118,6 +127,12 @@ export const PluginMarketplaceEntrySchema = z.object({
   tags: z.array(z.string().min(1)).optional(),
   strict: z.boolean().optional(),
   sha256: z.string().regex(SHA256_HEX_REGEX, "Expected 64-char SHA-256 hex digest").optional(),
+  dependencies: z
+    .union([
+      z.array(PluginDependencyItemSchema),
+      z.record(PluginIdSchema, SemverOrRefSchema),
+    ])
+    .optional(),
 });
 export type PluginMarketplaceEntry = z.infer<typeof PluginMarketplaceEntrySchema>;
 
@@ -132,6 +147,7 @@ export const PluginMarketplaceSchema = z.object({
       pluginRoot: z.string().min(1).optional(),
     })
     .optional(),
+  allowCrossMarketplaceDependenciesOn: z.array(MarketplaceNameSchema).optional(),
   plugins: z.array(PluginMarketplaceEntrySchema),
 });
 export type PluginMarketplace = z.infer<typeof PluginMarketplaceSchema>;
@@ -327,15 +343,6 @@ export const PluginSettingsSchema = z
 export type PluginSettings = z.infer<typeof PluginSettingsSchema>;
 
 const PathOrPathsSchema = z.union([z.string().min(1), z.array(z.string().min(1))]);
-
-const PluginDependencyItemSchema = z.union([
-  PluginIdSchema,
-  z.object({
-    plugin: PluginIdSchema,
-    version: SemverOrRefSchema.optional(),
-    optional: z.boolean().optional(),
-  }),
-]);
 
 /** Atomic bundle manifest (`plugin.json`) schema. Top-level unknown keys strip; security-sensitive blocks are `.strict()`. */
 export const PluginManifestSchema = z.object({

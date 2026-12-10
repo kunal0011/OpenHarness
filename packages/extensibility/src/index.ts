@@ -128,3 +128,40 @@ export {
   validateOfficialNameSource,
   verifySha256,
 } from "./trust-policy";
+
+export {
+  DefaultMarketplaceFetcher,
+  MarketplaceReconciler,
+  computeDirectorySha256,
+  findCanonicalGitRoot,
+  loadMarketplaceManifestFromDir,
+  loadPluginManifestFromDir,
+  resolveDependencyClosure,
+  verifyAndDemote,
+  type DependencyClosureResult,
+  type FetchMarketplaceResult,
+  type FetchPluginResult,
+  type MarketplaceDiff,
+  type MarketplaceFetcher,
+  type MarketplaceReconcilerOptions,
+  type ReconcileIntent,
+  type ReconcileReport,
+  type ScopedEnabledPlugins,
+  type VerifyAndDemoteResult,
+} from "./reconciler";
+
+export {
+  InstallDeepLinkSchema,
+  MarketplaceManager,
+  parseInstallDeepLink,
+  type CatalogSearchResult,
+  type InstallDeepLink,
+  type InstallPluginOptions,
+  type InstalledPluginSummary,
+  type MarketplaceManagerOptions,
+  type MarketplaceSettingsFile,
+  type MarketplaceSummary,
+  type RemovePluginOptions,
+  type SearchCatalogFilters,
+  type VerifyInstalledResult,
+} from "./marketplace-manager";

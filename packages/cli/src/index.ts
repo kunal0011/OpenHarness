@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { LanguageModel } from "ai";
@@ -30,10 +30,15 @@ import {
   type SessionId,
 } from "@harness/core";
 import {
+  MarketplaceManager,
+  MarketplaceSourceSchema,
   McpManager,
   PluginHost,
+  PluginScopeSchema,
   SkillLoader,
   TokenVault,
+  type MarketplaceSource,
+  type PluginScope,
 } from "@harness/extensibility";
 import {
   CronScheduler,
@@ -97,6 +102,7 @@ const CLI_SUBCOMMANDS = new Set<ParsedCliArgs["command"]>([
   "acp",
   "web",
   "gateway",
+  "marketplace",
   "undo",
   "redo",
   "help",
@@ -115,6 +121,7 @@ export interface CliRuntimeOverrides {
   permissionEngine?: PermissionEngine;
   safetyReviewer?: SafetyReviewer;
   pluginHost?: PluginHost;
+  marketplaceManager?: MarketplaceManager;
   tokenVault?: TokenVault;
   skillLoader?: SkillLoader;
   mcpManager?: McpManager;
@@ -140,6 +147,7 @@ export interface ParsedCliArgs {
     | "acp"
     | "web"
     | "gateway"
+    | "marketplace"
     | "undo"
     | "redo"
     | "help"
@@ -154,6 +162,8 @@ export interface ParsedCliArgs {
   port?: number;
   mode?: ApprovalMode;
   sandbox?: CliSandboxFlag;
+  scope?: PluginScope;
+  positional?: string[];
   prompt?: string;
   error?: string;
 }
@@ -171,6 +181,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let port: number | undefined;
   let mode: ApprovalMode | undefined;
   let sandbox: CliSandboxFlag | undefined;
+  let scope: PluginScope | undefined;
   let promptFlag: string | undefined;
   const positional: string[] = [];
 
@@ -290,6 +301,20 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       sandbox = val as CliSandboxFlag;
       continue;
     }
+    if (flagName === "--scope") {
+      const val = takeValue();
+      if (!val) return { command, json, error: `Missing value for ${flagName}` };
+      const parsedScope = PluginScopeSchema.safeParse(val);
+      if (!parsedScope.success) {
+        return {
+          command,
+          json,
+          error: `Invalid --scope value: ${val}. Expected one of: user, project, local, managed`,
+        };
+      }
+      scope = parsedScope.data;
+      continue;
+    }
     if (token === "--") {
       positional.push(...args.slice(i + 1));
       break;
@@ -331,6 +356,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     port,
     mode,
     sandbox,
+    ...(scope ? { scope } : {}),
+    ...(positional.length > 0 ? { positional } : {}),
     prompt,
   };
 }
@@ -346,6 +373,7 @@ export function formatHelpText(): string {
     "  harness acp [options]              Start IDE ACP stdio JSON-RPC 2.0 adapter",
     "  harness web [--port <n>]           Start Gateway with thin Web UI bundle",
     "  harness gateway [--port <n>]       Start local-first HTTP/SSE/WS Gateway",
+    "  harness marketplace <subcmd>       Manage plugin marketplaces & installs",
     "  harness undo [--json]              Undo last ShadowGit workspace snapshot",
     "  harness redo [--json]              Redo last undone ShadowGit snapshot",
     "",
@@ -357,6 +385,7 @@ export function formatHelpText(): string {
     "      --max-steps <n>                Maximum agent loop steps per turn",
     "      --mode <mode>                  Approval mode: manual, agent_auto, classifier_auto, full_auto",
     "      --sandbox <backend>            Sandbox backend: auto, seatbelt, bwrap, docker, off",
+    "      --scope <scope>                Marketplace/plugin scope: user, project, local",
     "      --host <addr>                  Bind address for gateway/web (default: 127.0.0.1)",
     "      --port <n>                     Bind port for gateway/web (default: 18789)",
     "      --json                         Emit structured JSON output",
@@ -370,6 +399,7 @@ export function formatHelpText(): string {
     "  /fork      Fork session from checkpoint (/fork <id> [title])",
     "  /mode      Inspect or switch approval mode (/mode <mode>)",
     "  /model     Inspect or switch active model (/model <id>)",
+    "  /plugin    Manage plugins (/plugin [list|search [q]|install <id>|remove <id>])",
     "  /compact   Compact active session context",
     "  /handoff   Summarize session and seed a fresh handoff session",
     "  /clear     Clear transcript view (TUI)",
@@ -589,6 +619,13 @@ export async function createRuntime(
     }
 
     const pluginHost = overrides.pluginHost ?? new PluginHost();
+    const marketplaceManager =
+      overrides.marketplaceManager ??
+      new MarketplaceManager({
+        stateDir,
+        workspaceDir,
+        tokenVault,
+      });
     const skillLoader =
       overrides.skillLoader ??
       new SkillLoader({
@@ -801,6 +838,7 @@ export async function createRuntime(
       safetyReviewer,
       approvalPolicy,
       pluginHost,
+      marketplaceManager,
       tokenVault,
       skillLoader,
       mcpManager,
@@ -892,6 +930,197 @@ export async function runCli(
         stderr.write(`${res.reason ?? `${parsed.command} failed`}\n`);
       }
       return res.ok ? 0 : 1;
+    }
+
+    if (parsed.command === "marketplace") {
+      const args = parsed.positional ?? [];
+      const sub = (args[0] ?? "list").toLowerCase();
+      const emit = (payload: Record<string, unknown>, text: string): void => {
+        if (parsed.json) {
+          stdout.write(`${JSON.stringify(payload)}\n`);
+        } else {
+          stdout.write(`${text}\n`);
+        }
+      };
+      const emitError = (error: string): number => {
+        if (parsed.json) {
+          stdout.write(`${JSON.stringify({ ok: false, error })}\n`);
+        } else {
+          stderr.write(`Error: ${error}\n`);
+        }
+        return 1;
+      };
+
+      const parseMarketplaceSourceArg = (raw: string): MarketplaceSource => {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith("{")) {
+          return MarketplaceSourceSchema.parse(JSON.parse(trimmed) as unknown);
+        }
+        if (trimmed.startsWith("github:")) {
+          return MarketplaceSourceSchema.parse({
+            source: "github",
+            repo: trimmed.slice("github:".length),
+          });
+        }
+        if (trimmed.startsWith("npm:")) {
+          return MarketplaceSourceSchema.parse({
+            source: "npm",
+            package: trimmed.slice("npm:".length),
+          });
+        }
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+          if (trimmed.endsWith(".git")) {
+            return MarketplaceSourceSchema.parse({ source: "git", url: trimmed });
+          }
+          return MarketplaceSourceSchema.parse({ source: "url", url: trimmed });
+        }
+        const resolvedPath = resolve(trimmed);
+        if (
+          (existsSync(resolvedPath) && statSync(resolvedPath).isFile()) ||
+          trimmed.endsWith(".json")
+        ) {
+          return MarketplaceSourceSchema.parse({ source: "file", path: trimmed });
+        }
+        return MarketplaceSourceSchema.parse({ source: "directory", path: trimmed });
+      };
+
+      try {
+        switch (sub) {
+          case "list": {
+            const [marketplaces, installed] = await Promise.all([
+              runtime.marketplaceManager.listMarketplaces(),
+              runtime.marketplaceManager.listInstalled(
+                parsed.scope
+                  ? { scope: parsed.scope, projectPath: runtime.workspaceDir }
+                  : undefined,
+              ),
+            ]);
+            const lines = [
+              `Marketplaces (${marketplaces.length}):`,
+              ...marketplaces.map((m) => `  - ${m.name} (${m.pluginCount} plugin(s))`),
+              `Installed plugins (${installed.length}):`,
+              ...installed.map(
+                (p) => `  - ${p.pluginId} (${p.version}, scope: ${p.scope})`,
+              ),
+            ];
+            emit({ ok: true, marketplaces, installed }, lines.join("\n"));
+            return 0;
+          }
+
+          case "search": {
+            const query = args.slice(1).join(" ").trim() || undefined;
+            const results = await runtime.marketplaceManager.searchCatalog(query);
+            const lines =
+              results.length === 0
+                ? ["No matching plugins found."]
+                : results.map(
+                    (r) =>
+                      `  - ${r.pluginId}${r.entry.version ? `@${r.entry.version}` : ""}${r.installed ? " [installed]" : ""}${r.entry.description ? ` — ${r.entry.description}` : ""}`,
+                  );
+            emit({ ok: true, query: query ?? null, results }, lines.join("\n"));
+            return 0;
+          }
+
+          case "add": {
+            const name = args[1];
+            const sourceRaw = args[2];
+            if (!name || !sourceRaw) {
+              return emitError(
+                "Usage: harness marketplace add <name> <source-json-or-path-or-url> [--scope user|project|local]",
+              );
+            }
+            const source = parseMarketplaceSourceArg(sourceRaw);
+            const report = await runtime.marketplaceManager.addMarketplace(
+              name,
+              source,
+              parsed.scope ?? "user",
+            );
+            emit(
+              { ok: true, name, source, scope: parsed.scope ?? "user", report },
+              `Added marketplace '${name}'.`,
+            );
+            return 0;
+          }
+
+          case "install": {
+            const pluginId = args[1];
+            if (!pluginId) {
+              return emitError(
+                "Usage: harness marketplace install <plugin@marketplace> [--scope user|project|local]",
+              );
+            }
+            const report = await runtime.marketplaceManager.installPlugin(pluginId, {
+              scope: parsed.scope ?? "user",
+              projectPath: runtime.workspaceDir,
+            });
+            emit(
+              { ok: true, pluginId, scope: parsed.scope ?? "user", report },
+              `Installed plugin '${pluginId}'.`,
+            );
+            return 0;
+          }
+
+          case "update": {
+            const name = args[1];
+            const report = await runtime.marketplaceManager.updateMarketplaces(name);
+            emit(
+              { ok: true, name: name ?? null, report },
+              name
+                ? `Updated marketplace '${name}'.`
+                : "Updated all marketplaces.",
+            );
+            return 0;
+          }
+
+          case "remove": {
+            const target = args[1];
+            if (!target) {
+              return emitError(
+                "Usage: harness marketplace remove <name-or-plugin> [--scope user|project|local]",
+              );
+            }
+            if (target.includes("@")) {
+              const report = await runtime.marketplaceManager.removePlugin(target, {
+                scope: parsed.scope ?? "user",
+                projectPath: runtime.workspaceDir,
+              });
+              emit(
+                { ok: true, target, kind: "plugin", report },
+                `Removed plugin '${target}'.`,
+              );
+            } else {
+              const report = await runtime.marketplaceManager.removeMarketplace(
+                target,
+                parsed.scope ?? "user",
+              );
+              emit(
+                { ok: true, target, kind: "marketplace", report },
+                `Removed marketplace '${target}'.`,
+              );
+            }
+            return 0;
+          }
+
+          case "verify": {
+            const result = await runtime.marketplaceManager.verifyInstalled();
+            const lines = result.valid
+              ? [`Verified ${result.verified.length} installed plugin(s).`]
+              : [
+                  `Verification failed (${result.failures.length} failure(s)):`,
+                  ...result.failures.map((f) => `  - ${f.pluginId}: ${f.reason}`),
+                ];
+            emit({ ok: result.valid, ...result }, lines.join("\n"));
+            return result.valid ? 0 : 1;
+          }
+
+          default:
+            return emitError(
+              `Unknown marketplace subcommand '${sub}'. Expected: search, add, install, update, remove, verify, list`,
+            );
+        }
+      } catch (err) {
+        return emitError(err instanceof Error ? err.message : String(err));
+      }
     }
 
     if (parsed.command === "ask") {
@@ -1002,6 +1231,7 @@ export async function runCli(
         laneScheduler: runtime.laneScheduler,
         shadowGit: runtime.shadowGit,
         checkpointManager: runtime.checkpointManager,
+        marketplaceManager: runtime.marketplaceManager,
         store: runtime.store,
         getTree: runtime.getTree,
         workspaceDir: runtime.workspaceDir,
@@ -1159,6 +1389,7 @@ export async function runCli(
         laneScheduler: runtime.laneScheduler,
         shadowGit: runtime.shadowGit,
         checkpointManager: runtime.checkpointManager,
+        marketplaceManager: runtime.marketplaceManager,
         store: runtime.store,
         getTree: runtime.getTree,
         sessionId,

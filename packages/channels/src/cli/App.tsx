@@ -19,6 +19,7 @@ import {
   executeSlashCommand,
   recordPostTurnCheckpoint,
   type CheckpointManagerLike,
+  type MarketplaceManagerLike,
   type SlashCommandContext,
 } from "./commands";
 
@@ -63,6 +64,7 @@ export interface AppProps {
   laneScheduler?: LaneScheduler;
   shadowGit?: ShadowGit;
   checkpointManager?: CheckpointManagerLike;
+  marketplaceManager?: MarketplaceManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
   getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -89,6 +91,7 @@ export function App(props: AppProps): React.JSX.Element {
     laneScheduler,
     shadowGit,
     checkpointManager,
+    marketplaceManager,
     store,
     tree,
     getTree,
@@ -389,6 +392,7 @@ export function App(props: AppProps): React.JSX.Element {
           workspaceDir,
           shadowGit,
           checkpointManager,
+          marketplaceManager,
           store,
           tree,
           getTree,

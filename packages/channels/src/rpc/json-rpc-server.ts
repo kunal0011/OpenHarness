@@ -20,6 +20,7 @@ import {
   recordPostTurnCheckpoint,
   runWithShadowLock,
   type CheckpointManagerLike,
+  type MarketplaceManagerLike,
   type SlashCommandContext,
 } from "../cli/commands";
 
@@ -67,6 +68,7 @@ export interface JsonRpcServerOptions {
   laneScheduler?: LaneScheduler;
   shadowGit?: ShadowGit;
   checkpointManager?: CheckpointManagerLike;
+  marketplaceManager?: MarketplaceManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
   getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -98,6 +100,7 @@ export class JsonRpcServer {
   private readonly laneScheduler?: LaneScheduler;
   private readonly shadowGit?: ShadowGit;
   private readonly checkpointManager?: CheckpointManagerLike;
+  private readonly marketplaceManager?: MarketplaceManagerLike;
   private readonly store?: SessionStoreLike;
   private readonly tree?: TranscriptTreeLike;
   private readonly getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -130,6 +133,7 @@ export class JsonRpcServer {
     this.laneScheduler = options.laneScheduler;
     this.shadowGit = options.shadowGit;
     this.checkpointManager = options.checkpointManager;
+    this.marketplaceManager = options.marketplaceManager;
     this.store = options.store;
     this.tree = options.tree;
     this.getTree = options.getTree;
@@ -550,6 +554,7 @@ export class JsonRpcServer {
           workspaceDir: this.workspaceDir,
           shadowGit: this.shadowGit,
           checkpointManager: this.checkpointManager,
+          marketplaceManager: this.marketplaceManager,
           store: this.store,
           tree: this.tree,
           getTree: this.getTree,
