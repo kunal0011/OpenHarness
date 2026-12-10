@@ -487,6 +487,14 @@ export class DaemonClient {
     );
   }
 
+  async getModeState(): Promise<{
+    ok: boolean;
+    mode: ApprovalMode;
+    sandboxActive?: boolean;
+  }> {
+    return this.requestJson("/api/mode");
+  }
+
   async setMode(
     sessionId: SessionId,
     mode: ApprovalMode,
@@ -503,6 +511,14 @@ export class DaemonClient {
       method: "POST",
       body: JSON.stringify({ sessionId, mode, ...(reason ? { reason } : {}) }),
     });
+  }
+
+  async getModelState(): Promise<{
+    ok: boolean;
+    modelId: string;
+    models: Array<{ id: string; provider: string; modelName: string }>;
+  }> {
+    return this.requestJson("/api/model");
   }
 
   async setModel(

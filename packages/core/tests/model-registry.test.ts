@@ -8,6 +8,8 @@ import {
   ModelRegistry,
   SpendCapExceededError,
   UnknownModelError,
+  discoverOllamaModels,
+  resolveOllamaBaseUrl,
   type ModelCapabilities,
   type ProviderId,
 } from "../src/index";
@@ -328,5 +330,56 @@ describe("CostTracker", () => {
       SpendCapExceededError,
     );
     expect(tracker.getSessionSpendUsd("sess-2")).toBe(0);
+  });
+
+  test("supports ollama/<model> shorthand, OLLAMA_HOST normalization, and /api/tags discovery", async () => {
+    expect(resolveOllamaBaseUrl({})).toBe("http://127.0.0.1:11434/v1");
+    expect(resolveOllamaBaseUrl({ OLLAMA_HOST: "127.0.0.1:11435" })).toBe(
+      "http://127.0.0.1:11435/v1",
+    );
+    expect(resolveOllamaBaseUrl({ OLLAMA_BASE_URL: "https://ollama.internal/v1/" })).toBe(
+      "https://ollama.internal/v1",
+    );
+
+    const registry = new ModelRegistry({
+      providerFactories: {
+        "openai-compatible": (modelName) =>
+          new MockLanguageModelV3({
+            provider: "ollama",
+            modelId: modelName,
+          }),
+      },
+    });
+    const resolved = registry.resolve("ollama/gemma4:31b-cloud");
+    expect(resolved.modelId).toBe("ollama/gemma4:31b-cloud");
+    expect(resolved.capabilities.provider).toBe("openai-compatible");
+    expect(resolved.capabilities.modelName).toBe("gemma4:31b-cloud");
+
+    const discovered = await discoverOllamaModels({
+      baseUrl: "http://127.0.0.1:11434/v1",
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            models: [{ name: "gemma4:31b-cloud" }, { model: "qwen2.5-coder:7b" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        )) as unknown as typeof fetch,
+    });
+    expect(discovered.map((m) => m.id)).toEqual([
+      "ollama/gemma4:31b-cloud",
+      "ollama/qwen2.5-coder:7b",
+    ]);
+    registry.registerModels(discovered);
+    expect(registry.resolveModelId({ cliFlag: "openai-compatible/qwen2.5-coder:7b" })).toBe(
+      "ollama/qwen2.5-coder:7b",
+    );
+
+    const offline = await discoverOllamaModels({
+      baseUrl: "http://127.0.0.1:11434/v1",
+      fetchFn: (async () => {
+        throw new Error("ECONNREFUSED");
+      }) as unknown as typeof fetch,
+    });
+    expect(offline).toEqual([]);
   });
 });

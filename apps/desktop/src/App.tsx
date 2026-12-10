@@ -51,11 +51,41 @@ const APPROVAL_MODES: readonly ApprovalMode[] = [
 ];
 
 const DEFAULT_MODELS: readonly string[] = [
-  "claude-sonnet-4-6",
-  "claude-opus-4-6",
-  "gpt-5.4",
-  "gemini-2.5-pro",
+  "anthropic/claude-sonnet-4-6",
+  "anthropic/claude-opus-4-6",
+  "openai/gpt-5",
+  "google/gemini-2.5-pro",
+  "openai-compatible/ollama",
 ];
+
+function mergeAvailableModels(
+  activeModelId: string | undefined,
+  discoveredIds: readonly string[] = [],
+  existingIds: readonly string[] = DEFAULT_MODELS,
+): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string | undefined) => {
+    const trimmed = id?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    ordered.push(trimmed);
+  };
+  push(activeModelId);
+  for (const id of discoveredIds) {
+    if (id.startsWith("ollama/")) push(id);
+  }
+  for (const id of discoveredIds) {
+    push(id);
+  }
+  for (const id of existingIds) {
+    push(id);
+  }
+  for (const id of DEFAULT_MODELS) {
+    push(id);
+  }
+  return ordered;
+}
 
 export function App({
   initialDaemonUrl = DEFAULT_LOCAL_DAEMON_URL,
@@ -85,7 +115,10 @@ export function App({
   ]);
   const [activeSessionId, setActiveSessionId] = useState(initialSessionId);
   const [mode, setMode] = useState<ApprovalMode>("manual");
-  const [modelId, setModelId] = useState<string>("claude-sonnet-4-6");
+  const [modelId, setModelId] = useState<string>("anthropic/claude-sonnet-4-6");
+  const [availableModels, setAvailableModels] = useState<string[]>([
+    ...DEFAULT_MODELS,
+  ]);
   const [activeTab, setActiveTab] = useState<AuxTab>("diffs");
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
@@ -320,6 +353,17 @@ export function App({
         );
         break;
       }
+      case "mode.changed": {
+        setMode(ev.mode);
+        break;
+      }
+      case "model.changed": {
+        setModelId(ev.modelId);
+        setAvailableModels((prev) =>
+          mergeAvailableModels(ev.modelId, [], prev),
+        );
+        break;
+      }
       default:
         break;
     }
@@ -331,14 +375,31 @@ export function App({
       client.setTarget(targetUrl, token);
       try {
         await client.connect(sessionId);
-        const [loadedSessions, loadedCheckpoints] = await Promise.all([
-          client.listSessions().catch(() => []),
-          client.listCheckpoints(sessionId).catch(() => []),
-        ]);
+        const [loadedSessions, loadedCheckpoints, modeState, modelState] =
+          await Promise.all([
+            client.listSessions().catch(() => []),
+            client.listCheckpoints(sessionId).catch(() => []),
+            client.getModeState().catch(() => null),
+            client.getModelState().catch(() => null),
+          ]);
         if (loadedSessions.length > 0) {
           setSessions(loadedSessions);
         }
         setCheckpoints(loadedCheckpoints);
+        if (modeState?.mode) {
+          setMode(modeState.mode);
+        }
+        if (modelState) {
+          if (modelState.modelId) {
+            setModelId(modelState.modelId);
+          }
+          const catalogIds = Array.isArray(modelState.models)
+            ? modelState.models.map((m) => m.id)
+            : [];
+          setAvailableModels((prev) =>
+            mergeAvailableModels(modelState.modelId, catalogIds, prev),
+          );
+        }
         setStatusNote("");
       } catch (err) {
         setStatusNote(
@@ -633,7 +694,7 @@ export function App({
                 value={modelId}
                 onChange={(e) => void handleModelChange(e.target.value)}
               >
-                {DEFAULT_MODELS.map((m) => (
+                {availableModels.map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>

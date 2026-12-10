@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { EventBus, type HarnessEvent } from "@harness/core";
+import { EventBus, ModelRegistry, type HarnessEvent } from "@harness/core";
 import { AppBridgeHost, MarketplaceManager } from "@harness/extensibility";
 import { GatewayServer } from "@harness/gateway";
 import { CheckpointManager, JsonlTree, SqliteStore } from "@harness/storage";
@@ -659,5 +659,52 @@ describe("Desktop UI Components & DaemonClient", () => {
       id: "demo@acme",
       scope: "user",
     });
+  });
+
+  test("DaemonClient.getModelState and getModeState hydrate discovered Ollama models and mode from GatewayServer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-desktop-ollama-"));
+    tempDirs.push(dir);
+    const store = new SqliteStore(join(dir, "state.db"));
+    stores.push(store);
+    const modelRegistry = new ModelRegistry();
+    modelRegistry.registerModel({
+      id: "ollama/gemma4:31b-cloud",
+      provider: "openai-compatible",
+      modelName: "gemma4:31b-cloud",
+      contextWindow: 128_000,
+      maxOutputTokens: 8_192,
+      supportsReasoning: false,
+      supportsVision: false,
+      supportsPromptCaching: false,
+      inputCostPer1M: 0,
+      outputCostPer1M: 0,
+    });
+
+    const gw = new GatewayServer({
+      hostname: "127.0.0.1",
+      port: 0,
+      store,
+      modelRegistry,
+      agentEngine: {
+        runTurn: async () => {
+          throw new Error("unused");
+        },
+        getApprovalMode: () => "agent_auto",
+        getModelId: () => "ollama/gemma4:31b-cloud",
+      },
+    });
+    servers.push(gw);
+    const info = await gw.start();
+
+    const client = new DaemonClient({ baseUrl: info.url });
+    const [modeState, modelState] = await Promise.all([
+      client.getModeState(),
+      client.getModelState(),
+    ]);
+    expect(modeState.mode).toBe("agent_auto");
+    expect(modelState.modelId).toBe("ollama/gemma4:31b-cloud");
+    expect(modelState.models.some((m) => m.id === "ollama/gemma4:31b-cloud")).toBe(
+      true,
+    );
   });
 });

@@ -25,6 +25,7 @@ import {
   LaneScheduler,
   ModelRegistry,
   SpaceManager,
+  discoverOllamaModels,
   type ApprovalMode,
   type HarnessEvent,
   type PermissionDecision,
@@ -757,6 +758,16 @@ export async function createRuntime(
       });
 
     const modelRegistry = overrides.modelRegistry ?? new ModelRegistry();
+    if (
+      !overrides.model &&
+      !overrides.modelRegistry &&
+      process.env.HARNESS_OLLAMA_DISCOVERY !== "0"
+    ) {
+      const ollamaModels = await discoverOllamaModels({ timeoutMs: 250 });
+      if (ollamaModels.length > 0) {
+        modelRegistry.registerModels(ollamaModels);
+      }
+    }
     const resolvedModelId = modelRegistry.resolveModelId({
       cliFlag: parsed.modelId,
       envModel: process.env.HARNESS_MODEL,

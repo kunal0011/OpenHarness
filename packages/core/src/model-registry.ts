@@ -326,6 +326,7 @@ export const BUILTIN_MODELS: readonly ModelCapabilities[] = [
 
 const DEFAULT_MODEL_ID = "anthropic/claude-sonnet-4-6";
 const DEFAULT_COOLDOWN_MS = 60_000;
+const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1";
 const KNOWN_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
   "anthropic",
   "openai",
@@ -333,6 +334,97 @@ const KNOWN_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
   "bedrock",
   "openai-compatible",
 ]);
+
+/**
+ * Resolves the OpenAI-compatible base URL for local/remote Ollama instances from
+ * `OLLAMA_BASE_URL`, `OLLAMA_HOST`, `OPENAI_COMPATIBLE_BASE_URL`, or loopback default.
+ */
+export function resolveOllamaBaseUrl(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = env.OLLAMA_BASE_URL?.trim();
+  if (explicit) {
+    const clean = explicit.replace(/\/+$/, "");
+    return clean.endsWith("/v1") ? clean : `${clean}/v1`;
+  }
+  const host = env.OLLAMA_HOST?.trim();
+  if (host) {
+    const withScheme = /^https?:\/\//i.test(host) ? host : `http://${host}`;
+    const clean = withScheme.replace(/\/+$/, "");
+    return clean.endsWith("/v1") ? clean : `${clean}/v1`;
+  }
+  const compat = env.OPENAI_COMPATIBLE_BASE_URL?.trim();
+  if (compat) {
+    return compat.replace(/\/+$/, "");
+  }
+  return DEFAULT_OLLAMA_BASE_URL;
+}
+
+export interface DiscoverOllamaOptions {
+  baseUrl?: string;
+  timeoutMs?: number;
+  fetchFn?: typeof fetch;
+}
+
+/**
+ * Queries Ollama's `/api/tags` endpoint and returns discovered `ollama/<name>`
+ * model capability descriptors. Fails silently to `[]` if Ollama is offline.
+ */
+export async function discoverOllamaModels(
+  options: DiscoverOllamaOptions = {},
+): Promise<ModelCapabilities[]> {
+  const baseUrl = (options.baseUrl ?? resolveOllamaBaseUrl()).replace(/\/+$/, "");
+  const origin = baseUrl.endsWith("/v1") ? baseUrl.slice(0, -3) : baseUrl;
+  const tagsUrl = `${origin}/api/tags`;
+  const timeoutMs = options.timeoutMs ?? 300;
+  const fetchImpl = options.fetchFn ?? fetch;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(tagsUrl, {
+      method: "GET",
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) {
+      return [];
+    }
+    const payload = (await res.json()) as {
+      models?: Array<{ name?: unknown; model?: unknown }>;
+    };
+    const entries = Array.isArray(payload?.models) ? payload.models : [];
+    const results: ModelCapabilities[] = [];
+    for (const item of entries) {
+      const rawName =
+        typeof item?.name === "string"
+          ? item.name.trim()
+          : typeof item?.model === "string"
+            ? item.model.trim()
+            : "";
+      if (!rawName) continue;
+      results.push({
+        id: `ollama/${rawName}`,
+        provider: "openai-compatible",
+        modelName: rawName,
+        contextWindow: 128_000,
+        maxOutputTokens: 8_192,
+        supportsReasoning: false,
+        supportsVision: false,
+        supportsPromptCaching: false,
+        supportsMaxEffort: false,
+        inputCostPer1M: 0,
+        outputCostPer1M: 0,
+        aliases: [`openai-compatible/${rawName}`],
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Thrown when an enterprise `availableModels` allowlist rejects a model ID. */
 export class ModelNotAllowedError extends Error {
@@ -768,11 +860,19 @@ export class ModelRegistry {
     };
   }
 
-  private registerModel(model: ModelCapabilities): void {
+  /** Registers or updates a single model descriptor in this registry. */
+  registerModel(model: ModelCapabilities): void {
     this.modelsById.set(model.id, model);
     this.aliasToId.set(model.id.toLowerCase(), model.id);
     for (const alias of model.aliases ?? []) {
       this.aliasToId.set(alias.toLowerCase(), model.id);
+    }
+  }
+
+  /** Registers multiple model descriptors in order. */
+  registerModels(models: readonly ModelCapabilities[]): void {
+    for (const model of models) {
+      this.registerModel(model);
     }
   }
 
@@ -787,8 +887,12 @@ export class ModelRegistry {
         return aliased;
       }
       const slashIndex = trimmed.indexOf("/");
-      if (slashIndex > 0 && isKnownProvider(trimmed.slice(0, slashIndex))) {
-        return trimmed;
+      if (slashIndex > 0) {
+        const prefix = trimmed.slice(0, slashIndex);
+        const rest = trimmed.slice(slashIndex + 1);
+        if (rest.length > 0 && (isKnownProvider(prefix) || prefix === "ollama")) {
+          return trimmed;
+        }
       }
       if (!this.allowedCanonicalIds.has(trimmed)) {
         throw new ModelNotAllowedError(trimmed, this.rawAvailableModels ?? []);
@@ -826,7 +930,7 @@ export class ModelRegistry {
     if (slashIndex > 0) {
       const prefix = trimmed.slice(0, slashIndex);
       const rest = trimmed.slice(slashIndex + 1);
-      if (isKnownProvider(prefix) && rest.length > 0) {
+      if (rest.length > 0 && (isKnownProvider(prefix) || prefix === "ollama")) {
         return trimmed;
       }
     }
@@ -857,8 +961,9 @@ export class ModelRegistry {
       throw new UnknownModelError(canonicalId);
     }
 
-    const provider = canonicalId.slice(0, slashIndex);
+    const rawPrefix = canonicalId.slice(0, slashIndex);
     const modelName = canonicalId.slice(slashIndex + 1);
+    const provider = rawPrefix === "ollama" ? "openai-compatible" : rawPrefix;
     if (!isKnownProvider(provider) || modelName.length === 0) {
       throw new UnknownModelError(canonicalId);
     }
@@ -908,13 +1013,21 @@ export class ModelRegistry {
       }
       case "openai-compatible": {
         const compat = creds.openaiCompatible;
+        const isOllama =
+          capabilities.id.startsWith("ollama/") ||
+          capabilities.id === "openai-compatible/ollama";
         const provider = createOpenAICompatible({
-          name: compat?.name ?? "openai-compatible",
+          name: compat?.name ?? (isOllama ? "ollama" : "openai-compatible"),
           baseURL:
             compat?.baseURL ??
-            process.env.OPENAI_COMPATIBLE_BASE_URL ??
-            "http://localhost:11434/v1",
-          apiKey: compat?.apiKey ?? process.env.OPENAI_COMPATIBLE_API_KEY,
+            (isOllama
+              ? resolveOllamaBaseUrl()
+              : process.env.OPENAI_COMPATIBLE_BASE_URL ??
+                DEFAULT_OLLAMA_BASE_URL),
+          apiKey:
+            compat?.apiKey ??
+            process.env.OPENAI_COMPATIBLE_API_KEY ??
+            (isOllama ? "ollama" : undefined),
           headers: compat?.headers,
         });
         return provider(capabilities.modelName);
