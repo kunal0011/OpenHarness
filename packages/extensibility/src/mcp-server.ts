@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PermissionDecision, ToolContext } from "@harness/core";
-import type { PermissionEngine } from "@harness/sandbox";
+import { clampPermission, type PermissionEngine } from "@harness/sandbox";
 import type { AnyTool, ToolRegistry } from "@harness/tools";
 import type { JsonRpcRequest, JsonRpcResponse } from "./mcp-manager";
 import type { TokenVault } from "./token-vault";
@@ -178,10 +178,10 @@ export class McpServer {
           return makeErrorResponse(id, -32602, `Unknown tool "${toolName}"`);
         }
 
-        // Fail-closed permission check
+        // Fail-closed permission check (always clamped against permissionCeiling)
         const decision = this.permissionEngine
           ? this.permissionEngine.evaluate(tool, rawArgs, this.permissionCeiling)
-          : tool.permission;
+          : clampPermission(tool.permission, this.permissionCeiling);
 
         if (decision === "deny") {
           return makeErrorResponse(

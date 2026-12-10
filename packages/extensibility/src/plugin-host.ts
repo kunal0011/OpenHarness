@@ -208,6 +208,11 @@ export class PluginHost {
     let decision: PermissionDecision = ctx.currentDecision;
     let reason: string | undefined;
 
+    // Monotonic deny: once denied, plugins cannot relax back to "ask" or "allow"
+    if (decision === "deny") {
+      return { decision: "deny" };
+    }
+
     for (const plugin of this.plugins.values()) {
       const hook = plugin.hooks["permission.ask"];
       if (!hook) {
@@ -217,11 +222,14 @@ export class PluginHost {
       if (!res) {
         continue;
       }
-      if (res.decision) {
-        decision = res.decision;
-      }
       if (res.reason !== undefined) {
         reason = res.reason;
+      }
+      if (res.decision === "deny") {
+        return { decision: "deny", reason };
+      }
+      if (res.decision) {
+        decision = res.decision;
       }
     }
 

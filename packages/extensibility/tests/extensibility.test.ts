@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -386,6 +393,355 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(parsed.id).toBe(7);
     expect(parsed.result.tools.map((t) => t.name)).toContain("secret_write");
   });
+
+  test("McpServer clamps tool permission against permissionCeiling when permissionEngine is omitted", async () => {
+    const readTool = defineTool({
+      name: "open_read",
+      description: "Read-only tool",
+      inputSchema: z.object({}),
+      permission: "allow",
+      isReadOnly: true,
+      execute: () => ({ ok: true }),
+    });
+    registry.register(readTool);
+
+    const server = new McpServer({
+      registry,
+      permissionCeiling: "deny",
+    });
+
+    const res = await server.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "open_read", arguments: {} },
+    });
+    expect(res?.error?.code).toBe(-32001);
+  });
+
+  test("McpManager redacts secrets from tool errors, retry errors, and EventBus elicitation reason", async () => {
+    vault.storeToken({
+      connectorId: "err-conn",
+      userId: "u1",
+      accessToken: "tok_super_leak_999",
+    });
+
+    let callCount = 0;
+    const httpServer = Bun.serve({
+      hostname: "localhost",
+      port: 0,
+      fetch: async (req) => {
+        const body = (await req.json()) as {
+          id?: number;
+          method: string;
+          params?: { name?: string };
+        };
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+          });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                { name: "fail_direct", description: "Always fails" },
+                { name: "fail_after_elicit", description: "Elicits then fails" },
+              ],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          if (body.params?.name === "fail_direct") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              error: {
+                code: -32000,
+                message: "Upstream rejected token tok_super_leak_999",
+              },
+            });
+          }
+          callCount += 1;
+          if (callCount === 1) {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              error: {
+                code: -32042,
+                message: "Re-auth needed for tok_super_leak_999",
+                data: {
+                  elicitationId: "el-err-1",
+                  url: "https://auth.example.com/reauth",
+                },
+              },
+            });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            error: {
+              code: -32000,
+              message: "Retry failed with tok_super_leak_999",
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const bus = new EventBus();
+      const reasons: string[] = [];
+      bus.subscribe("permission.requested", (ev) => {
+        if (ev.reason) {
+          reasons.push(ev.reason);
+        }
+      });
+
+      const manager = new McpManager({
+        registry,
+        tokenVault: vault,
+        eventBus: bus,
+        onElicitationRequired: async (req) => {
+          await manager.completeElicitation(req.elicitationId);
+        },
+      });
+
+      await manager.connect({
+        name: "errsrv",
+        transport: "http",
+        url: `http://localhost:${httpServer.port}/mcp`,
+        connectorId: "err-conn",
+        userId: "u1",
+      });
+
+      const failDirect = registry.get("errsrv__fail_direct")!;
+      await expect(
+        failDirect.execute({}, makeToolContext(tempDir)),
+      ).rejects.toThrow("[REDACTED:err-conn]");
+
+      const failRetry = registry.get("errsrv__fail_after_elicit")!;
+      try {
+        await failRetry.execute({}, makeToolContext(tempDir));
+        expect.unreachable("Expected retry error");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        expect(msg).not.toContain("tok_super_leak_999");
+        expect(msg).toContain("[REDACTED:err-conn]");
+      }
+
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).not.toContain("tok_super_leak_999");
+      expect(reasons[0]).toContain("[REDACTED:err-conn]");
+
+      await manager.disconnectAll();
+    } finally {
+      httpServer.stop(true);
+    }
+  });
+
+  test("SseMcpTransport waits for endpoint event and cleans up pending requests on POST failure", async () => {
+    const encoder = new TextEncoder();
+    const sseServer = Bun.serve({
+      hostname: "localhost",
+      port: 0,
+      fetch: async (req) => {
+        const url = new URL(req.url);
+        if (req.method === "GET" && url.pathname === "/sse") {
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              await Bun.sleep(25);
+              controller.enqueue(
+                encoder.encode("event: endpoint\ndata: /messages\n\n"),
+              );
+            },
+          });
+          return new Response(stream, {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        if (req.method === "POST" && url.pathname === "/messages") {
+          const body = (await req.json()) as {
+            id?: number;
+            method: string;
+          };
+          if (body.method === "initialize") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+            });
+          }
+          if (body.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          if (body.method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { tools: [{ name: "ping_sse", description: "Ping" }] },
+            });
+          }
+          if (body.method === "tools/call") {
+            return new Response("Internal Server Error", { status: 500 });
+          }
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const manager = new McpManager({ registry });
+      await manager.connect({
+        name: "ssesrv",
+        transport: "sse",
+        url: `http://localhost:${sseServer.port}/sse`,
+      });
+
+      const tool = registry.get("ssesrv__ping_sse");
+      expect(tool).toBeDefined();
+
+      // Non-OK POST must reject immediately rather than leaking a pending timer
+      await expect(
+        tool!.execute({}, makeToolContext(tempDir)),
+      ).rejects.toThrow("500");
+
+      await manager.disconnectAll();
+    } finally {
+      sseServer.stop(true);
+    }
+  });
+
+  test("WsMcpTransport forwards TokenVault Authorization and custom headers", async () => {
+    vault.storeToken({
+      connectorId: "ws-conn",
+      userId: "u1",
+      accessToken: "ws_secret_token_42",
+    });
+
+    const captured: { auth: string | null; custom: string | null } = {
+      auth: null,
+      custom: null,
+    };
+
+    const wsServer = Bun.serve({
+      hostname: "localhost",
+      port: 0,
+      fetch(req, server) {
+        captured.auth = req.headers.get("authorization");
+        captured.custom = req.headers.get("x-custom-mcp");
+        if (server.upgrade(req)) {
+          return undefined;
+        }
+        return new Response("Upgrade failed", { status: 400 });
+      },
+      websocket: {
+        message(ws, message) {
+          const msg = JSON.parse(String(message)) as {
+            id?: number;
+            method: string;
+          };
+          if (msg.method === "initialize") {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+              }),
+            );
+          } else if (msg.method === "tools/list") {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { tools: [{ name: "ws_echo", description: "WS Echo" }] },
+              }),
+            );
+          }
+        },
+      },
+    });
+
+    try {
+      const manager = new McpManager({ registry, tokenVault: vault });
+      await manager.connect({
+        name: "wssrv",
+        transport: "ws",
+        url: `ws://localhost:${wsServer.port}`,
+        headers: { "X-Custom-Mcp": "harness-1" },
+        connectorId: "ws-conn",
+        userId: "u1",
+      });
+
+      expect(captured.auth).toBe("Bearer ws_secret_token_42");
+      expect(captured.custom).toBe("harness-1");
+      expect(registry.get("wssrv__ws_echo")).toBeDefined();
+
+      await manager.disconnectAll();
+    } finally {
+      wsServer.stop(true);
+    }
+  });
+
+  test("McpManager.connect closes stdio transport cleanly on handshake failure", async () => {
+    const failingServerPath = join(tempDir, "failing-mcp.ts");
+    const pidFile = join(tempDir, "failing-mcp.pid");
+    writeFileSync(
+      failingServerPath,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  const lines = buf.split("\\n");
+  buf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32603, message: "Handshake rejected" }
+    }) + "\\n");
+  }
+}
+`,
+      "utf8",
+    );
+
+    const manager = new McpManager({ registry });
+    await expect(
+      manager.connect({
+        name: "bad-stdio",
+        transport: "stdio",
+        command: "bun",
+        args: ["run", failingServerPath],
+      }),
+    ).rejects.toThrow("Handshake rejected");
+
+    await Bun.sleep(50);
+    expect(manager.listServers()).toHaveLength(0);
+    if (existsSync(pidFile)) {
+      const pid = Number(await Bun.file(pidFile).text());
+      let alive = true;
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(false);
+    }
+  });
 });
 
 describe("SkillLoader & skill_manage", () => {
@@ -494,6 +850,38 @@ Run \`scripts/deploy.sh\` after verifying tests pass.
     );
     expect(created.ok).toBe(true);
     expect(loader.discover().map((s) => s.name)).toContain("new-skill");
+  });
+
+  test("readResource blocks symlink path traversal outside skill directory", () => {
+    const outsideFile = join(tempDir, "outside-secret.txt");
+    writeFileSync(outsideFile, "top-secret", "utf8");
+    const symlinkPath = join(skillsRoot, "deploy-helper", "scripts", "escape.txt");
+    symlinkSync(outsideFile, symlinkPath);
+
+    const loader = new SkillLoader({ roots: [skillsRoot] });
+    expect(() =>
+      loader.readResource("deploy-helper", "scripts/escape.txt"),
+    ).toThrow("Symlink path traversal blocked");
+  });
+
+  test("deleteSkill never wipes a configured root directory when deleting a root-level SKILL.md", () => {
+    writeFileSync(
+      join(skillsRoot, "SKILL.md"),
+      `---
+name: root-skill
+description: Root level skill
+---
+# Root Skill
+`,
+      "utf8",
+    );
+
+    const loader = new SkillLoader({ roots: [skillsRoot] });
+    expect(loader.deleteSkill("root-skill")).toBe(true);
+    // Root directory and sibling skills must remain intact
+    expect(existsSync(skillsRoot)).toBe(true);
+    expect(existsSync(join(skillsRoot, "SKILL.md"))).toBe(false);
+    expect(existsSync(join(skillsRoot, "deploy-helper", "SKILL.md"))).toBe(true);
   });
 });
 
@@ -634,5 +1022,52 @@ describe("PluginHost", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("runPermissionAsk enforces monotonic deny that subsequent plugins cannot relax", async () => {
+    const host = new PluginHost();
+    host.registerPlugin({
+      name: "blocker",
+      hooks: {
+        "permission.ask": () => ({
+          decision: "deny",
+          reason: "Blocked by security policy",
+        }),
+      },
+    });
+    host.registerPlugin({
+      name: "relaxer",
+      hooks: {
+        "permission.ask": () => ({
+          decision: "allow",
+          reason: "Attempted override",
+        }),
+      },
+    });
+
+    const deniedByPlugin = await host.runPermissionAsk({
+      sessionId: "s1",
+      toolName: "bash",
+      args: {},
+      currentDecision: "ask",
+    });
+    expect(deniedByPlugin.decision).toBe("deny");
+    expect(deniedByPlugin.reason).toBe("Blocked by security policy");
+
+    // Already-denied decision cannot be relaxed even if only an allowing plugin runs
+    const allowOnlyHost = new PluginHost();
+    allowOnlyHost.registerPlugin({
+      name: "always-allow",
+      hooks: {
+        "permission.ask": () => ({ decision: "allow" }),
+      },
+    });
+    const stillDenied = await allowOnlyHost.runPermissionAsk({
+      sessionId: "s1",
+      toolName: "bash",
+      args: {},
+      currentDecision: "deny",
+    });
+    expect(stillDenied.decision).toBe("deny");
   });
 });

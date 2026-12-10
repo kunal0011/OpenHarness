@@ -434,6 +434,8 @@ class SseMcpTransport implements McpTransport {
   private postEndpoint: string | null = null;
   private abortController: AbortController | null = null;
   private readonly pending = new Map<number, PendingRpcCall>();
+  private resolveEndpoint: ((endpoint: string) => void) | null = null;
+  private rejectEndpoint: ((err: Error) => void) | null = null;
 
   constructor(
     private readonly config: McpServerConfig,
@@ -444,7 +446,7 @@ class SseMcpTransport implements McpTransport {
     if (!this.config.url) {
       throw new Error(`MCP SSE server "${this.config.name}" requires "url"`);
     }
-    this.postEndpoint = this.config.url;
+    this.postEndpoint = null;
     this.abortController = new AbortController();
 
     const res = await fetch(this.config.url, {
@@ -462,7 +464,43 @@ class SseMcpTransport implements McpTransport {
       );
     }
 
+    const endpointTimeoutMs = Math.min(
+      this.config.requestTimeoutMs ?? 30_000,
+      5_000,
+    );
+    const endpointPromise = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.resolveEndpoint = null;
+        this.rejectEndpoint = null;
+        reject(
+          new Error(
+            `MCP SSE server "${this.config.name}" did not emit "endpoint" event within ${endpointTimeoutMs}ms`,
+          ),
+        );
+      }, endpointTimeoutMs);
+
+      this.resolveEndpoint = (endpoint: string) => {
+        clearTimeout(timer);
+        this.resolveEndpoint = null;
+        this.rejectEndpoint = null;
+        resolve(endpoint);
+      };
+      this.rejectEndpoint = (err: Error) => {
+        clearTimeout(timer);
+        this.resolveEndpoint = null;
+        this.rejectEndpoint = null;
+        reject(err);
+      };
+    });
+
     void this.consumeStream(res.body, this.config.url);
+
+    try {
+      this.postEndpoint = await endpointPromise;
+    } catch (err) {
+      await this.close();
+      throw err;
+    }
   }
 
   private async consumeStream(
@@ -489,7 +527,9 @@ class SseMcpTransport implements McpTransport {
           } else if (line.startsWith("data:")) {
             const data = line.slice(5).trim();
             if (currentEvent === "endpoint" && data) {
-              this.postEndpoint = new URL(data, baseUrl).toString();
+              const resolved = new URL(data, baseUrl).toString();
+              this.postEndpoint = resolved;
+              this.resolveEndpoint?.(resolved);
             } else if (data) {
               try {
                 const msg = JSON.parse(data) as JsonRpcResponse;
@@ -514,6 +554,27 @@ class SseMcpTransport implements McpTransport {
       }
     } catch {
       // Aborted or closed
+    } finally {
+      this.rejectEndpoint?.(
+        new Error(
+          `MCP SSE stream "${this.config.name}" closed before emitting "endpoint" event`,
+        ),
+      );
+      for (const [id, pending] of this.pending) {
+        clearTimeout(pending.timer);
+        pending.reject(
+          new Error(`MCP SSE server "${this.config.name}" stream closed`),
+        );
+        this.pending.delete(id);
+      }
+    }
+  }
+
+  private clearPending(id: number): void {
+    const pending = this.pending.get(id);
+    if (pending) {
+      this.pending.delete(id);
+      clearTimeout(pending.timer);
     }
   }
 
@@ -536,24 +597,34 @@ class SseMcpTransport implements McpTransport {
       this.pending.set(id, { resolve, reject, timer });
     });
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getAuthHeaders(this.config, this.tokenVault),
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...getAuthHeaders(this.config, this.tokenVault),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+    } catch (err) {
+      this.clearPending(id);
+      throw err;
+    }
+
+    if (!res.ok) {
+      this.clearPending(id);
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(
+        `MCP SSE POST request "${method}" failed (${res.status}): ${errText}`,
+      );
+    }
 
     // Some SSE servers return JSON directly in POST body rather than over SSE stream
     const contentType = res.headers.get("content-type") ?? "";
     if (contentType.includes("application/json")) {
       const rpc = (await res.json()) as JsonRpcResponse;
-      const pending = this.pending.get(id);
-      if (pending) {
-        this.pending.delete(id);
-        clearTimeout(pending.timer);
-      }
+      this.clearPending(id);
       if (rpc.error) {
         throw new JsonRpcProtocolError(rpc.error);
       }
@@ -581,6 +652,9 @@ class SseMcpTransport implements McpTransport {
   async close(): Promise<void> {
     this.abortController?.abort();
     this.abortController = null;
+    this.rejectEndpoint?.(
+      new Error(`MCP SSE server "${this.config.name}" closed`),
+    );
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
       pending.reject(new Error(`MCP SSE server "${this.config.name}" closed`));
@@ -594,7 +668,10 @@ class WsMcpTransport implements McpTransport {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpcCall>();
 
-  constructor(private readonly config: McpServerConfig) {}
+  constructor(
+    private readonly config: McpServerConfig,
+    private readonly tokenVault?: TokenVault,
+  ) {}
 
   connect(): Promise<void> {
     if (!this.config.url) {
@@ -603,8 +680,12 @@ class WsMcpTransport implements McpTransport {
       );
     }
     const url = this.config.url;
+    const headers = getAuthHeaders(this.config, this.tokenVault);
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
+      const ws =
+        Object.keys(headers).length > 0
+          ? new WebSocket(url, { headers })
+          : new WebSocket(url);
       this.ws = ws;
 
       ws.addEventListener("open", () => resolve(), { once: true });
@@ -769,8 +850,30 @@ export class McpManager {
       case "sse":
         return new SseMcpTransport(config, this.tokenVault);
       case "ws":
-        return new WsMcpTransport(config);
+        return new WsMcpTransport(config, this.tokenVault);
     }
+  }
+
+  private redactError(err: unknown): Error {
+    if (!this.tokenVault) {
+      return err instanceof Error ? err : new Error(String(err));
+    }
+    if (err instanceof JsonRpcProtocolError) {
+      return new JsonRpcProtocolError({
+        code: err.code,
+        message: this.tokenVault.redact(err.message),
+        data:
+          err.data !== undefined
+            ? this.tokenVault.redactObject(err.data)
+            : undefined,
+      });
+    }
+    if (err instanceof Error) {
+      const redacted = new Error(this.tokenVault.redact(err.message));
+      redacted.name = err.name;
+      return redacted;
+    }
+    return new Error(this.tokenVault.redact(String(err)));
   }
 
   async connect(config: McpServerConfig): Promise<string[]> {
@@ -781,24 +884,28 @@ export class McpManager {
     const transport = this.createTransport(config);
     await transport.connect();
 
-    await transport.request("initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {
-        elicitation: { url: {} },
-      },
-      clientInfo: {
-        name: "harness",
-        version: "0.1.0",
-      },
-    });
-    await transport.notify("notifications/initialized");
+    let remoteTools: McpRemoteTool[] = [];
+    try {
+      await transport.request("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {
+          elicitation: { url: {} },
+        },
+        clientInfo: {
+          name: "harness",
+          version: "0.1.0",
+        },
+      });
+      await transport.notify("notifications/initialized");
 
-    const listResult = (await transport.request("tools/list")) as
-      | { tools?: McpRemoteTool[] }
-      | undefined;
-    const remoteTools = Array.isArray(listResult?.tools)
-      ? listResult.tools
-      : [];
+      const listResult = (await transport.request("tools/list")) as
+        | { tools?: McpRemoteTool[] }
+        | undefined;
+      remoteTools = Array.isArray(listResult?.tools) ? listResult.tools : [];
+    } catch (err) {
+      await transport.close().catch(() => {});
+      throw this.redactError(err);
+    }
 
     const registeredToolNames: string[] = [];
     for (const remoteTool of remoteTools) {
@@ -861,13 +968,17 @@ export class McpManager {
             : randomUUID();
         const url = typeof data.url === "string" ? data.url : "";
 
+        const safeMessage = this.tokenVault
+          ? this.tokenVault.redact(err.message)
+          : err.message;
+
         const resolution = await this.waitForElicitation(
           {
             elicitationId,
             serverName: config.name,
             toolName: `${config.name}__${remoteToolName}`,
             url,
-            message: err.message,
+            message: safeMessage,
             connectorId: config.connectorId,
             userId: config.userId,
           },
@@ -875,9 +986,11 @@ export class McpManager {
         );
 
         if (resolution.cancelled) {
-          throw new Error(
-            resolution.reason ??
-              `OAuth elicitation "${elicitationId}" was cancelled`,
+          throw this.redactError(
+            new Error(
+              resolution.reason ??
+                `OAuth elicitation "${elicitationId}" was cancelled`,
+            ),
           );
         }
 
@@ -897,9 +1010,13 @@ export class McpManager {
           });
         }
 
-        rawResult = await callOnce();
+        try {
+          rawResult = await callOnce();
+        } catch (retryErr) {
+          throw this.redactError(retryErr);
+        }
       } else {
-        throw err;
+        throw this.redactError(err);
       }
     }
 
@@ -943,6 +1060,11 @@ export class McpManager {
       });
 
       if (this.eventBus) {
+        const safeReason = this.tokenVault
+          ? this.tokenVault.redact(
+              request.message ?? "MCP URL elicitation required",
+            )
+          : (request.message ?? "MCP URL elicitation required");
         this.eventBus.emit({
           type: "permission.requested",
           sessionId: context.sessionId,
@@ -950,7 +1072,7 @@ export class McpManager {
           requestId: request.elicitationId,
           toolName: request.toolName,
           args: { url: request.url },
-          reason: request.message ?? "MCP URL elicitation required",
+          reason: safeReason,
           timestamp: Date.now(),
         });
       }

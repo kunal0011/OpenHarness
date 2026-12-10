@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -255,10 +256,21 @@ export class SkillLoader {
         `Path traversal blocked for skill "${name}": "${relativePath}"`,
       );
     }
-    if (!existsSync(targetPath) || !statSync(targetPath).isFile()) {
+    if (!existsSync(targetPath)) {
       throw new Error(`Resource "${relativePath}" not found in skill "${name}"`);
     }
-    return readFileSync(targetPath, "utf8");
+
+    const realBase = realpathSync(baseDir);
+    const realTarget = realpathSync(targetPath);
+    if (realTarget !== realBase && !realTarget.startsWith(`${realBase}${sep}`)) {
+      throw new Error(
+        `Symlink path traversal blocked for skill "${name}": "${relativePath}"`,
+      );
+    }
+    if (!statSync(realTarget).isFile()) {
+      throw new Error(`Resource "${relativePath}" not found in skill "${name}"`);
+    }
+    return readFileSync(realTarget, "utf8");
   }
 
   createSkill(input: CreateSkillInput): SkillMetadata {
@@ -321,6 +333,13 @@ export class SkillLoader {
     const existing = this.discover().find((s) => s.name === name);
     if (!existing) {
       return false;
+    }
+    const resolvedDir = resolve(existing.dirPath);
+    const isConfiguredRoot = this.roots.some((r) => resolve(r) === resolvedDir);
+    if (isConfiguredRoot) {
+      // Never delete an entire configured skills root directory; remove only SKILL.md
+      rmSync(existing.filePath, { force: true });
+      return true;
     }
     rmSync(existing.dirPath, { recursive: true, force: true });
     return true;
