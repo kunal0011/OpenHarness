@@ -1,4 +1,4 @@
-import type { PermissionDecision, ToolContext } from "@harness/core";
+import type { PermissionDecision, SessionId, ToolContext } from "@harness/core";
 import { z } from "zod";
 
 /** Behavior when a mid-turn user interrupt signal fires while a tool is running. */
@@ -145,6 +145,7 @@ export interface RegisterToolOptions {
 /** Options for {@link ToolRegistry.list}. */
 export interface ListToolsOptions {
   includeDeferred?: boolean;
+  sessionId?: SessionId;
 }
 
 /**
@@ -152,6 +153,8 @@ export interface ListToolsOptions {
  */
 export class ToolRegistry {
   private readonly tools = new Map<string, AnyTool>();
+  private readonly activatedGlobal = new Set<string>();
+  private readonly activatedBySession = new Map<SessionId, Set<string>>();
 
   register(tool: AnyTool, options?: RegisterToolOptions): void {
     if (!options?.overwrite && this.tools.has(tool.name)) {
@@ -167,6 +170,10 @@ export class ToolRegistry {
   }
 
   unregister(name: string): boolean {
+    this.activatedGlobal.delete(name);
+    for (const set of this.activatedBySession.values()) {
+      set.delete(name);
+    }
     return this.tools.delete(name);
   }
 
@@ -178,11 +185,64 @@ export class ToolRegistry {
     return this.tools.has(name);
   }
 
+  /**
+   * Activate one or more deferred tools globally or for a specific session.
+   * Returns the registered tool names that were activated.
+   */
+  activate(names: string | Iterable<string>, sessionId?: SessionId): string[] {
+    const list = typeof names === "string" ? [names] : Array.from(names);
+    const activated: string[] = [];
+
+    let sessionSet: Set<string> | undefined;
+    if (sessionId !== undefined) {
+      sessionSet = this.activatedBySession.get(sessionId);
+      if (!sessionSet) {
+        sessionSet = new Set<string>();
+        this.activatedBySession.set(sessionId, sessionSet);
+      }
+    }
+
+    for (const name of list) {
+      if (!this.tools.has(name)) {
+        continue;
+      }
+      if (sessionSet) {
+        sessionSet.add(name);
+      } else {
+        this.activatedGlobal.add(name);
+      }
+      activated.push(name);
+    }
+    return activated;
+  }
+
+  /**
+   * Whether `name` is registered and active (non-deferred or activated).
+   */
+  isActivated(name: string, sessionId?: SessionId): boolean {
+    const tool = this.tools.get(name);
+    if (!tool) {
+      return false;
+    }
+    if (!tool.deferred || this.activatedGlobal.has(name)) {
+      return true;
+    }
+    if (sessionId !== undefined) {
+      return this.activatedBySession.get(sessionId)?.has(name) ?? false;
+    }
+    return false;
+  }
+
+  clearSession(sessionId: SessionId): void {
+    this.activatedBySession.delete(sessionId);
+  }
+
   list(options?: ListToolsOptions): AnyTool[] {
     const includeDeferred = options?.includeDeferred ?? false;
+    const sessionId = options?.sessionId;
     const result: AnyTool[] = [];
     for (const tool of this.tools.values()) {
-      if (!includeDeferred && tool.deferred) {
+      if (!includeDeferred && !this.isActivated(tool.name, sessionId)) {
         continue;
       }
       result.push(tool);
@@ -213,5 +273,7 @@ export class ToolRegistry {
 
   clear(): void {
     this.tools.clear();
+    this.activatedGlobal.clear();
+    this.activatedBySession.clear();
   }
 }
