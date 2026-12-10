@@ -1,6 +1,5 @@
 import React from "react";
 import {
-  Bot,
   Clock,
   Files,
   GitBranch,
@@ -10,6 +9,7 @@ import {
   Store,
 } from "lucide-react";
 import type { ActivityView } from "../lib/types";
+import { HarnessLogo } from "./HarnessLogo";
 
 export interface ActivityBarProps {
   activeView: ActivityView;
@@ -25,7 +25,11 @@ const PRIMARY_ITEMS: ReadonlyArray<{
   label: string;
   Icon: React.ComponentType<{ size?: number }>;
 }> = [
-  { id: "agent", label: "Projects & Threads", Icon: Bot },
+  {
+    id: "agent",
+    label: "Projects & Threads",
+    Icon: ({ size = 18 }) => <HarnessLogo size={size} variant="mark" />,
+  },
   { id: "inbox", label: "Agent Inbox", Icon: Inbox },
   { id: "explorer", label: "File Explorer", Icon: Files },
   { id: "git", label: "Source Control & Diffs", Icon: GitBranch },

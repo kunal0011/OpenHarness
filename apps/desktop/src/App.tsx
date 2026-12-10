@@ -366,6 +366,7 @@ export function App({
   const [activeSessionId, setActiveSessionId] = useState(initialSessionId);
   activeSessionRef.current = activeSessionId;
   const sessionLoadSeqRef = useRef(0);
+  const checkpointLoadSeqRef = useRef(0);
   const lastTurnFailedAtRef = useRef<Record<string, number>>({});
   const [mode, setMode] = useState<ApprovalMode>("manual");
   const [modelId, setModelId] = useState<string>("anthropic/claude-sonnet-4-6");
@@ -1157,13 +1158,13 @@ export function App({
     if (connectionState !== "connected") return;
     const client = clientRef.current;
     if (!client) return;
-    const seq = (sessionLoadSeqRef.current += 1);
+    const seq = (checkpointLoadSeqRef.current += 1);
     client.subscribeSession(activeSessionId);
     void client
       .listCheckpoints(activeSessionId)
       .then((cp) => {
         if (
-          sessionLoadSeqRef.current === seq &&
+          checkpointLoadSeqRef.current === seq &&
           activeSessionRef.current === activeSessionId
         ) {
           setCheckpoints(cp);
@@ -1322,6 +1323,7 @@ export function App({
     setActiveSessionId(sessionId);
     setPlanSteps([]);
     setDiffs([]);
+    setActivityView("agent");
     setSessionStates((prev) => ({
       ...prev,
       [sessionId]: prev[sessionId] === "unread_done" ? "idle" : prev[sessionId] ?? "idle",

@@ -1,0 +1,11 @@
+{
+  "defaultApprovalMode": "manual",
+  "sandbox": "auto",
+  "recommendedModels": [
+    "ollama/llama3.2:3b",
+    "anthropic/claude-sonnet-4-6",
+    "openai/gpt-5",
+    "google/gemini-2.5-pro"
+  ],
+  "enabledPlugins": {}
+}

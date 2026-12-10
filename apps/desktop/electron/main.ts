@@ -992,7 +992,41 @@ async function createMainWindow(
             });
           }
 
+          let dotSwitchVerified = true;
+          if (process.env.HARNESS_ELECTRON_VERIFY_DOT_SWITCH === "1") {
+            dotSwitchVerified = false;
+            const switchOk = (await win.webContents.executeJavaScript(
+              `(() => {
+                const dots = Array.from(document.querySelectorAll('.sidebar-thread-dots .thread-dot-btn'));
+                const target = dots.find((d) => !d.classList.contains('is-active'));
+                if (!target) return false;
+                target.click();
+                return true;
+              })()`,
+            )) as boolean;
+            if (switchOk) {
+              const waitSwitch = Date.now() + 5_000;
+              while (Date.now() < waitSwitch) {
+                const text = (await win.webContents.executeJavaScript(
+                  `(() => Array.from(document.querySelectorAll('.message-card')).map(c => c.textContent ?? '').join('\\n'))()`,
+                )) as string;
+                if (text && !text.includes("What apps exist in the apps directory?")) {
+                  dotSwitchVerified = true;
+                  break;
+                }
+                await sleep(150);
+              }
+              await sleep(300);
+              const switchImg = await win.webContents.capturePage();
+              writeFileSync(
+                path.join(smokeConvDir, "desktop_logo_sidebar_dots_active.png"),
+                switchImg.toPNG(),
+              );
+            }
+          }
+
           const allOk =
+            dotSwitchVerified &&
             rendererErrors.length === 0 &&
             results.length === prompts.length &&
             results.every(
@@ -1006,6 +1040,7 @@ async function createMainWindow(
             JSON.stringify(
               {
                 ok: allOk,
+                dotSwitchVerified,
                 rendererErrors,
                 conversations: results,
               },
@@ -1142,6 +1177,22 @@ if (!gotSingleInstanceLock) {
     buildApplicationMenu();
     registerIpcHandlers();
     setupTray();
+
+    if (process.platform === "darwin" && app.dock) {
+      const dockIconPath = path.join(
+        app.getAppPath(),
+        "resources",
+        "icons",
+        "icon.png",
+      );
+      if (existsSync(dockIconPath)) {
+        try {
+          app.dock.setIcon(nativeImage.createFromPath(dockIconPath));
+        } catch {
+          // Ignore invalid dock icon image
+        }
+      }
+    }
 
     const savedShortcut = windowState.getGlobalShortcut();
     if (savedShortcut) {

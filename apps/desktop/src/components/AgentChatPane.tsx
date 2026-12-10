@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  Bot,
   Brain,
   Check,
   CheckCircle2,
@@ -30,8 +29,8 @@ import type {
   ThreadProgressState,
   WorkspaceTreeNode,
 } from "../lib/types";
+import { HarnessLogo } from "./HarnessLogo";
 import { PlanProgressCard } from "./PlanProgressCard";
-import { ProjectThreadStrip } from "./ProjectThreadStrip";
 import { SmartComposer } from "./SmartComposer";
 import { ToolActivityGroup } from "./ToolActivityGroup";
 import { WorkingSetBar } from "./WorkingSetBar";
@@ -240,23 +239,12 @@ export function AgentChatPane({
 
   return (
     <section className="chat-pane" aria-label="Agent HQ Thread">
-      {projectSessions.length > 0 && onSelectSession && (
-        <ProjectThreadStrip
-          projectName={projectName}
-          sessions={projectSessions}
-          activeSessionId={session?.id ?? ""}
-          sessionStates={sessionStates}
-          onSelectSession={onSelectSession}
-          onNewConversation={onNewConversation}
-        />
-      )}
-
       <header className="chat-topbar">
         <div className="chat-thread-meta">
-          <Bot size={14} className="accent-icon" />
+          <HarnessLogo size={16} variant="badge" />
           <div>
             <div className="chat-thread-title">
-              {session?.title || session?.id || "New Conversation"}
+              {session?.title || "New Conversation"}
               {isWorktree && branchName && (
                 <span className="worktree-badge">
                   <GitBranch size={10} />
@@ -305,7 +293,28 @@ export function AgentChatPane({
             </div>
           )}
 
-          {projectSessions.length === 0 && (
+          {onNewConversation ? (
+            <div className="chat-new-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => onNewConversation("local")}
+                title="New conversation in this project (⌘N)"
+              >
+                <Plus size={12} />
+                <span>New</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => onNewConversation("worktree")}
+                title="New isolated Git worktree conversation"
+              >
+                <GitBranch size={11} />
+                <span>Worktree</span>
+              </button>
+            </div>
+          ) : (
             <button
               type="button"
               className="btn btn-ghost btn-sm"
@@ -334,6 +343,9 @@ export function AgentChatPane({
 
         {messages.length === 0 ? (
           <div className="welcome-stage">
+            <div className="welcome-brand-logo">
+              <HarnessLogo size={44} variant="app" />
+            </div>
             <h1 className="welcome-title">
               What are we building?
             </h1>

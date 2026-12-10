@@ -32,6 +32,7 @@ import { ApprovalModal } from "../src/components/ApprovalModal";
 import { RewindDrawer } from "../src/components/RewindDrawer";
 import { TitleBar } from "../src/components/TitleBar";
 import { ActivityBar } from "../src/components/ActivityBar";
+import { HarnessLogo } from "../src/components/HarnessLogo";
 import { FileExplorer } from "../src/components/FileExplorer";
 import { GitPanel } from "../src/components/GitPanel";
 import { MonacoCodeEditor } from "../src/components/MonacoCodeEditor";
@@ -1266,11 +1267,23 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(multiProjectSidebarHtml).toContain("Add Project");
     expect(multiProjectSidebarHtml).toContain("proj-a");
+    expect(multiProjectSidebarHtml).toContain("project-card");
     expect(multiProjectSidebarHtml).toContain("project-row");
+    expect(multiProjectSidebarHtml).toContain("sidebar-thread-dots");
+    expect(multiProjectSidebarHtml).toContain("thread-dot-btn is-running is-active");
     expect(multiProjectSidebarHtml).toContain("state-running");
     expect(multiProjectSidebarHtml).toContain("+14");
-    expect(multiProjectSidebarHtml).not.toContain("Build UI");
+    expect(multiProjectSidebarHtml).not.toContain("thread-dot-title");
     expect(multiProjectSidebarHtml).not.toContain("No active subagent runs");
+
+    const logoAppHtml = renderToStaticMarkup(
+      React.createElement(HarnessLogo, { size: 44, variant: "app" }),
+    );
+    expect(logoAppHtml).toContain("./harness-logo.png");
+    const logoBadgeHtml = renderToStaticMarkup(
+      React.createElement(HarnessLogo, { size: 16, variant: "badge" }),
+    );
+    expect(logoBadgeHtml).toContain("harness-logo-badge");
 
     const stripHtml = renderToStaticMarkup(
       React.createElement(ProjectThreadStrip, {
@@ -1303,11 +1316,12 @@ describe("Desktop UI Components & DaemonClient", () => {
         onNewConversation: () => {},
       }),
     );
+    expect(stripHtml).toContain("sidebar-thread-dots");
     expect(stripHtml).toContain("state-running");
     expect(stripHtml).toContain("state-unread_done");
-    expect(stripHtml).toContain("thread-dot-pill is-running is-active");
+    expect(stripHtml).toContain("thread-dot-btn is-running is-active");
     expect(stripHtml).toContain("thread-dot-btn is-unread_done");
-    expect(stripHtml).toContain("Worktree");
+    expect(stripHtml).not.toContain("thread-dot-title");
 
     const rightCodeHtml = renderToStaticMarkup(
       React.createElement(RightCodePane, {
@@ -1566,7 +1580,8 @@ describe("Desktop UI Components & DaemonClient", () => {
         onSelectSession: () => {},
       }),
     );
-    expect(accessibleStripHtml).toContain('class="sr-only">Failed');
+    expect(accessibleStripHtml).toContain('aria-label="Broken — Failed"');
+    expect(accessibleStripHtml).toContain('class="sr-only">Broken (Failed)');
 
     const stylesPath = new URL("../src/styles.css", import.meta.url).pathname;
     const css = await Bun.file(stylesPath).text();

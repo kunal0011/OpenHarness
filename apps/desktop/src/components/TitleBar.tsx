@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Bot,
   Code2,
   FolderOpen,
   GitBranch,
@@ -17,6 +16,7 @@ import {
 } from "lucide-react";
 import type { ConnectionState } from "../lib/daemon-client";
 import type { GitStatusInfo, LayoutPreset } from "../lib/types";
+import { HarnessLogo } from "./HarnessLogo";
 
 export interface TitleBarProps {
   isMac: boolean;
@@ -116,14 +116,7 @@ export function TitleBar({
       <div className="titlebar-left no-drag">
         <div className="titlebar-brand">
           <span className="titlebar-logo" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-              <path
-                d="M4 2.5V13.5M12 2.5V13.5M4 8.5L12 5.5"
-                stroke="currentColor"
-                strokeWidth="1.75"
-                strokeLinecap="round"
-              />
-            </svg>
+            <HarnessLogo size={20} variant="app" />
           </span>
           <span className="titlebar-name">Harness</span>
         </div>
@@ -173,7 +166,7 @@ export function TitleBar({
             onClick={() => onSelectLayout("agent")}
             title="Agent HQ Layout (⌘1)"
           >
-            <Bot size={12} />
+            <HarnessLogo size={13} variant="mark" />
             <span>Agent</span>
           </button>
           <button
