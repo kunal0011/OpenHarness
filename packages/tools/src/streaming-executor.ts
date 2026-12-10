@@ -8,7 +8,12 @@ import type {
   ToolContext,
   TurnId,
 } from "@harness/core";
-import type { AnyTool, InterruptBehavior, ToolRegistry } from "./tool";
+import {
+  safeParseToolInput,
+  type AnyTool,
+  type InterruptBehavior,
+  type ToolRegistry,
+} from "./tool";
 
 const DEFAULT_MAX_CONCURRENCY = 10;
 const PREVIEW_LIMIT = 200;
@@ -316,7 +321,7 @@ export class StreamingToolExecutor {
     if (!tool) {
       validationError = `Unknown tool "${toolCall.toolName}"`;
     } else {
-      const parsed = tool.inputSchema.safeParse(toolCall.args);
+      const parsed = safeParseToolInput(tool.inputSchema, toolCall.args);
       if (!parsed.success) {
         validationError = `Invalid arguments for tool "${toolCall.toolName}": ${parsed.error.message}`;
       } else {
@@ -537,7 +542,10 @@ export class StreamingToolExecutor {
           return;
         }
         if (preRes?.args !== undefined) {
-          const revalidated = entry.tool.inputSchema.safeParse(preRes.args);
+          const revalidated = safeParseToolInput(
+            entry.tool.inputSchema,
+            preRes.args,
+          );
           if (!revalidated.success) {
             this.failEntry(
               entry,

@@ -86,6 +86,9 @@ export interface TranscriptTreeLike {
   getBranch(leafId: string): JsonlEntryLike[];
 }
 
+export const DEFAULT_SYSTEM_PROMPT =
+  "You are Harness, a helpful AI assistant. Answer conversational, general knowledge, and simple math questions directly in plain text without calling tools or printing raw JSON tool calls. Only invoke a tool when the user explicitly asks to read, write, edit, search, or run commands in the workspace, filesystem, shell, or web. When calling a tool, use the native tool-calling interface and omit optional parameters you do not need.";
+
 /** Structural interface matching `@harness/tools` `AnyTool`. */
 export interface ToolLike {
   readonly name: string;
@@ -808,7 +811,7 @@ export class AgentEngine {
     this.memoryManager = config.memoryManager ?? new MemoryManager();
     this.compaction = config.compaction ?? new CompactionPipeline();
     this.workspaceDir = config.workspaceDir ?? process.cwd();
-    this.baseSystemPrompt = config.systemPrompt;
+    this.baseSystemPrompt = config.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
     this.maxSteps = config.maxSteps ?? DEFAULT_MAX_STEPS;
     this.contextBudget = config.contextBudget;
     this.maxRetries = config.maxRetries;

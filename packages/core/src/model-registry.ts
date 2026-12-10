@@ -1030,6 +1030,7 @@ export class ModelRegistry {
           capabilities.id === "openai-compatible/ollama";
         const provider = createOpenAICompatible({
           name: compat?.name ?? (isOllama ? "ollama" : "openai-compatible"),
+          includeUsage: true,
           baseURL:
             compat?.baseURL ??
             (isOllama

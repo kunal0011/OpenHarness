@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolContext } from "@harness/core";
 import { readBoundedStream } from "./stream-utils";
-import type { AnyTool, ToolRegistry } from "./tool";
+import {
+  safeParseToolInput,
+  type AnyTool,
+  type ToolRegistry,
+} from "./tool";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 262_144;
@@ -448,7 +452,7 @@ export async function runCodeInChildProcess(
         );
       }
 
-      const parsed = tool.inputSchema.safeParse(req.args ?? {});
+      const parsed = safeParseToolInput(tool.inputSchema, req.args ?? {});
       if (!parsed.success) {
         throw new Error(
           `Invalid arguments for "${toolName}": ${parsed.error.message}`,

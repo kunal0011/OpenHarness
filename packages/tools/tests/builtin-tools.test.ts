@@ -997,5 +997,54 @@ describe("Core Builtin Tools", () => {
           .text,
       ).toBe("v2");
     });
+
+    test("StreamingToolExecutor accepts null optional parameters emitted by local OpenAI-compatible models", async () => {
+      await writeFile(join(workspaceDir, "nullargs.txt"), "alpha\nbeta\n", "utf8");
+      const tools = createBuiltinTools({ registry, fileTime, resultOffloader });
+      registry.registerAll(tools);
+
+      const executor = new StreamingToolExecutor({
+        sessionId: "s-null",
+        turnId: "t-null",
+        workspaceDir,
+        registry,
+        permissionCeiling: "allow",
+      });
+
+      executor.push({
+        toolCallId: "n1",
+        toolName: "read",
+        args: { path: "nullargs.txt", offset: null, limit: null, includeHashes: null },
+      });
+      executor.push({
+        toolCallId: "n2",
+        toolName: "bash",
+        args: { command: "echo null-args-ok", cwd: null, timeoutMs: null, env: null },
+      });
+      executor.push({
+        toolCallId: "n2b",
+        toolName: "bash",
+        args: {
+          command: "echo stringified-ok",
+          cwd: "null",
+          timeoutMs: "5000",
+          env: "{\"TEST_VAR\":\"1\"}",
+        },
+      });
+      executor.push({
+        toolCallId: "n3",
+        toolName: "read",
+        args: { path: null, offset: 1 },
+      });
+
+      const results = await executor.flushOrderedResults();
+      expect(results[0]!.ok).toBe(true);
+      expect((results[1]!.output as { stdout: string }).stdout.trim()).toBe("null-args-ok");
+      expect(results[1]!.ok).toBe(true);
+      expect((results[2]!.output as { stdout: string }).stdout.trim()).toBe("stringified-ok");
+      expect(results[2]!.ok).toBe(true);
+      expect(results[3]!.ok).toBe(false);
+      expect(results[3]!.error).toContain("Invalid arguments");
+    });
   });
 });

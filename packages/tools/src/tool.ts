@@ -98,6 +98,155 @@ function evaluateBooleanOrPredicate<T>(
 }
 
 /**
+ * Recursively strips `null`, `undefined`, and literal `"null"`/`"undefined"` string
+ * sentinel properties from plain objects so OpenAI-compatible / local models that
+ * emit explicit nullish placeholders for optional tool parameters pass Zod validation cleanly.
+ */
+export function stripNullishObjectEntries(
+  value: unknown,
+  stripStringNullSentinels = false,
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      stripNullishObjectEntries(item, stripStringNullSentinels),
+    );
+  }
+  if (value !== null && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const cleaned: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (v === null || v === undefined) {
+          continue;
+        }
+        if (
+          stripStringNullSentinels &&
+          typeof v === "string" &&
+          (v.trim().toLowerCase() === "null" ||
+            v.trim().toLowerCase() === "undefined")
+        ) {
+          continue;
+        }
+        cleaned[k] = stripNullishObjectEntries(v, stripStringNullSentinels);
+      }
+      return cleaned;
+    }
+  }
+  return value;
+}
+
+function coerceAtPath(
+  root: unknown,
+  path: readonly (string | number)[],
+  expected: string,
+): boolean {
+  if (path.length === 0 || root === null || typeof root !== "object") {
+    return false;
+  }
+  let cursor: unknown = root;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    if (cursor === null || typeof cursor !== "object") return false;
+    cursor = (cursor as Record<string | number, unknown>)[path[i]!];
+  }
+  if (cursor === null || typeof cursor !== "object") return false;
+  const leafKey = path[path.length - 1]!;
+  const raw = (cursor as Record<string | number, unknown>)[leafKey];
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+
+  if (expected === "number") {
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num)) {
+        (cursor as Record<string | number, unknown>)[leafKey] = num;
+        return true;
+      }
+    }
+  } else if (expected === "boolean") {
+    if (trimmed === "true") {
+      (cursor as Record<string | number, unknown>)[leafKey] = true;
+      return true;
+    }
+    if (trimmed === "false") {
+      (cursor as Record<string | number, unknown>)[leafKey] = false;
+      return true;
+    }
+  } else if (expected === "object" || expected === "array") {
+    if (
+      (expected === "object" && trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (expected === "array" && trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (
+          (expected === "object" &&
+            parsed !== null &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed)) ||
+          (expected === "array" && Array.isArray(parsed))
+        ) {
+          (cursor as Record<string | number, unknown>)[leafKey] = parsed;
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates tool arguments against `schema`, retrying with nullish object entries
+ * stripped and Zod-expected stringified scalars/JSON objects coerced when needed
+ * (handling quirks from local/small OpenAI-compatible models such as Llama 3.2).
+ */
+export function safeParseToolInput<TSchema extends z.ZodTypeAny>(
+  schema: TSchema,
+  rawInput: unknown,
+): z.SafeParseReturnType<z.input<TSchema>, z.output<TSchema>> {
+  const direct = schema.safeParse(rawInput);
+  if (direct.success) {
+    return direct;
+  }
+
+  const strippedNulls = stripNullishObjectEntries(rawInput, false);
+  const retriedNulls = schema.safeParse(strippedNulls);
+  if (retriedNulls.success) {
+    return retriedNulls;
+  }
+
+  const strippedSentinels = stripNullishObjectEntries(rawInput, true);
+  let candidate: unknown = structuredClone(strippedSentinels);
+  let retried = schema.safeParse(candidate);
+  if (retried.success) {
+    return retried;
+  }
+
+  let mutated = false;
+  for (const issue of retried.error.issues) {
+    if (
+      issue.code === "invalid_type" &&
+      issue.received === "string" &&
+      Array.isArray(issue.path) &&
+      issue.path.length > 0
+    ) {
+      if (coerceAtPath(candidate, issue.path, issue.expected)) {
+        mutated = true;
+      }
+    }
+  }
+  if (mutated) {
+    retried = schema.safeParse(candidate);
+    if (retried.success) {
+      return retried;
+    }
+  }
+
+  return direct;
+}
+
+/**
  * Define a harness tool with fail-closed security defaults:
  * `isConcurrencySafe: false`, `isReadOnly: false`, `permission: "ask"`, `interruptBehavior: "cancel"`.
  */

@@ -17,7 +17,7 @@ import {
   MarketplaceManager,
   TokenVault,
 } from "@harness/extensibility";
-import { SqliteStore } from "@harness/storage";
+import { CheckpointManager, JsonlTree, ShadowGit, SqliteStore } from "@harness/storage";
 import { ToolRegistry, defineTool } from "@harness/tools";
 import {
   CronScheduler,
@@ -1599,5 +1599,96 @@ describe("GatewayServer Spaces API", () => {
         reject(new Error("Authenticated WS connection failed"));
       };
     });
+  });
+
+  test("dispatchTurn with shadowGit and checkpointManager records post-turn checkpoints and emits checkpoint.created", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-gw-cp-"));
+    tempDirs.push(dir);
+    const workspace = join(dir, "ws");
+    const snapshots = join(dir, "snapshots");
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, "init.txt"), "base\n", "utf8");
+
+    const store = new SqliteStore(join(dir, "state.db"));
+    const eventBus = new EventBus();
+    const shadowGit = new ShadowGit({
+      workspaceDir: workspace,
+      baseSnapshotsDir: snapshots,
+    });
+    const trees = new Map<string, JsonlTree>();
+    const getTree = (sid: string) => {
+      let t = trees.get(sid);
+      if (!t) {
+        t = new JsonlTree(join(dir, `${sid}.jsonl`));
+        trees.set(sid, t);
+      }
+      return t;
+    };
+    const checkpointManager = new CheckpointManager({
+      store,
+      getTree,
+      shadowGit,
+      eventBus,
+    });
+
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "text-start", id: "t1" });
+            controller.enqueue({ type: "text-delta", id: "t1", delta: "4" });
+            controller.enqueue({ type: "text-end", id: "t1" });
+            controller.enqueue({
+              type: "finish",
+              finishReason: "stop",
+              usage: { inputTokens: 10, outputTokens: 2 },
+            } as any);
+            controller.close();
+          },
+        }),
+      }),
+    });
+
+    const engine = new AgentEngine({
+      model,
+      store,
+      getTree,
+      eventBus,
+      workspaceDir: workspace,
+    });
+
+    const gateway = new GatewayServer({
+      port: 0,
+      eventBus,
+      agentEngine: engine,
+      store,
+      checkpointManager,
+      shadowGit,
+      workspaceDir: workspace,
+    });
+    servers.push(gateway);
+
+    try {
+      const info = await gateway.start();
+      await gateway.dispatchTurn({
+        sessionId: "sess-cp",
+        input: "What is 2 + 2?",
+        channel: "web",
+        workspaceDir: workspace,
+      });
+
+      const res = await fetch(`${info.url}/api/sessions/sess-cp/checkpoints`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        checkpoints: Array<{ id: string; postTurnCommitHash: string | null }>;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.checkpoints.length).toBe(1);
+      expect(typeof body.checkpoints[0]?.postTurnCommitHash).toBe("string");
+    } finally {
+      store.close();
+    }
   });
 });

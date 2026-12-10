@@ -989,6 +989,8 @@ export function createGatewayRuntime(
     store: runtime.store,
     approvalPolicy: runtime.approvalPolicy,
     checkpointManager: runtime.checkpointManager,
+    shadowGit: runtime.shadowGit,
+    workspaceDir: runtime.workspaceDir,
     modelRegistry: runtime.modelRegistry,
     cronScheduler: runtime.cronScheduler,
     orchestrator: runtime.orchestrator,

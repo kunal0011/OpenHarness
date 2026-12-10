@@ -49,6 +49,7 @@ import type {
   EventLogEntry,
   PairingStatus,
   SessionRecord,
+  ShadowGit,
   SqliteStore,
   StorageAdapter,
 } from "@harness/storage";
@@ -147,6 +148,8 @@ export interface GatewayServerOptions {
   cronScheduler?: CronScheduler;
   approvalPolicy?: ApprovalPolicyEngine;
   checkpointManager?: CheckpointManager;
+  shadowGit?: ShadowGit;
+  workspaceDir?: string;
   modelRegistry?: ModelRegistry;
   orchestrator?: SubagentOrchestratorLike;
   marketplaceManager?: MarketplaceManager;
@@ -396,6 +399,8 @@ export class GatewayServer implements GatewayHandle {
   private readonly cron?: CronScheduler;
   private readonly approvalPolicyEngine?: ApprovalPolicyEngine;
   private readonly checkpointMgr?: CheckpointManager;
+  private readonly shadowGitInstance?: ShadowGit;
+  private readonly workspaceDir?: string;
   private readonly modelReg?: ModelRegistry;
   private readonly orchestratorInstance?: SubagentOrchestratorLike;
   private readonly marketplaceMgr?: MarketplaceManager;
@@ -432,6 +437,7 @@ export class GatewayServer implements GatewayHandle {
     { count: number; resetAt: number }
   >();
   private readonly replayBuffer: EventLogEntry[] = [];
+  private snapshotQueue: Promise<unknown> = Promise.resolve();
 
   private nextEventId = 1;
   private eventBusReplayUnsub: Unsubscribe | null = null;
@@ -463,6 +469,8 @@ export class GatewayServer implements GatewayHandle {
     this.cron = options.cronScheduler ?? options.cron;
     this.approvalPolicyEngine = options.approvalPolicy;
     this.checkpointMgr = options.checkpointManager;
+    this.shadowGitInstance = options.shadowGit;
+    this.workspaceDir = options.workspaceDir;
     this.modelReg = options.modelRegistry;
     this.orchestratorInstance = options.orchestrator;
     this.marketplaceMgr = options.marketplaceManager;
@@ -596,6 +604,7 @@ export class GatewayServer implements GatewayHandle {
     this.server = Bun.serve<WsClientData>({
       hostname: this.hostname,
       port: this.configuredPort,
+      idleTimeout: 0,
       fetch(req, server) {
         const url = new URL(req.url);
         if (url.pathname === "/ws") {
@@ -946,6 +955,12 @@ export class GatewayServer implements GatewayHandle {
     return true;
   }
 
+  private runWithSnapshotLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.snapshotQueue.then(task, task);
+    this.snapshotQueue = run.catch(() => {});
+    return run;
+  }
+
   /** Dispatches a turn through `LaneScheduler` into `AgentEngine` or `onTurn`. */
   async dispatchTurn(request: GatewayTurnRequest): Promise<unknown> {
     const mode: QueueMode = request.mode ?? "followUp";
@@ -973,13 +988,77 @@ export class GatewayServer implements GatewayHandle {
             : request.input;
 
         if (this.agentEngine) {
-          return this.agentEngine.runTurn(request.sessionId, effectiveInput, {
-            turnId: request.turnId,
-            channel,
-            workspaceDir: request.workspaceDir,
-            permissionCeiling: request.permissionCeiling,
-            bypassLane: true,
-          });
+          const effectiveWorkspace =
+            request.workspaceDir ?? this.workspaceDir ?? process.cwd();
+          let preTurnCommitHash: string | null = null;
+          if (this.checkpointMgr && this.shadowGitInstance) {
+            try {
+              preTurnCommitHash = await this.runWithSnapshotLock(async () => {
+                const history = await this.shadowGitInstance!.getHistory();
+                if (history.commits.length === 0) {
+                  const snap = await this.shadowGitInstance!.captureSnapshot(
+                    effectiveWorkspace,
+                    "baseline",
+                  );
+                  return snap.commitHash;
+                }
+                return this.shadowGitInstance!.getHeadCommit(effectiveWorkspace);
+              });
+            } catch {
+              preTurnCommitHash = null;
+            }
+          }
+
+          const result = await this.agentEngine.runTurn(
+            request.sessionId,
+            effectiveInput,
+            {
+              turnId: request.turnId,
+              channel,
+              workspaceDir: effectiveWorkspace,
+              permissionCeiling: request.permissionCeiling,
+              bypassLane: true,
+            },
+          );
+
+          if (this.checkpointMgr) {
+            let postTurnCommitHash: string | null = null;
+            if (this.shadowGitInstance) {
+              try {
+                postTurnCommitHash = await this.runWithSnapshotLock(async () => {
+                  const snap = await this.shadowGitInstance!.captureSnapshot(
+                    effectiveWorkspace,
+                    `turn:${result.turnId}`,
+                  );
+                  return snap.commitHash;
+                });
+              } catch {
+                postTurnCommitHash = null;
+              }
+            }
+            const entryId =
+              this.store?.getSession(request.sessionId)?.headEntryId ??
+              result.turnId;
+            const trimmed = effectiveInput.trim();
+            const promptPreview =
+              trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
+            try {
+              await this.runWithSnapshotLock(() =>
+                this.checkpointMgr!.createCheckpoint({
+                  sessionId: request.sessionId,
+                  entryId,
+                  preTurnCommitHash,
+                  postTurnCommitHash,
+                  workspaceDir: effectiveWorkspace,
+                  promptPreview,
+                }),
+              );
+            } catch {
+              // Do not fail completed turn on auxiliary checkpoint error
+            }
+          }
+
+          return result;
         }
         if (this.onTurn) {
           return this.onTurn({
@@ -1283,10 +1362,15 @@ export class GatewayServer implements GatewayHandle {
       const body = new ReadableStream<Uint8Array>({
         start: (controller) => {
           let closed = false;
+          let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
 
           const closeStream = () => {
             if (closed) return;
             closed = true;
+            if (keepaliveTimer) {
+              clearInterval(keepaliveTimer);
+              keepaliveTimer = null;
+            }
             if (streamHandle) {
               this.sseStreams.delete(streamHandle);
             }
@@ -1341,6 +1425,16 @@ export class GatewayServer implements GatewayHandle {
 
           // Flush headers immediately with an SSE comment heartbeat
           controller.enqueue(encoder.encode(": connected\n\n"));
+
+          keepaliveTimer = setInterval(() => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              closeStream();
+            }
+          }, 15_000);
+          keepaliveTimer.unref?.();
 
           for (const entry of missedEvents) {
             if (entry.eventId > streamHandle.lastSentEventId) {
