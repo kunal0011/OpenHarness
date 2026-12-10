@@ -105,6 +105,12 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
     button.allow { background: var(--ok); color: #041308; border-color: var(--ok); font-weight: 600; }
     button.deny { background: var(--danger); color: #fff; border-color: var(--danger); font-weight: 600; }
     button.primary { background: var(--accent); color: #051323; border-color: var(--accent); font-weight: 600; }
+    .workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
     main {
       flex: 1;
       overflow-y: auto;
@@ -112,6 +118,52 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
       display: flex;
       flex-direction: column;
       gap: 12px;
+      min-width: 0;
+    }
+    .canvas-pane {
+      width: 42%;
+      min-width: 320px;
+      max-width: 640px;
+      border-left: 1px solid var(--border);
+      background: var(--panel);
+      display: none;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 12px;
+      gap: 12px;
+    }
+    .canvas-pane.open { display: flex; }
+    .canvas-pane-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .canvas-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .canvas-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      gap: 8px;
+    }
+    .canvas-meta { color: var(--muted); font-size: 11px; }
+    .canvas-frame {
+      width: 100%;
+      min-height: 260px;
+      border: 0;
+      background: #fff;
     }
     .msg {
       padding: 12px;
@@ -124,7 +176,35 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
     }
     .msg.user { border-left: 3px solid var(--accent); }
     .msg.tool { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-    .diff-line { display: block; padding: 0 4px; }
+    .diff-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      overflow: hidden;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .diff-card-header {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .diff-hunk-block { border-top: 1px solid var(--border); }
+    .diff-hunk-block:first-child { border-top: 0; }
+    .diff-hunk-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 10px;
+      background: rgba(88, 166, 255, 0.08);
+      gap: 8px;
+    }
+    .diff-hunk-actions { display: flex; gap: 6px; align-items: center; }
+    .diff-status { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .diff-line { display: block; padding: 0 8px; white-space: pre-wrap; }
     .diff-add { background: var(--diff-add); color: #aff5b4; }
     .diff-del { background: var(--diff-del); color: #ffdcd7; }
     .diff-hunk { color: var(--accent); }
@@ -157,7 +237,15 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
     </div>
   </header>
   <section id="permissions" aria-live="polite"></section>
-  <main id="transcript"></main>
+  <div class="workspace">
+    <main id="transcript"></main>
+    <aside id="canvasPane" class="canvas-pane" aria-label="Canvas Aux Pane">
+      <div class="canvas-pane-header">
+        <span>Canvas Aux Pane</span>
+      </div>
+      <div id="canvasList"></div>
+    </aside>
+  </div>
   <footer>
     <textarea id="prompt" rows="2" placeholder="Send a prompt to Harness..."></textarea>
     <button id="sendBtn" class="primary">Send</button>
@@ -165,6 +253,8 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
   <script>
     (() => {
       const transcript = document.getElementById("transcript");
+      const canvasPane = document.getElementById("canvasPane");
+      const canvasList = document.getElementById("canvasList");
       const permissions = document.getElementById("permissions");
       const sessionInput = document.getElementById("sessionId");
       const promptInput = document.getElementById("prompt");
@@ -175,6 +265,8 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
       let activeAssistantEl = null;
       let ws = null;
       let sse = null;
+      const canvasFrames = new Map();
+      const hunkElements = new Map();
 
       function esc(str) {
         return String(str)
@@ -182,6 +274,179 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
           .replace(/</g, "&lt;")
           .replace(/>/g, "&gt;");
       }
+
+      function escAttr(str) {
+        return esc(str).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      }
+
+      function sanitizeCspDomains(domains) {
+        if (!Array.isArray(domains)) return [];
+        const out = [];
+        for (const item of domains) {
+          if (typeof item !== "string") continue;
+          const t = item.trim();
+          if (!t || /[;\\r\\n\\0\\s'"<>]/.test(t)) continue;
+          const lower = t.toLowerCase();
+          if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("file:")) continue;
+          out.push(t);
+        }
+        return Array.from(new Set(out));
+      }
+
+      function buildCanvasSandboxCsp(cspMeta) {
+        const meta = cspMeta && typeof cspMeta === "object" ? cspMeta : {};
+        const parts = [
+          "default-src 'none'",
+          "script-src 'unsafe-inline'",
+          "style-src 'unsafe-inline'",
+        ];
+        const res = sanitizeCspDomains(meta.resourceDomains);
+        if (res.length > 0) {
+          const joined = res.join(" ");
+          parts.push("img-src " + joined, "media-src " + joined, "font-src " + joined);
+        }
+        const conn = sanitizeCspDomains(meta.connectDomains);
+        if (conn.length > 0) parts.push("connect-src " + conn.join(" "));
+        const frm = sanitizeCspDomains(meta.frameDomains);
+        if (frm.length > 0) parts.push("frame-src " + frm.join(" "));
+        const base = sanitizeCspDomains(meta.baseUriDomains);
+        parts.push(base.length > 0 ? "base-uri " + base.join(" ") : "base-uri 'none'");
+        return parts.join("; ");
+      }
+
+      function buildCanvasSrcdoc(ev) {
+        const cspMeta = ev && ev.metadata && ev.metadata.ui ? ev.metadata.ui.csp : null;
+        const csp = buildCanvasSandboxCsp(cspMeta);
+        const cspTag = '<meta http-equiv="Content-Security-Policy" content="' + escAttr(csp) + '">';
+        const rawHtml = typeof ev.html === "string" && ev.html.trim().length > 0
+          ? ev.html
+          : "<div><h3>" + esc(ev.title || "MCP App") + "</h3><p>" + esc(ev.resourceUri || "") + "</p></div>";
+        if (/<head[^>]*>/i.test(rawHtml)) {
+          return rawHtml.replace(/<head([^>]*)>/i, "<head$1>" + cspTag);
+        }
+        return "<!DOCTYPE html><html><head><meta charset=\\"utf-8\\">" + cspTag + "</head><body>" + rawHtml + "</body></html>";
+      }
+
+      function renderCanvasItem(ev) {
+        if (!ev || !ev.canvasId) return;
+        canvasPane.classList.add("open");
+        let entry = canvasFrames.get(ev.canvasId);
+        if (!entry) {
+          const card = document.createElement("div");
+          card.className = "canvas-card";
+          card.id = "canvas-" + ev.canvasId;
+          card.innerHTML =
+            '<div class="canvas-card-header">' +
+            '<strong>' + esc(ev.title || ev.canvasId) + '</strong>' +
+            '<span class="canvas-meta">' + esc((ev.serverName ? ev.serverName + " · " : "") + (ev.entrypoint || "inline")) + '</span>' +
+            '</div>' +
+            '<iframe class="canvas-frame" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>';
+          const iframe = card.querySelector("iframe");
+          canvasList.appendChild(card);
+          entry = { card, iframe, ev };
+          canvasFrames.set(ev.canvasId, entry);
+        } else {
+          entry.ev = ev;
+        }
+        entry.iframe.srcdoc = buildCanvasSrcdoc(ev);
+      }
+
+      function renderProposedDiff(ev) {
+        if (!ev || !ev.path) return;
+        const card = document.createElement("div");
+        card.className = "diff-card";
+        const header = document.createElement("div");
+        header.className = "diff-card-header";
+        header.innerHTML = "<span>" + esc(ev.path) + "</span><span class=\\"canvas-meta\\">proposed diff</span>";
+        card.appendChild(header);
+
+        const hunks = Array.isArray(ev.hunks) && ev.hunks.length > 0 ? ev.hunks : null;
+        if (!hunks) {
+          const body = document.createElement("div");
+          body.innerHTML = renderDiffHtml(ev.unifiedDiff || "");
+          card.appendChild(body);
+        } else {
+          for (const hunk of hunks) {
+            const hunkKey = ev.path + "::" + hunk.id;
+            const block = document.createElement("div");
+            block.className = "diff-hunk-block";
+            const bar = document.createElement("div");
+            bar.className = "diff-hunk-bar";
+            const title = document.createElement("span");
+            title.className = "diff-hunk";
+            title.textContent = hunk.header || ("@@ -" + hunk.oldStart + "," + hunk.oldLines + " +" + hunk.newStart + "," + hunk.newLines + " @@");
+
+            const actions = document.createElement("div");
+            actions.className = "diff-hunk-actions";
+            const statusEl = document.createElement("span");
+            statusEl.className = "diff-status";
+            statusEl.textContent = hunk.status || "pending";
+
+            const acceptBtn = document.createElement("button");
+            acceptBtn.className = "allow";
+            acceptBtn.textContent = "Accept";
+            acceptBtn.setAttribute("data-resolution", "accepted");
+
+            const rejectBtn = document.createElement("button");
+            rejectBtn.className = "deny";
+            rejectBtn.textContent = "Reject";
+            rejectBtn.setAttribute("data-resolution", "rejected");
+
+            const resolveHunk = (resolution) => {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                  type: "diff.hunk_resolve",
+                  sessionId: sessionInput.value.trim() || "web-default",
+                  path: ev.path,
+                  hunkId: hunk.id,
+                  resolution,
+                }));
+              }
+              statusEl.textContent = resolution;
+              acceptBtn.disabled = true;
+              rejectBtn.disabled = true;
+            };
+            acceptBtn.addEventListener("click", () => resolveHunk("accepted"));
+            rejectBtn.addEventListener("click", () => resolveHunk("rejected"));
+
+            actions.appendChild(statusEl);
+            actions.appendChild(acceptBtn);
+            actions.appendChild(rejectBtn);
+            bar.appendChild(title);
+            bar.appendChild(actions);
+            block.appendChild(bar);
+
+            const linesEl = document.createElement("div");
+            const lines = Array.isArray(hunk.lines) ? hunk.lines : [];
+            linesEl.innerHTML = renderDiffHtml(lines.join("\\n"));
+            block.appendChild(linesEl);
+            card.appendChild(block);
+            hunkElements.set(hunkKey, { statusEl, acceptBtn, rejectBtn });
+          }
+        }
+        transcript.appendChild(card);
+        transcript.scrollTop = transcript.scrollHeight;
+      }
+
+      window.addEventListener("message", (event) => {
+        if (!event || !event.data || typeof event.data !== "object") return;
+        for (const [canvasId, entry] of canvasFrames.entries()) {
+          if (entry.iframe && entry.iframe.contentWindow === event.source) {
+            const frame = event.data;
+            if (frame.jsonrpc === "2.0" && typeof frame.method === "string") {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                  type: "canvas.rpc",
+                  canvasId,
+                  sessionId: sessionInput.value.trim() || "web-default",
+                  frame,
+                }));
+              }
+            }
+            break;
+          }
+        }
+      });
 
       function renderDiffHtml(text) {
         return String(text)
@@ -276,6 +541,32 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
             if (card) card.remove();
             break;
           }
+          case "diff.proposed":
+            renderProposedDiff(ev);
+            break;
+          case "diff.hunk_resolved": {
+            const entry = hunkElements.get(ev.path + "::" + ev.hunkId);
+            if (entry) {
+              entry.statusEl.textContent = ev.resolution || "resolved";
+              entry.acceptBtn.disabled = true;
+              entry.rejectBtn.disabled = true;
+            }
+            break;
+          }
+          case "canvas.render":
+            renderCanvasItem(ev);
+            break;
+          case "canvas.update": {
+            const entry = canvasFrames.get(ev.canvasId);
+            if (entry && entry.iframe && entry.iframe.contentWindow) {
+              if (ev.payload && typeof ev.payload.html === "string") {
+                entry.iframe.srcdoc = buildCanvasSrcdoc({ ...entry.ev, html: ev.payload.html });
+              } else {
+                entry.iframe.contentWindow.postMessage(ev.payload || {}, "*");
+              }
+            }
+            break;
+          }
           case "turn.completed":
             activeAssistantEl = null;
             break;
@@ -295,6 +586,10 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
         "tool.call_completed",
         "permission.requested",
         "permission.resolved",
+        "diff.proposed",
+        "diff.hunk_resolved",
+        "canvas.render",
+        "canvas.update",
         "turn.completed",
         "turn.failed",
         "session.queued",
@@ -329,6 +624,11 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
             const frame = JSON.parse(msg.data);
             if (frame.type === "permission.request") {
               renderPermissionPrompt(frame);
+            } else if (frame.type === "canvas.rpc.response" && frame.canvasId) {
+              const entry = canvasFrames.get(frame.canvasId);
+              if (entry && entry.iframe && entry.iframe.contentWindow) {
+                entry.iframe.contentWindow.postMessage(frame.response || frame.frame || {}, "*");
+              }
             }
           } catch {}
         };

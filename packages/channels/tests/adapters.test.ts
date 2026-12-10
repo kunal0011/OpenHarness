@@ -664,6 +664,30 @@ describe("Web UI thin bundle", () => {
       await gateway.stop();
     }
   });
+
+  test("renders diff.proposed hunk controls and sandboxed Canvas Aux Pane iframe without allow-same-origin", () => {
+    const html = renderWebUiHtml({ title: "Canvas & Diff UI" });
+
+    // SSE listeners for diff and canvas events
+    expect(html).toContain('"diff.proposed"');
+    expect(html).toContain('"diff.hunk_resolved"');
+    expect(html).toContain('"canvas.render"');
+    expect(html).toContain('"canvas.update"');
+
+    // Structured diff hunk accept/reject actions over /ws
+    expect(html).toContain("diff.hunk_resolve");
+    expect(html).toContain("Accept");
+    expect(html).toContain("Reject");
+
+    // Sandboxed iframe with allow-scripts ONLY and NEVER allow-same-origin
+    expect(html).toMatch(/<iframe[^>]*sandbox="allow-scripts"/);
+    expect(html).not.toContain("allow-same-origin");
+
+    // srcdoc CSP injection and postMessage RPC relay
+    expect(html).toContain("Content-Security-Policy");
+    expect(html).toContain("default-src 'none'");
+    expect(html).toContain('window.addEventListener("message"');
+  });
 });
 
 describe("ChunkedStreamer (code-fence-aware markdown splitting)", () => {

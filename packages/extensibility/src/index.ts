@@ -8,6 +8,8 @@ export {
 
 export {
   JsonRpcProtocolError,
+  MAX_MCP_APP_HTML_BYTES,
+  MAX_MCP_TOOL_RESULT_BYTES,
   MCP_URL_ELICITATION_REQUIRED_CODE,
   McpManager,
   buildOAuthAuthorizationUrl,
@@ -19,11 +21,30 @@ export {
   type McpElicitationResolution,
   type McpManagerOptions,
   type McpRemoteTool,
+  type McpRemoteToolMeta,
   type McpServerConfig,
+  type McpToolVisibility,
   type McpTransportType,
+  type McpUiCspMeta,
+  type McpUiResource,
   type OAuthAuthorizationUrlParams,
   type PkceChallenge,
 } from "./mcp-manager";
+
+export {
+  AppBridgeHost,
+  MAX_CANVAS_DIMENSION_PX,
+  MAX_CANVAS_IN_FLIGHT_CALLS,
+  buildSandboxCsp,
+  parseSidecarPillUri,
+  type AppBridgeApprovalRequest,
+  type AppBridgeApprovalResult,
+  type AppBridgeHostOptions,
+  type AppBridgeMountInput,
+  type MountedCanvasState,
+  type SandboxCspOptions,
+  type SidecarPillUriParts,
+} from "./canvas-bridge";
 
 export {
   McpServer,

@@ -1,8 +1,14 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { EventBus, ToolContext } from "@harness/core";
+import type { CanvasEntrypoint, EventBus, ToolContext } from "@harness/core";
 import { ToolRegistry, defineTool } from "@harness/tools";
 import type { TokenVault } from "./token-vault";
+
+/** Maximum allowed size in bytes for a SEP-1865 MCP App `ui://` HTML resource (10 MiB). */
+export const MAX_MCP_APP_HTML_BYTES = 10 * 1024 * 1024;
+
+/** Maximum allowed size in bytes for an MCP tool trajectory payload (1 MiB). */
+export const MAX_MCP_TOOL_RESULT_BYTES = 1 * 1024 * 1024;
 
 /** JSON-RPC 2.0 error code indicating MCP URL-mode OAuth/auth elicitation is required. */
 export const MCP_URL_ELICITATION_REQUIRED_CODE = -32042;
@@ -122,10 +128,42 @@ export interface McpServerConfig {
   requestTimeoutMs?: number;
 }
 
+export type McpToolVisibility = "model" | "app";
+
+export interface McpUiCspMeta {
+  resourceDomains?: string[];
+  connectDomains?: string[];
+  frameDomains?: string[];
+  baseUriDomains?: string[];
+}
+
+export interface McpRemoteToolMeta {
+  ui?: {
+    resourceUri?: string;
+    visibility?: McpToolVisibility[];
+    csp?: McpUiCspMeta;
+    [key: string]: unknown;
+  };
+  "harness/ui"?: {
+    entrypoints?: CanvasEntrypoint[];
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
 export interface McpRemoteTool {
   name: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  _meta?: McpRemoteToolMeta;
+  visibility?: McpToolVisibility[];
+}
+
+export interface McpUiResource {
+  uri: string;
+  mimeType: string;
+  html: string;
+  bytes: number;
 }
 
 export interface McpElicitationRequest {
@@ -764,6 +802,7 @@ interface ConnectedMcpServer {
   config: McpServerConfig;
   transport: McpTransport;
   registeredToolNames: string[];
+  tools: Map<string, McpRemoteTool>;
 }
 
 interface PendingElicitation {
@@ -806,6 +845,53 @@ function extractMcpText(result: unknown): {
   };
 }
 
+function normalizeVisibility(raw: unknown): McpToolVisibility[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const filtered = raw.filter(
+    (entry): entry is McpToolVisibility => entry === "model" || entry === "app",
+  );
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+function normalizeRemoteTool(raw: McpRemoteTool): McpRemoteTool {
+  const meta =
+    raw._meta && typeof raw._meta === "object"
+      ? (raw._meta as McpRemoteToolMeta)
+      : undefined;
+  const visibility =
+    normalizeVisibility(raw.visibility) ?? normalizeVisibility(meta?.ui?.visibility);
+  return {
+    name: raw.name,
+    description: raw.description,
+    inputSchema: raw.inputSchema,
+    ...(meta ? { _meta: meta } : {}),
+    ...(visibility ? { visibility } : {}),
+  };
+}
+
+function truncateUtf8ToBytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) {
+    return "";
+  }
+  const buf = Buffer.from(value, "utf8");
+  if (buf.byteLength <= maxBytes) {
+    return value;
+  }
+  let end = maxBytes;
+  // Back up over UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte codepoint
+  while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) {
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function isAllowedUiMimeType(mimeType: string): boolean {
+  const normalized = mimeType.trim().toLowerCase().replace(/\s*;\s*/g, ";");
+  return normalized === "text/html" || normalized === "text/html;profile=mcp-app";
+}
+
 /**
  * Manages MCP client connections (`stdio`, `sse`, Streamable HTTP, `ws`),
  * registers discovered tools into {@link ToolRegistry} as `deferred: true`
@@ -835,6 +921,22 @@ export class McpManager {
 
   listServers(): string[] {
     return Array.from(this.servers.keys());
+  }
+
+  getRemoteTool(serverName: string, toolName: string): McpRemoteTool | undefined {
+    return this.servers.get(serverName)?.tools.get(toolName);
+  }
+
+  listRemoteTools(serverName?: string): McpRemoteTool[] {
+    if (serverName !== undefined) {
+      const server = this.servers.get(serverName);
+      return server ? Array.from(server.tools.values()) : [];
+    }
+    const all: McpRemoteTool[] = [];
+    for (const server of this.servers.values()) {
+      all.push(...server.tools.values());
+    }
+    return all;
   }
 
   listPendingElicitations(): McpElicitationRequest[] {
@@ -901,14 +1003,18 @@ export class McpManager {
       const listResult = (await transport.request("tools/list")) as
         | { tools?: McpRemoteTool[] }
         | undefined;
-      remoteTools = Array.isArray(listResult?.tools) ? listResult.tools : [];
+      remoteTools = Array.isArray(listResult?.tools)
+        ? listResult.tools.map((tool) => normalizeRemoteTool(tool))
+        : [];
     } catch (err) {
       await transport.close().catch(() => {});
       throw this.redactError(err);
     }
 
     const registeredToolNames: string[] = [];
+    const toolsMap = new Map<string, McpRemoteTool>();
     for (const remoteTool of remoteTools) {
+      toolsMap.set(remoteTool.name, remoteTool);
       const qualifiedName = `${config.name}__${remoteTool.name}`;
       const toolDef = defineTool({
         name: qualifiedName,
@@ -921,7 +1027,7 @@ export class McpManager {
         isReadOnly: false,
         isConcurrencySafe: false,
         execute: (args, context) =>
-          this.invokeRemoteTool(config, transport, remoteTool.name, args, context),
+          this.invokeRemoteTool(config, transport, remoteTool, args, context),
       });
 
       this.registry.register(toolDef, { overwrite: true });
@@ -932,18 +1038,169 @@ export class McpManager {
       config,
       transport,
       registeredToolNames,
+      tools: toolsMap,
     });
 
     return registeredToolNames;
   }
 
+  /**
+   * Reads a SEP-1865 MCP App `ui://` HTML resource from a connected MCP server,
+   * validating the `ui://` URI scheme, `text/html` MIME type, and 10 MiB size cap.
+   */
+  async readUiResource(
+    serverName: string,
+    resourceUri: string,
+  ): Promise<McpUiResource> {
+    if (typeof resourceUri !== "string" || !resourceUri.startsWith("ui://")) {
+      throw new Error(
+        `Invalid MCP App resource URI "${String(resourceUri)}": must start with "ui://"`,
+      );
+    }
+    const server = this.servers.get(serverName);
+    if (!server) {
+      throw new Error(`MCP server "${serverName}" is not connected`);
+    }
+
+    let rawResponse: unknown;
+    try {
+      rawResponse = await server.transport.request("resources/read", {
+        uri: resourceUri,
+      });
+    } catch (err) {
+      throw this.redactError(err);
+    }
+
+    const contents =
+      typeof rawResponse === "object" &&
+      rawResponse !== null &&
+      Array.isArray((rawResponse as Record<string, unknown>).contents)
+        ? ((rawResponse as Record<string, unknown>).contents as unknown[])
+        : [];
+    const first =
+      contents.length > 0 && typeof contents[0] === "object" && contents[0] !== null
+        ? (contents[0] as Record<string, unknown>)
+        : null;
+    if (!first) {
+      throw new Error(
+        `MCP App resource "${resourceUri}" on "${serverName}" returned empty contents`,
+      );
+    }
+
+    const mimeType = typeof first.mimeType === "string" ? first.mimeType : "";
+    if (!isAllowedUiMimeType(mimeType)) {
+      throw new Error(
+        `MCP App resource "${resourceUri}" has unsupported MIME type "${mimeType || "(missing)"}"; expected "text/html" or "text/html;profile=mcp-app"`,
+      );
+    }
+
+    let html: string;
+    if (typeof first.text === "string") {
+      html = first.text;
+    } else if (typeof first.blob === "string") {
+      const decoded = Buffer.from(first.blob, "base64");
+      if (decoded.byteLength > MAX_MCP_APP_HTML_BYTES) {
+        throw new Error(
+          `MCP App resource "${resourceUri}" (${decoded.byteLength} bytes) exceeds ${MAX_MCP_APP_HTML_BYTES} byte limit`,
+        );
+      }
+      html = decoded.toString("utf8");
+    } else {
+      throw new Error(
+        `MCP App resource "${resourceUri}" missing text or blob content`,
+      );
+    }
+
+    const bytes = Buffer.byteLength(html, "utf8");
+    if (bytes > MAX_MCP_APP_HTML_BYTES) {
+      throw new Error(
+        `MCP App resource "${resourceUri}" (${bytes} bytes) exceeds ${MAX_MCP_APP_HTML_BYTES} byte limit`,
+      );
+    }
+
+    return {
+      uri: typeof first.uri === "string" ? first.uri : resourceUri,
+      mimeType,
+      html,
+      bytes,
+    };
+  }
+
+  /**
+   * Invokes a tool strictly on the named connected MCP server (used by `AppBridgeHost`).
+   */
+  async callServerTool(
+    serverName: string,
+    toolName: string,
+    args: Record<string, unknown> = {},
+    context: Partial<ToolContext> = {},
+  ): Promise<{ text: string; content: unknown[]; isError: boolean }> {
+    const server = this.servers.get(serverName);
+    if (!server) {
+      throw new Error(`MCP server "${serverName}" is not connected`);
+    }
+    const remoteTool = server.tools.get(toolName) ?? { name: toolName };
+    const fullContext: ToolContext = {
+      sessionId: context.sessionId ?? "canvas",
+      turnId: context.turnId ?? randomUUID(),
+      toolCallId: context.toolCallId ?? randomUUID(),
+      workspaceDir: context.workspaceDir ?? process.cwd(),
+      abortSignal: context.abortSignal ?? new AbortController().signal,
+      permissionCeiling: context.permissionCeiling ?? "ask",
+      agentDepth: context.agentDepth,
+      parentSessionId: context.parentSessionId,
+      emit: context.emit,
+    };
+    return this.invokeRemoteTool(
+      server.config,
+      server.transport,
+      remoteTool,
+      args,
+      fullContext,
+    );
+  }
+
+  private enforceToolResultLimit(payload: {
+    text: string;
+    content: unknown[];
+    isError: boolean;
+  }): { text: string; content: unknown[]; isError: boolean } {
+    const textBytes = Buffer.byteLength(payload.text, "utf8");
+    if (textBytes > MAX_MCP_TOOL_RESULT_BYTES) {
+      const warning = `\n[TRUNCATED: MCP tool result (${textBytes} bytes) exceeded ${MAX_MCP_TOOL_RESULT_BYTES} byte limit]`;
+      const maxPrefixBytes =
+        MAX_MCP_TOOL_RESULT_BYTES - Buffer.byteLength(warning, "utf8");
+      const truncatedText =
+        truncateUtf8ToBytes(payload.text, maxPrefixBytes) + warning;
+      return {
+        text: truncatedText,
+        content: [{ type: "text", text: truncatedText }],
+        isError: payload.isError,
+      };
+    }
+
+    const contentBytes = Buffer.byteLength(
+      JSON.stringify(payload.content),
+      "utf8",
+    );
+    if (contentBytes > MAX_MCP_TOOL_RESULT_BYTES) {
+      return {
+        text: payload.text,
+        content: [{ type: "text", text: payload.text }],
+        isError: payload.isError,
+      };
+    }
+    return payload;
+  }
+
   private async invokeRemoteTool(
     config: McpServerConfig,
     transport: McpTransport,
-    remoteToolName: string,
+    remoteTool: McpRemoteTool,
     args: Record<string, unknown>,
     context: ToolContext,
   ): Promise<{ text: string; content: unknown[]; isError: boolean }> {
+    const remoteToolName = remoteTool.name;
     const callOnce = () =>
       transport.request("tools/call", {
         name: remoteToolName,
@@ -1021,14 +1278,47 @@ export class McpManager {
     }
 
     const extracted = extractMcpText(rawResult);
-    if (this.tokenVault) {
-      return {
-        text: this.tokenVault.redact(extracted.text),
-        content: this.tokenVault.redactObject(extracted.content),
-        isError: extracted.isError,
-      };
+    const redacted = this.tokenVault
+      ? {
+          text: this.tokenVault.redact(extracted.text),
+          content: this.tokenVault.redactObject(extracted.content),
+          isError: extracted.isError,
+        }
+      : extracted;
+    const bounded = this.enforceToolResultLimit(redacted);
+
+    const uiResourceUri = remoteTool._meta?.ui?.resourceUri;
+    if (
+      this.eventBus &&
+      typeof uiResourceUri === "string" &&
+      uiResourceUri.startsWith("ui://")
+    ) {
+      const rawEntrypoint = remoteTool._meta?.["harness/ui"]?.entrypoints?.[0];
+      const entrypoint: CanvasEntrypoint =
+        rawEntrypoint === "inline" ||
+        rawEntrypoint === "aux_pane" ||
+        rawEntrypoint === "global"
+          ? rawEntrypoint
+          : "inline";
+      this.eventBus.emit({
+        type: "canvas.render",
+        sessionId: context.sessionId,
+        canvasId: randomUUID(),
+        kind: "mcp_app",
+        entrypoint,
+        title: remoteTool.description ?? remoteTool.name,
+        resourceUri: uiResourceUri,
+        serverName: config.name,
+        metadata: {
+          toolName: remoteTool.name,
+          qualifiedToolName: `${config.name}__${remoteTool.name}`,
+          ...(remoteTool._meta?.ui ? { ui: remoteTool._meta.ui } : {}),
+        },
+        timestamp: Date.now(),
+      });
     }
-    return extracted;
+
+    return bounded;
   }
 
   private waitForElicitation(
