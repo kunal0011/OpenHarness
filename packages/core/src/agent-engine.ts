@@ -11,6 +11,7 @@ import {
 import {
   CompactionPipeline,
   type CompactionBudget,
+  type CompactionResult,
   type CompactionTier,
 } from "./compaction";
 import type { EventBus } from "./event-bus";
@@ -511,6 +512,36 @@ export class AgentEngine {
     return entry.id;
   }
 
+  private persistCompactionCheckpoint(
+    sessionId: SessionId,
+    tree: TranscriptTreeLike | undefined,
+    headEntryId: string | null,
+    result: CompactionResult,
+  ): string | null {
+    if (!tree) {
+      return headEntryId;
+    }
+    const entry = tree.appendEntry(headEntryId, {
+      type: "compaction",
+      tier: result.tier,
+      tokensBefore: result.tokensBefore,
+      tokensAfter: result.tokensAfter,
+      handoffSummary: result.handoffSummary,
+      messages: result.messages,
+    });
+    this.store?.updateSession(sessionId, { headEntryId: entry.id });
+    if (result.handoffSummary) {
+      this.store?.indexMessage({
+        sessionId,
+        entryId: entry.id,
+        role: "system",
+        content: result.handoffSummary,
+        createdAt: entry.timestamp,
+      });
+    }
+    return entry.id;
+  }
+
   private loadPriorMessages(
     tree: TranscriptTreeLike | undefined,
     headEntryId: string | null,
@@ -519,10 +550,25 @@ export class AgentEngine {
       return [];
     }
     const branch = tree.getBranch(headEntryId);
-    const messages: ModelMessage[] = [];
-    for (const entry of branch) {
+    let startIndex = 0;
+    let messages: ModelMessage[] = [];
+
+    for (let i = branch.length - 1; i >= 0; i -= 1) {
+      const entry = branch[i];
       if (
-        entry.data.type === "message" &&
+        entry?.data.type === "compaction" &&
+        Array.isArray(entry.data.messages)
+      ) {
+        messages = [...(entry.data.messages as ModelMessage[])];
+        startIndex = i + 1;
+        break;
+      }
+    }
+
+    for (let i = startIndex; i < branch.length; i += 1) {
+      const entry = branch[i];
+      if (
+        entry?.data.type === "message" &&
         entry.data.message &&
         typeof entry.data.message === "object"
       ) {
@@ -617,6 +663,12 @@ export class AgentEngine {
             compactionTier = compactResult.tier;
             handoffSummary = compactResult.handoffSummary;
             messages.splice(0, messages.length, ...compactResult.messages);
+            headEntryId = this.persistCompactionCheckpoint(
+              sessionId,
+              tree,
+              headEntryId,
+              compactResult,
+            );
             if (compactResult.tier !== "none") {
               this.eventBus?.emit({
                 type: "compaction.triggered",

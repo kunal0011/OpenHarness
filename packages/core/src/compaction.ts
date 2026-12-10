@@ -134,6 +134,20 @@ function splitLeadingSystem(messages: readonly ModelMessage[]): {
   };
 }
 
+function findSafeSplitIndex(
+  rest: readonly ModelMessage[],
+  keepRecent: number,
+): number {
+  const recentCount = Math.min(keepRecent, Math.max(0, rest.length - 1));
+  let splitIdx = rest.length - recentCount;
+  // Never start `recent` on a `tool` message, which would orphan its tool-result
+  // from the preceding assistant tool-call message.
+  while (splitIdx > 0 && rest[splitIdx]?.role === "tool") {
+    splitIdx -= 1;
+  }
+  return splitIdx;
+}
+
 /**
  * Multi-tier context compaction pipeline:
  * 1. `micro`: prune old tool outputs while keeping recent messages intact.
@@ -184,9 +198,9 @@ export class CompactionPipeline {
 
     // Tier 2: Auto-summarize middle history
     const { system, rest } = splitLeadingSystem(microMessages);
-    const recentCount = Math.min(keepRecent, Math.max(0, rest.length - 1));
-    const older = rest.slice(0, rest.length - recentCount);
-    const recent = rest.slice(rest.length - recentCount);
+    const splitIdx = findSafeSplitIndex(rest, keepRecent);
+    const older = rest.slice(0, splitIdx);
+    const recent = rest.slice(splitIdx);
 
     if (older.length > 0) {
       const summaryText = budget.summarize

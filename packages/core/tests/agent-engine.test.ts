@@ -192,6 +192,56 @@ describe("CompactionPipeline", () => {
       ),
     ).toBe(true);
   });
+
+  test("never orphans tool-result messages across Tier 2 auto-summarize split boundary", async () => {
+    const messages: ModelMessage[] = [
+      { role: "system", content: "Sys." },
+      { role: "user", content: `Old request ${"A".repeat(400)}` },
+      { role: "assistant", content: `Old reply ${"B".repeat(400)}` },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "tc-pair",
+            toolName: "read",
+            input: { path: "file.ts" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc-pair",
+            toolName: "read",
+            output: { type: "text", value: "short result" },
+          },
+        ],
+      },
+      { role: "assistant", content: "Final answer." },
+    ];
+
+    // keepRecentMessages=2 would naively slice at the `tool` message, orphaning it
+    const result = await CompactionPipeline.compactIfNeeded(messages, {
+      maxTokens: 180,
+      keepRecentMessages: 2,
+      summarize: async () => "Condensed earlier context.",
+    });
+
+    expect(result.compacted).toBe(true);
+    expect(result.tier).toBe("auto");
+    // Message immediately following [Conversation Summary] must be the assistant(tool-call), not tool
+    const summaryIdx = result.messages.findIndex(
+      (m) =>
+        typeof m.content === "string" &&
+        m.content.includes("[Conversation Summary]"),
+    );
+    expect(summaryIdx).toBeGreaterThan(-1);
+    expect(result.messages[summaryIdx + 1]?.role).toBe("assistant");
+    expect(result.messages[summaryIdx + 2]?.role).toBe("tool");
+  });
 });
 
 describe("AgentEngine", () => {
@@ -510,6 +560,88 @@ describe("AgentEngine", () => {
       expect(seenSystemPrompts[1]).toBe(seenSystemPrompts[0]);
     } finally {
       rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  test("persists compaction checkpoints to JsonlTree/SqliteStore and resumes from checkpoint on next turn", async () => {
+    const dir = createTempDir("harness-engine-compact-");
+    const store = new SqliteStore(join(dir, "state.db"));
+    try {
+      const tree = new JsonlTree(join(dir, "transcript.jsonl"));
+      const eventBus = new EventBus();
+      const compactionEvents: HarnessEvent[] = [];
+      eventBus.subscribe("compaction.triggered", (e) => {
+        compactionEvents.push(e);
+      });
+
+      const seenPromptLengths: number[] = [];
+      const model = new MockLanguageModelV3({
+        doStream: async (options) => {
+          seenPromptLengths.push(options.prompt.length);
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              { type: "text-start", id: "t1" },
+              { type: "text-delta", id: "t1", delta: "ok" },
+              { type: "text-end", id: "t1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        },
+      });
+
+      const engine = new AgentEngine({
+        model,
+        eventBus,
+        store,
+        tree,
+        workspaceDir: dir,
+        contextBudget: {
+          maxTokens: 120,
+          keepRecentMessages: 1,
+          summarize: async () => "Compacted summary.",
+        },
+      });
+
+      // Seed prior uncompacted messages in tree & store
+      let headId: string | null = null;
+      store.createSession({ id: "sess-compact", channel: "cli", workspaceDir: dir });
+      for (let i = 0; i < 6; i += 1) {
+        const msg: ModelMessage = {
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `Old turn ${i} ${"Z".repeat(200)}`,
+        };
+        const entry = tree.appendEntry(headId, {
+          type: "message",
+          role: msg.role,
+          message: msg,
+        });
+        headId = entry.id;
+      }
+      store.updateSession("sess-compact", { headEntryId: headId });
+
+      // Turn 1 triggers compaction and persists checkpoint
+      await engine.runTurn("sess-compact", "New short turn");
+      expect(compactionEvents.length).toBe(1);
+
+      const sessionAfterTurn1 = store.getSession("sess-compact");
+      const branchAfterTurn1 = tree.getBranch(sessionAfterTurn1!.headEntryId!);
+      expect(
+        branchAfterTurn1.some((e) => e.data.type === "compaction"),
+      ).toBe(true);
+
+      // Turn 2 loads from the persisted compaction checkpoint and does NOT re-trigger compaction
+      await engine.runTurn("sess-compact", "Follow-up turn");
+      expect(compactionEvents.length).toBe(1);
+      // Prompt in Turn 2 should only have compacted messages + Turn 1 assistant + Turn 2 user (well below 7 seeded messages)
+      expect(seenPromptLengths[1]).toBeLessThan(6);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
