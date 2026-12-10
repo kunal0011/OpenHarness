@@ -75,6 +75,11 @@ import {
   type StreamingToolExecutorOptions,
 } from "@harness/tools";
 
+import {
+  performUpgrade,
+  type PerformUpgradeOptions,
+} from "./upgrade";
+
 const CLI_VERSION = "0.1.0";
 const DEFAULT_MODEL = "anthropic/claude-sonnet-4-5";
 
@@ -104,6 +109,7 @@ const CLI_SUBCOMMANDS = new Set<ParsedCliArgs["command"]>([
   "web",
   "gateway",
   "marketplace",
+  "upgrade",
   "undo",
   "redo",
   "help",
@@ -139,6 +145,7 @@ export interface CliRuntimeOverrides {
   stdout?: NodeJS.WritableStream;
   stderr?: NodeJS.WritableStream;
   abortSignal?: AbortSignal;
+  upgrade?: Partial<PerformUpgradeOptions>;
 }
 
 export interface ParsedCliArgs {
@@ -150,6 +157,7 @@ export interface ParsedCliArgs {
     | "web"
     | "gateway"
     | "marketplace"
+    | "upgrade"
     | "undo"
     | "redo"
     | "help"
@@ -165,6 +173,8 @@ export interface ParsedCliArgs {
   mode?: ApprovalMode;
   sandbox?: CliSandboxFlag;
   scope?: PluginScope;
+  targetVersion?: string;
+  check?: boolean;
   positional?: string[];
   prompt?: string;
   error?: string;
@@ -184,6 +194,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let mode: ApprovalMode | undefined;
   let sandbox: CliSandboxFlag | undefined;
   let scope: PluginScope | undefined;
+  let targetVersion: string | undefined;
+  let check = false;
   let promptFlag: string | undefined;
   const positional: string[] = [];
 
@@ -195,11 +207,16 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     if (token === "--help" || token === "-h") {
       return { command: "help", json: false };
     }
-    if (token === "--version" || token === "-v") {
+    if ((token === "--version" || token === "-v") && command !== "upgrade") {
       return { command: "version", json: false };
     }
     if (token === "--json") {
       json = true;
+      i += 1;
+      continue;
+    }
+    if (token === "--check") {
+      check = true;
       i += 1;
       continue;
     }
@@ -317,6 +334,15 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       scope = parsedScope.data;
       continue;
     }
+    if (
+      command === "upgrade" &&
+      (flagName === "--version" || flagName === "-v")
+    ) {
+      const val = takeValue();
+      if (!val) return { command, json, error: `Missing value for ${flagName}` };
+      targetVersion = val;
+      continue;
+    }
     if (token === "--") {
       positional.push(...args.slice(i + 1));
       break;
@@ -359,6 +385,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     mode,
     sandbox,
     ...(scope ? { scope } : {}),
+    ...(targetVersion ? { targetVersion } : {}),
+    ...(check ? { check } : {}),
     ...(positional.length > 0 ? { positional } : {}),
     prompt,
   };
@@ -376,6 +404,7 @@ export function formatHelpText(): string {
     "  harness web [--port <n>]           Start Gateway with thin Web UI bundle",
     "  harness gateway [--port <n>]       Start local-first HTTP/SSE/WS Gateway",
     "  harness marketplace <subcmd>       Manage plugin marketplaces & installs",
+    "  harness upgrade [options]          Verify SHA-256 and self-update CLI binary",
     "  harness undo [--json]              Undo last ShadowGit workspace snapshot",
     "  harness redo [--json]              Redo last undone ShadowGit snapshot",
     "",
@@ -390,9 +419,10 @@ export function formatHelpText(): string {
     "      --scope <scope>                Marketplace/plugin scope: user, project, local",
     "      --host <addr>                  Bind address for gateway/web (default: 127.0.0.1)",
     "      --port <n>                     Bind port for gateway/web (default: 18789)",
+    "      --check                        Check for latest release without installing (upgrade)",
     "      --json                         Emit structured JSON output",
     "  -h, --help                         Show this help message",
-    "  -v, --version                      Show version",
+    "  -v, --version [tag]                Show version (or target release tag for upgrade)",
     "",
     "TUI & RPC Slash Commands:",
     "  /undo      Restore workspace to previous ShadowGit snapshot",
@@ -938,6 +968,41 @@ export async function runCli(
   if (parsed.command === "version") {
     stdout.write(`${CLI_VERSION}\n`);
     return 0;
+  }
+
+  if (parsed.command === "upgrade") {
+    try {
+      const result = await performUpgrade({
+        currentVersion: CLI_VERSION,
+        targetVersion: parsed.targetVersion,
+        checkOnly: parsed.check,
+        ...overrides.upgrade,
+      });
+      if (parsed.json) {
+        stdout.write(`${JSON.stringify({ ok: true, ...result })}\n`);
+      } else if (result.upToDate) {
+        stdout.write(
+          `harness v${result.currentVersion} is already up to date (${result.assetName}).\n`,
+        );
+      } else if (parsed.check) {
+        stdout.write(
+          `Update available: v${result.currentVersion} -> v${result.latestVersion} (${result.assetName})\n`,
+        );
+      } else {
+        stdout.write(
+          `Upgraded harness from v${result.currentVersion} to v${result.latestVersion} (${result.assetName}).\n`,
+        );
+      }
+      return 0;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (parsed.json) {
+        stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+      } else {
+        stderr.write(`Error: ${message}\n`);
+      }
+      return 1;
+    }
   }
 
   let runtime: Awaited<ReturnType<typeof createRuntime>>;
