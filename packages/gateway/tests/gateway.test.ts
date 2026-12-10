@@ -8,6 +8,7 @@ import {
   AgentEngine,
   EventBus,
   LaneScheduler,
+  SpaceManager,
   type HarnessEvent,
 } from "@harness/core";
 import {
@@ -1314,6 +1315,213 @@ Audit everything carefully.
     } finally {
       unsub();
       ws.close();
+    }
+  });
+});
+
+describe("GatewayServer Spaces API", () => {
+  const servers: GatewayServer[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      await servers.pop()?.stop();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("/api/spaces returns 503 when SpaceManager is not configured", async () => {
+    const gateway = new GatewayServer({ port: 0 });
+    servers.push(gateway);
+    const { url } = await gateway.start();
+
+    expect(gateway.getSpaceManager()).toBeUndefined();
+
+    const listRes = await fetch(`${url}/api/spaces`);
+    expect(listRes.status).toBe(503);
+
+    const createRes = await fetch(`${url}/api/spaces`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Test", ownerId: "u1" }),
+    });
+    expect(createRes.status).toBe(503);
+  });
+
+  test("/api/spaces CRUD, members RBAC, and pinned docs roundtrip", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-gw-spaces-"));
+    tempDirs.push(dir);
+    const store = new SqliteStore(join(dir, "spaces.db"));
+    const spaceManager = new SpaceManager({ store, maxInstructionsLength: 100 });
+
+    const gateway = new GatewayServer({
+      port: 0,
+      store,
+      spaceManager,
+    });
+    servers.push(gateway);
+    const { url } = await gateway.start();
+
+    try {
+      expect(gateway.getSpaceManager()).toBe(spaceManager);
+
+      // 1. Invalid payload returns 400
+      const badCreate = await fetch(`${url}/api/spaces`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "" }),
+      });
+      expect(badCreate.status).toBe(400);
+
+      // 2. Instructions exceeding maxInstructionsLength returns 400
+      const tooLongCreate = await fetch(`${url}/api/spaces`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Oversized",
+          ownerId: "alice",
+          instructions: "a".repeat(101),
+        }),
+      });
+      expect(tooLongCreate.status).toBe(400);
+
+      // 3. Create Space
+      const createRes = await fetch(`${url}/api/spaces`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          spaceId: "space-gw-1",
+          name: "Ops Space",
+          description: "Production triage",
+          instructions: "Check alerts first.",
+          imageHash: "sha256:ops",
+          ownerId: "alice",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const createJson = (await createRes.json()) as {
+        ok: boolean;
+        space: {
+          spaceId: string;
+          name: string;
+          egressPolicy: { mode: string; allowedDomains: string[]; blockPrivateIps: boolean };
+        };
+      };
+      expect(createJson.ok).toBe(true);
+      expect(createJson.space.spaceId).toBe("space-gw-1");
+      expect(createJson.space.egressPolicy).toEqual({
+        mode: "allowlist",
+        allowedDomains: [],
+        blockPrivateIps: true,
+      });
+
+      // 4. List & Get Space
+      const listRes = await fetch(`${url}/api/spaces`);
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as { spaces: Array<{ spaceId: string }> };
+      expect(listJson.spaces.map((s) => s.spaceId)).toEqual(["space-gw-1"]);
+
+      const getRes = await fetch(`${url}/api/spaces/space-gw-1`);
+      expect(getRes.status).toBe(200);
+      expect(
+        ((await getRes.json()) as { space: { name: string } }).space.name,
+      ).toBe("Ops Space");
+
+      const missingGet = await fetch(`${url}/api/spaces/does-not-exist`);
+      expect(missingGet.status).toBe(404);
+
+      // 5. Patch Space
+      const patchRes = await fetch(`${url}/api/spaces/space-gw-1`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Ops Space Updated",
+          mcpConnectorIds: ["pagerduty-mcp"],
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchJson = (await patchRes.json()) as {
+        space: { name: string; mcpConnectorIds: string[] };
+      };
+      expect(patchJson.space.name).toBe("Ops Space Updated");
+      expect(patchJson.space.mcpConnectorIds).toEqual(["pagerduty-mcp"]);
+
+      // 6. Members RBAC
+      const initialMembersRes = await fetch(`${url}/api/spaces/space-gw-1/members`);
+      expect(initialMembersRes.status).toBe(200);
+      const initialMembersJson = (await initialMembersRes.json()) as {
+        members: Array<{ userId: string; role: string }>;
+      };
+      expect(initialMembersJson.members).toHaveLength(1);
+      expect(initialMembersJson.members[0]).toMatchObject({
+        userId: "alice",
+        role: "owner",
+      });
+
+      const badMemberRes = await fetch(`${url}/api/spaces/space-gw-1/members`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId: "bob", role: "superuser" }),
+      });
+      expect(badMemberRes.status).toBe(400);
+
+      const addMemberRes = await fetch(`${url}/api/spaces/space-gw-1/members`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ userId: "bob", role: "approver" }),
+      });
+      expect(addMemberRes.status).toBe(201);
+
+      const removeMemberRes = await fetch(
+        `${url}/api/spaces/space-gw-1/members/bob`,
+        { method: "DELETE" },
+      );
+      expect(removeMemberRes.status).toBe(200);
+
+      // 7. Pin & Unpin Docs
+      const pinDocRes = await fetch(`${url}/api/spaces/space-gw-1/docs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "doc-1",
+          title: "SOP",
+          uri: "file:///sop.md",
+          mimeType: "text/markdown",
+        }),
+      });
+      expect(pinDocRes.status).toBe(200);
+      const pinDocJson = (await pinDocRes.json()) as {
+        space: { pinnedDocs: Array<{ id: string; title: string }> };
+      };
+      expect(pinDocJson.space.pinnedDocs).toHaveLength(1);
+      expect(pinDocJson.space.pinnedDocs[0]?.id).toBe("doc-1");
+
+      const unpinDocRes = await fetch(
+        `${url}/api/spaces/space-gw-1/docs/doc-1`,
+        { method: "DELETE" },
+      );
+      expect(unpinDocRes.status).toBe(200);
+      const unpinDocJson = (await unpinDocRes.json()) as {
+        space: { pinnedDocs: unknown[] };
+      };
+      expect(unpinDocJson.space.pinnedDocs).toEqual([]);
+
+      // 8. Delete Space
+      const deleteRes = await fetch(`${url}/api/spaces/space-gw-1`, {
+        method: "DELETE",
+      });
+      expect(deleteRes.status).toBe(200);
+      expect((await fetch(`${url}/api/spaces/space-gw-1`)).status).toBe(404);
+      expect((await fetch(`${url}/api/spaces/space-gw-1/members`)).status).toBe(
+        404,
+      );
+    } finally {
+      store.close();
     }
   });
 });

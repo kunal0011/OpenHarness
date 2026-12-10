@@ -418,6 +418,93 @@ describe("SqliteStore", () => {
       store.close();
     }
   });
+
+  it("persists spaces and space_members and cascades deleteSpace inside a transaction", () => {
+    const dir = makeTempDir("harness-spaces-");
+    const dbPath = join(dir, "spaces.db");
+    const store = new SqliteStore(dbPath);
+
+    try {
+      const created = store.createSpace({
+        spaceId: "space-persist-1",
+        name: "Engineering",
+        description: "Core repo space",
+        instructions: "Follow TDD strictly.",
+        imageHash: "sha256:img-1",
+        pinnedDocs: [
+          {
+            id: "doc-arch",
+            title: "Architecture",
+            uri: "file:///docs/arch.md",
+            mimeType: "text/markdown",
+            sha256: "abc",
+            aclTag: "eng",
+          },
+        ],
+        mcpConnectorIds: ["git-mcp"],
+        cronTriggers: ["0 9 * * 1-5"],
+        ownerId: "alice",
+      });
+
+      expect(created.spaceId).toBe("space-persist-1");
+      expect(created.egressPolicy).toEqual({
+        mode: "allowlist",
+        allowedDomains: [],
+        blockPrivateIps: true,
+      });
+      expect(created.pinnedDocs).toHaveLength(1);
+      expect(created.mcpConnectorIds).toEqual(["git-mcp"]);
+      expect(created.cronTriggers).toEqual(["0 9 * * 1-5"]);
+
+      const fetched = store.getSpace("space-persist-1");
+      expect(fetched).toEqual(created);
+      expect(store.listSpaces()).toHaveLength(1);
+
+      const patched = store.updateSpace("space-persist-1", {
+        name: "Engineering v2",
+        egressPolicy: {
+          mode: "allowlist",
+          allowedDomains: ["api.github.com"],
+          blockPrivateIps: true,
+        },
+      });
+      expect(patched?.name).toBe("Engineering v2");
+      expect(patched?.egressPolicy.allowedDomains).toEqual(["api.github.com"]);
+      expect(patched?.description).toBe("Core repo space");
+
+      store.upsertSpaceMember("space-persist-1", "alice", "owner");
+      store.upsertSpaceMember("space-persist-1", "bob", "editor");
+      store.upsertSpaceMember("space-persist-1", "carol", "approver");
+      expect(store.getSpaceMemberRole("space-persist-1", "bob")).toBe("editor");
+      expect(store.listSpaceMembers("space-persist-1")).toHaveLength(3);
+
+      // Upsert existing member updates role
+      store.upsertSpaceMember("space-persist-1", "bob", "viewer");
+      expect(store.getSpaceMemberRole("space-persist-1", "bob")).toBe("viewer");
+
+      expect(store.removeSpaceMember("space-persist-1", "carol")).toBe(true);
+      expect(store.removeSpaceMember("space-persist-1", "carol")).toBe(false);
+      expect(store.listSpaceMembers("space-persist-1")).toHaveLength(2);
+
+      // Re-open DB from disk to confirm persistence
+      store.close();
+      const reopened = new SqliteStore(dbPath);
+      try {
+        expect(reopened.getSpace("space-persist-1")?.name).toBe("Engineering v2");
+        expect(reopened.listSpaceMembers("space-persist-1")).toHaveLength(2);
+
+        // deleteSpace removes space AND cascades space_members cleanup
+        expect(reopened.deleteSpace("space-persist-1")).toBe(true);
+        expect(reopened.deleteSpace("space-persist-1")).toBe(false);
+        expect(reopened.getSpace("space-persist-1")).toBeNull();
+        expect(reopened.listSpaceMembers("space-persist-1")).toEqual([]);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("JsonlTree", () => {

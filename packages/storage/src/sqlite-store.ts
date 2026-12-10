@@ -1,7 +1,29 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ChannelSource, PermissionDecision, SessionId } from "@harness/core";
+import {
+  createDefaultSpaceEgressPolicy,
+  type ChannelSource,
+  type CreateSpaceInput,
+  type PermissionDecision,
+  type SessionId,
+  type SpaceBlueprint,
+  type SpaceEgressPolicy,
+  type SpaceMember,
+  type SpacePinnedDoc,
+  type SpaceRole,
+  type UpdateSpaceInput,
+} from "@harness/core";
+
+export type {
+  CreateSpaceInput,
+  SpaceBlueprint,
+  SpaceEgressPolicy,
+  SpaceMember,
+  SpacePinnedDoc,
+  SpaceRole,
+  UpdateSpaceInput,
+};
 
 export interface SessionRecord {
   id: SessionId;
@@ -206,6 +228,28 @@ interface CustomRegistryRow {
   updated_at: number;
 }
 
+interface SpaceRow {
+  space_id: string;
+  name: string;
+  description: string | null;
+  instructions: string;
+  image_hash: string;
+  egress_policy_json: string;
+  pinned_docs_json: string;
+  mcp_connector_ids_json: string;
+  cron_triggers_json: string;
+  owner_id: string;
+  created_at: number;
+  updated_at: number;
+}
+
+interface SpaceMemberRow {
+  space_id: string;
+  user_id: string;
+  role: SpaceRole;
+  added_at: number;
+}
+
 interface SearchRow {
   sessionId: string;
   entryId: string;
@@ -303,6 +347,74 @@ function mapCustomRegistryRow(row: CustomRegistryRow): CustomRegistryRecord {
     addedBy: row.added_by,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function parseEgressPolicyJson(raw: string): SpaceEgressPolicy {
+  const defaults = createDefaultSpaceEgressPolicy();
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return defaults;
+    }
+    const obj = parsed as Record<string, unknown>;
+    const mode =
+      obj.mode === "deny_all" || obj.mode === "allowlist"
+        ? obj.mode
+        : defaults.mode;
+    const allowedDomains = Array.isArray(obj.allowedDomains)
+      ? obj.allowedDomains.filter((d): d is string => typeof d === "string")
+      : [];
+    const blockPrivateIps =
+      typeof obj.blockPrivateIps === "boolean"
+        ? obj.blockPrivateIps
+        : defaults.blockPrivateIps;
+    return { mode, allowedDomains, blockPrivateIps };
+  } catch {
+    return defaults;
+  }
+}
+
+function parsePinnedDocsJson(raw: string): SpacePinnedDoc[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SpacePinnedDoc =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as SpacePinnedDoc).id === "string" &&
+        typeof (item as SpacePinnedDoc).title === "string" &&
+        typeof (item as SpacePinnedDoc).uri === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function mapSpaceRow(row: SpaceRow): SpaceBlueprint {
+  return {
+    spaceId: row.space_id,
+    name: row.name,
+    ...(row.description !== null ? { description: row.description } : {}),
+    instructions: row.instructions,
+    imageHash: row.image_hash,
+    egressPolicy: parseEgressPolicyJson(row.egress_policy_json),
+    pinnedDocs: parsePinnedDocsJson(row.pinned_docs_json),
+    mcpConnectorIds: parseFilesChanged(row.mcp_connector_ids_json),
+    cronTriggers: parseFilesChanged(row.cron_triggers_json),
+    ownerId: row.owner_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapSpaceMemberRow(row: SpaceMemberRow): SpaceMember {
+  return {
+    spaceId: row.space_id,
+    userId: row.user_id,
+    role: row.role,
+    addedAt: row.added_at,
   };
 }
 
@@ -423,6 +535,32 @@ export class SqliteStore {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS spaces (
+        space_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        instructions TEXT NOT NULL,
+        image_hash TEXT NOT NULL,
+        egress_policy_json TEXT NOT NULL,
+        pinned_docs_json TEXT NOT NULL,
+        mcp_connector_ids_json TEXT NOT NULL,
+        cron_triggers_json TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS space_members (
+        space_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer', 'approver')),
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (space_id, user_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_space_members_space
+        ON space_members(space_id);
     `);
   }
 
@@ -994,6 +1132,233 @@ export class SqliteStore {
       .query("DELETE FROM custom_registries WHERE name = ?")
       .run(name);
     return result.changes > 0;
+  }
+
+  /** Persists a new Space blueprint and returns it. */
+  createSpace(input: CreateSpaceInput): SpaceBlueprint {
+    const now = Date.now();
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? createdAt;
+    const spaceId = input.spaceId ?? crypto.randomUUID();
+    const description = input.description ?? null;
+    const instructions = input.instructions ?? "";
+    const imageHash = input.imageHash ?? "";
+    const defaults = createDefaultSpaceEgressPolicy();
+    const egressPolicy: SpaceEgressPolicy = {
+      mode: input.egressPolicy?.mode ?? defaults.mode,
+      allowedDomains: [
+        ...(input.egressPolicy?.allowedDomains ?? defaults.allowedDomains),
+      ],
+      blockPrivateIps:
+        input.egressPolicy?.blockPrivateIps ?? defaults.blockPrivateIps,
+    };
+    const pinnedDocs = input.pinnedDocs
+      ? input.pinnedDocs.map((d) => ({ ...d }))
+      : [];
+    const mcpConnectorIds = input.mcpConnectorIds
+      ? [...input.mcpConnectorIds]
+      : [];
+    const cronTriggers = input.cronTriggers ? [...input.cronTriggers] : [];
+
+    this.db
+      .query(
+        `INSERT INTO spaces (
+           space_id, name, description, instructions, image_hash,
+           egress_policy_json, pinned_docs_json, mcp_connector_ids_json,
+           cron_triggers_json, owner_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        spaceId,
+        input.name,
+        description,
+        instructions,
+        imageHash,
+        JSON.stringify(egressPolicy),
+        JSON.stringify(pinnedDocs),
+        JSON.stringify(mcpConnectorIds),
+        JSON.stringify(cronTriggers),
+        input.ownerId,
+        createdAt,
+        updatedAt,
+      );
+
+    return {
+      spaceId,
+      name: input.name,
+      ...(description !== null ? { description } : {}),
+      instructions,
+      imageHash,
+      egressPolicy,
+      pinnedDocs,
+      mcpConnectorIds,
+      cronTriggers,
+      ownerId: input.ownerId,
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  /** Fetches a Space blueprint by ID, or null if not found. */
+  getSpace(spaceId: string): SpaceBlueprint | null {
+    const row = this.db
+      .query<SpaceRow, [string]>("SELECT * FROM spaces WHERE space_id = ?")
+      .get(spaceId);
+    return row ? mapSpaceRow(row) : null;
+  }
+
+  /** Lists all persisted Space blueprints ordered by most recently updated. */
+  listSpaces(): SpaceBlueprint[] {
+    const rows = this.db
+      .query<SpaceRow, []>(
+        "SELECT * FROM spaces ORDER BY updated_at DESC, rowid ASC",
+      )
+      .all();
+    return rows.map(mapSpaceRow);
+  }
+
+  /** Updates specified fields on an existing Space blueprint, or returns null if not found. */
+  updateSpace(
+    spaceId: string,
+    patch: UpdateSpaceInput,
+  ): SpaceBlueprint | null {
+    const run = this.db.transaction((): SpaceBlueprint | null => {
+      const existing = this.getSpace(spaceId);
+      if (!existing) {
+        return null;
+      }
+
+      const now = Date.now();
+      const setClauses: string[] = [];
+      const params: (string | number | null)[] = [];
+
+      if (patch.name !== undefined) {
+        setClauses.push("name = ?");
+        params.push(patch.name);
+      }
+      if (patch.description !== undefined) {
+        setClauses.push("description = ?");
+        params.push(patch.description);
+      }
+      if (patch.instructions !== undefined) {
+        setClauses.push("instructions = ?");
+        params.push(patch.instructions);
+      }
+      if (patch.imageHash !== undefined) {
+        setClauses.push("image_hash = ?");
+        params.push(patch.imageHash);
+      }
+      if (patch.egressPolicy !== undefined) {
+        const mergedPolicy: SpaceEgressPolicy = {
+          mode: patch.egressPolicy.mode ?? existing.egressPolicy.mode,
+          allowedDomains: patch.egressPolicy.allowedDomains
+            ? [...patch.egressPolicy.allowedDomains]
+            : [...existing.egressPolicy.allowedDomains],
+          blockPrivateIps:
+            patch.egressPolicy.blockPrivateIps ??
+            existing.egressPolicy.blockPrivateIps,
+        };
+        setClauses.push("egress_policy_json = ?");
+        params.push(JSON.stringify(mergedPolicy));
+      }
+      if (patch.pinnedDocs !== undefined) {
+        setClauses.push("pinned_docs_json = ?");
+        params.push(JSON.stringify(patch.pinnedDocs));
+      }
+      if (patch.mcpConnectorIds !== undefined) {
+        setClauses.push("mcp_connector_ids_json = ?");
+        params.push(JSON.stringify(patch.mcpConnectorIds));
+      }
+      if (patch.cronTriggers !== undefined) {
+        setClauses.push("cron_triggers_json = ?");
+        params.push(JSON.stringify(patch.cronTriggers));
+      }
+      if (patch.ownerId !== undefined) {
+        setClauses.push("owner_id = ?");
+        params.push(patch.ownerId);
+      }
+
+      setClauses.push("updated_at = ?");
+      params.push(now, spaceId);
+
+      const row = this.db
+        .query<SpaceRow, (string | number | null)[]>(
+          `UPDATE spaces SET ${setClauses.join(", ")} WHERE space_id = ? RETURNING *`,
+        )
+        .get(...params);
+
+      return row ? mapSpaceRow(row) : null;
+    });
+
+    return run();
+  }
+
+  /** Deletes a Space blueprint and its memberships atomically inside a transaction. */
+  deleteSpace(spaceId: string): boolean {
+    const run = this.db.transaction(() => {
+      this.db
+        .query("DELETE FROM space_members WHERE space_id = ?")
+        .run(spaceId);
+      const result = this.db
+        .query("DELETE FROM spaces WHERE space_id = ?")
+        .run(spaceId);
+      return result.changes > 0;
+    });
+    return run();
+  }
+
+  /** Inserts or updates a member's RBAC role in a Space. */
+  upsertSpaceMember(
+    spaceId: string,
+    userId: string,
+    role: SpaceRole,
+    addedAt?: number,
+  ): SpaceMember {
+    const ts = addedAt ?? Date.now();
+    const row = this.db
+      .query<SpaceMemberRow, [string, string, SpaceRole, number]>(
+        `INSERT INTO space_members (space_id, user_id, role, added_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(space_id, user_id) DO UPDATE SET
+           role = excluded.role
+         RETURNING *`,
+      )
+      .get(spaceId, userId, role, ts);
+
+    if (!row) {
+      throw new Error(
+        `Failed to persist space member '${userId}' for space '${spaceId}'`,
+      );
+    }
+    return mapSpaceMemberRow(row);
+  }
+
+  /** Lists all members of a Space ordered by addedAt ascending. */
+  listSpaceMembers(spaceId: string): SpaceMember[] {
+    const rows = this.db
+      .query<SpaceMemberRow, [string]>(
+        "SELECT * FROM space_members WHERE space_id = ? ORDER BY added_at ASC, rowid ASC",
+      )
+      .all(spaceId);
+    return rows.map(mapSpaceMemberRow);
+  }
+
+  /** Removes a member from a Space. Returns true if removed. */
+  removeSpaceMember(spaceId: string, userId: string): boolean {
+    const result = this.db
+      .query("DELETE FROM space_members WHERE space_id = ? AND user_id = ?")
+      .run(spaceId, userId);
+    return result.changes > 0;
+  }
+
+  /** Returns the RBAC role for a user in a Space, or null if not a member. */
+  getSpaceMemberRole(spaceId: string, userId: string): SpaceRole | null {
+    const row = this.db
+      .query<{ role: SpaceRole }, [string, string]>(
+        "SELECT role FROM space_members WHERE space_id = ? AND user_id = ?",
+      )
+      .get(spaceId, userId);
+    return row ? row.role : null;
   }
 
   /** Closes the underlying SQLite connection. */

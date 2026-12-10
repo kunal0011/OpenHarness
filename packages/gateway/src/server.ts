@@ -4,17 +4,24 @@ import type { Server, ServerWebSocket } from "bun";
 import {
   EventBus,
   LaneScheduler,
+  SpaceManager,
+  SpaceNotFoundError,
+  isValidSpaceRole,
   type AgentEngine,
   type ApprovalMode,
   type ChannelSource,
+  type CreateSpaceInput,
   type HarnessEvent,
   type ModelRegistry,
   type PermissionDecision,
   type QueueMode,
   type RewindScope,
   type SessionId,
+  type SpaceEgressPolicy,
+  type SpacePinnedDoc,
   type TurnId,
   type Unsubscribe,
+  type UpdateSpaceInput,
 } from "@harness/core";
 import {
   AgentRegistry,
@@ -111,6 +118,7 @@ export interface GatewayServerOptions {
   agentRegistry?: AgentRegistry;
   tokenVault?: TokenVault;
   appBridgeHost?: AppBridgeHost;
+  spaceManager?: SpaceManager;
   /** Default fail-closed timeout (ms) for interactive permission prompts. Defaults to 60000ms. */
   permissionTimeoutMs?: number;
   /** Optional custom turn handler used when `agentEngine` is not provided. */
@@ -198,6 +206,104 @@ function sanitizeAgentForApi(agent: RegisteredAgent): Record<string, unknown> {
   return out;
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function parseSpacePinnedDoc(value: unknown): SpacePinnedDoc | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.id !== "string" ||
+    !obj.id.trim() ||
+    typeof obj.title !== "string" ||
+    !obj.title.trim() ||
+    typeof obj.uri !== "string" ||
+    !obj.uri.trim()
+  ) {
+    return null;
+  }
+  if (obj.mimeType !== undefined && typeof obj.mimeType !== "string") {
+    return null;
+  }
+  if (obj.sha256 !== undefined && typeof obj.sha256 !== "string") {
+    return null;
+  }
+  if (obj.aclTag !== undefined && typeof obj.aclTag !== "string") {
+    return null;
+  }
+  return {
+    id: obj.id,
+    title: obj.title,
+    uri: obj.uri,
+    ...(obj.mimeType !== undefined ? { mimeType: obj.mimeType } : {}),
+    ...(obj.sha256 !== undefined ? { sha256: obj.sha256 } : {}),
+    ...(obj.aclTag !== undefined ? { aclTag: obj.aclTag } : {}),
+  };
+}
+
+function parseSpacePinnedDocsArray(
+  value: unknown,
+): { docs: SpacePinnedDoc[] } | { error: string } {
+  if (!Array.isArray(value)) {
+    return { error: "Field 'pinnedDocs' must be an array" };
+  }
+  const docs: SpacePinnedDoc[] = [];
+  for (const item of value) {
+    const doc = parseSpacePinnedDoc(item);
+    if (!doc) {
+      return { error: "Invalid entry in 'pinnedDocs'" };
+    }
+    docs.push(doc);
+  }
+  return { docs };
+}
+
+async function readJsonObjectBody(req: {
+  json: () => Promise<unknown>;
+}): Promise<{ body: Record<string, unknown> } | { error: string }> {
+  try {
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "Request body must be a JSON object" };
+    }
+    return { body: parsed as Record<string, unknown> };
+  } catch {
+    return { error: "Invalid JSON body" };
+  }
+}
+
+function parsePartialEgressPolicy(
+  value: unknown,
+): Partial<SpaceEgressPolicy> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  const policy: Partial<SpaceEgressPolicy> = {};
+  if (obj.mode !== undefined) {
+    if (obj.mode !== "deny_all" && obj.mode !== "allowlist") {
+      return null;
+    }
+    policy.mode = obj.mode;
+  }
+  if (obj.allowedDomains !== undefined) {
+    if (!isStringArray(obj.allowedDomains)) {
+      return null;
+    }
+    policy.allowedDomains = obj.allowedDomains;
+  }
+  if (obj.blockPrivateIps !== undefined) {
+    if (typeof obj.blockPrivateIps !== "boolean") {
+      return null;
+    }
+    policy.blockPrivateIps = obj.blockPrivateIps;
+  }
+  return policy;
+}
+
 function extractDispatchText(result: unknown): string | undefined {
   if (typeof result === "string" && result.length > 0) {
     return result;
@@ -236,6 +342,7 @@ export class GatewayServer implements GatewayHandle {
   private readonly agentReg?: AgentRegistry;
   private readonly tokenVaultInstance?: TokenVault;
   private readonly appBridgeHostInstance?: AppBridgeHost;
+  private readonly spaceMgr?: SpaceManager;
   private readonly permissionTimeoutMs: number;
   private readonly onTurn?: (
     request: GatewayTurnRequest,
@@ -275,6 +382,7 @@ export class GatewayServer implements GatewayHandle {
     this.agentReg = options.agentRegistry;
     this.tokenVaultInstance = options.tokenVault;
     this.appBridgeHostInstance = options.appBridgeHost;
+    this.spaceMgr = options.spaceManager;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
     this.onTurn = options.onTurn;
@@ -317,6 +425,14 @@ export class GatewayServer implements GatewayHandle {
 
   get appBridgeHost(): AppBridgeHost | undefined {
     return this.appBridgeHostInstance;
+  }
+
+  get spaceManager(): SpaceManager | undefined {
+    return this.spaceMgr;
+  }
+
+  getSpaceManager(): SpaceManager | undefined {
+    return this.spaceMgr;
   }
 
   /** Active bound port (available after `start()`). */
@@ -1664,6 +1780,419 @@ export class GatewayServer implements GatewayHandle {
         ? this.agentReg.list().map(sanitizeAgentForApi)
         : [];
       return c.json({ ok: true, agents });
+    });
+
+    const spaceNotConfigured = (c: {
+      json: (data: unknown, status?: 503) => Response;
+    }) =>
+      c.json({ ok: false, error: "SpaceManager is not configured" }, 503);
+
+    const spaceNotFound = (c: {
+      json: (data: unknown, status?: 404) => Response;
+    }) => c.json({ ok: false, error: "Space not found" }, 404);
+
+    app.get("/api/spaces", (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      return c.json({ ok: true, spaces: this.spaceMgr.listSpaces() });
+    });
+
+    app.post("/api/spaces", async (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+
+      const parsedBody = await readJsonObjectBody(c.req);
+      if ("error" in parsedBody) {
+        return c.json({ ok: false, error: parsedBody.error }, 400);
+      }
+      const { body } = parsedBody;
+
+      if (typeof body.name !== "string" || !body.name.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'name' must be a non-empty string" },
+          400,
+        );
+      }
+      if (typeof body.ownerId !== "string" || !body.ownerId.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'ownerId' must be a non-empty string" },
+          400,
+        );
+      }
+      if (
+        body.spaceId !== undefined &&
+        (typeof body.spaceId !== "string" || !body.spaceId.trim())
+      ) {
+        return c.json(
+          { ok: false, error: "Field 'spaceId' must be a non-empty string" },
+          400,
+        );
+      }
+      if (
+        body.description !== undefined &&
+        typeof body.description !== "string"
+      ) {
+        return c.json(
+          { ok: false, error: "Field 'description' must be a string" },
+          400,
+        );
+      }
+      if (
+        body.instructions !== undefined &&
+        typeof body.instructions !== "string"
+      ) {
+        return c.json(
+          { ok: false, error: "Field 'instructions' must be a string" },
+          400,
+        );
+      }
+      if (body.imageHash !== undefined && typeof body.imageHash !== "string") {
+        return c.json(
+          { ok: false, error: "Field 'imageHash' must be a string" },
+          400,
+        );
+      }
+
+      let egressPolicy: Partial<SpaceEgressPolicy> | undefined;
+      if (body.egressPolicy !== undefined) {
+        const parsedPolicy = parsePartialEgressPolicy(body.egressPolicy);
+        if (!parsedPolicy) {
+          return c.json(
+            { ok: false, error: "Invalid 'egressPolicy' payload" },
+            400,
+          );
+        }
+        egressPolicy = parsedPolicy;
+      }
+
+      let pinnedDocs: SpacePinnedDoc[] | undefined;
+      if (body.pinnedDocs !== undefined) {
+        const parsedDocs = parseSpacePinnedDocsArray(body.pinnedDocs);
+        if ("error" in parsedDocs) {
+          return c.json({ ok: false, error: parsedDocs.error }, 400);
+        }
+        pinnedDocs = parsedDocs.docs;
+      }
+
+      if (
+        body.mcpConnectorIds !== undefined &&
+        !isStringArray(body.mcpConnectorIds)
+      ) {
+        return c.json(
+          {
+            ok: false,
+            error: "Field 'mcpConnectorIds' must be an array of strings",
+          },
+          400,
+        );
+      }
+      if (
+        body.cronTriggers !== undefined &&
+        !isStringArray(body.cronTriggers)
+      ) {
+        return c.json(
+          {
+            ok: false,
+            error: "Field 'cronTriggers' must be an array of strings",
+          },
+          400,
+        );
+      }
+
+      const input: CreateSpaceInput = {
+        ...(typeof body.spaceId === "string" ? { spaceId: body.spaceId } : {}),
+        name: body.name,
+        ...(typeof body.description === "string"
+          ? { description: body.description }
+          : {}),
+        ...(typeof body.instructions === "string"
+          ? { instructions: body.instructions }
+          : {}),
+        ...(typeof body.imageHash === "string"
+          ? { imageHash: body.imageHash }
+          : {}),
+        ...(egressPolicy ? { egressPolicy } : {}),
+        ...(pinnedDocs ? { pinnedDocs } : {}),
+        ...(body.mcpConnectorIds
+          ? { mcpConnectorIds: body.mcpConnectorIds as string[] }
+          : {}),
+        ...(body.cronTriggers
+          ? { cronTriggers: body.cronTriggers as string[] }
+          : {}),
+        ownerId: body.ownerId,
+      };
+
+      try {
+        const space = this.spaceMgr.createSpace(input);
+        return c.json({ ok: true, space }, 201);
+      } catch (err) {
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          400,
+        );
+      }
+    });
+
+    app.get("/api/spaces/:spaceId", (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const space = this.spaceMgr.getSpace(c.req.param("spaceId"));
+      if (!space) return spaceNotFound(c);
+      return c.json({ ok: true, space });
+    });
+
+    app.patch("/api/spaces/:spaceId", async (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const spaceId = c.req.param("spaceId");
+
+      const parsedBody = await readJsonObjectBody(c.req);
+      if ("error" in parsedBody) {
+        return c.json({ ok: false, error: parsedBody.error }, 400);
+      }
+      const { body } = parsedBody;
+
+      const patch: UpdateSpaceInput = {};
+      if (body.name !== undefined) {
+        if (typeof body.name !== "string" || !body.name.trim()) {
+          return c.json(
+            { ok: false, error: "Field 'name' must be a non-empty string" },
+            400,
+          );
+        }
+        patch.name = body.name;
+      }
+      if (body.description !== undefined) {
+        if (body.description !== null && typeof body.description !== "string") {
+          return c.json(
+            { ok: false, error: "Field 'description' must be a string or null" },
+            400,
+          );
+        }
+        patch.description = body.description;
+      }
+      if (body.instructions !== undefined) {
+        if (typeof body.instructions !== "string") {
+          return c.json(
+            { ok: false, error: "Field 'instructions' must be a string" },
+            400,
+          );
+        }
+        patch.instructions = body.instructions;
+      }
+      if (body.imageHash !== undefined) {
+        if (typeof body.imageHash !== "string") {
+          return c.json(
+            { ok: false, error: "Field 'imageHash' must be a string" },
+            400,
+          );
+        }
+        patch.imageHash = body.imageHash;
+      }
+      if (body.ownerId !== undefined) {
+        if (typeof body.ownerId !== "string" || !body.ownerId.trim()) {
+          return c.json(
+            { ok: false, error: "Field 'ownerId' must be a non-empty string" },
+            400,
+          );
+        }
+        patch.ownerId = body.ownerId;
+      }
+      if (body.egressPolicy !== undefined) {
+        const parsedPolicy = parsePartialEgressPolicy(body.egressPolicy);
+        if (!parsedPolicy) {
+          return c.json(
+            { ok: false, error: "Invalid 'egressPolicy' payload" },
+            400,
+          );
+        }
+        patch.egressPolicy = parsedPolicy;
+      }
+      if (body.pinnedDocs !== undefined) {
+        const parsedDocs = parseSpacePinnedDocsArray(body.pinnedDocs);
+        if ("error" in parsedDocs) {
+          return c.json({ ok: false, error: parsedDocs.error }, 400);
+        }
+        patch.pinnedDocs = parsedDocs.docs;
+      }
+      if (body.mcpConnectorIds !== undefined) {
+        if (!isStringArray(body.mcpConnectorIds)) {
+          return c.json(
+            {
+              ok: false,
+              error: "Field 'mcpConnectorIds' must be an array of strings",
+            },
+            400,
+          );
+        }
+        patch.mcpConnectorIds = body.mcpConnectorIds;
+      }
+      if (body.cronTriggers !== undefined) {
+        if (!isStringArray(body.cronTriggers)) {
+          return c.json(
+            {
+              ok: false,
+              error: "Field 'cronTriggers' must be an array of strings",
+            },
+            400,
+          );
+        }
+        patch.cronTriggers = body.cronTriggers;
+      }
+
+      try {
+        const updated = this.spaceMgr.updateSpace(spaceId, patch);
+        if (!updated) return spaceNotFound(c);
+        return c.json({ ok: true, space: updated });
+      } catch (err) {
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          400,
+        );
+      }
+    });
+
+    app.delete("/api/spaces/:spaceId", (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const spaceId = c.req.param("spaceId");
+      const deleted = this.spaceMgr.deleteSpace(spaceId);
+      if (!deleted) return spaceNotFound(c);
+      return c.json({ ok: true, deleted: true, spaceId });
+    });
+
+    app.get("/api/spaces/:spaceId/members", (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const spaceId = c.req.param("spaceId");
+      if (!this.spaceMgr.getSpace(spaceId)) return spaceNotFound(c);
+      return c.json({
+        ok: true,
+        spaceId,
+        members: this.spaceMgr.listMembers(spaceId),
+      });
+    });
+
+    app.post("/api/spaces/:spaceId/members", async (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const spaceId = c.req.param("spaceId");
+      if (!this.spaceMgr.getSpace(spaceId)) return spaceNotFound(c);
+
+      const parsedBody = await readJsonObjectBody(c.req);
+      if ("error" in parsedBody) {
+        return c.json({ ok: false, error: parsedBody.error }, 400);
+      }
+      const { body } = parsedBody;
+
+      if (typeof body.userId !== "string" || !body.userId.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'userId' must be a non-empty string" },
+          400,
+        );
+      }
+      if (!isValidSpaceRole(body.role)) {
+        return c.json(
+          {
+            ok: false,
+            error:
+              "Field 'role' must be one of: owner, editor, viewer, approver",
+          },
+          400,
+        );
+      }
+
+      try {
+        const member = this.spaceMgr.addMember(spaceId, body.userId, body.role);
+        return c.json({ ok: true, member }, 201);
+      } catch (err) {
+        if (err instanceof SpaceNotFoundError) {
+          return spaceNotFound(c);
+        }
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          400,
+        );
+      }
+    });
+
+    app.delete("/api/spaces/:spaceId/members/:userId", (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const spaceId = c.req.param("spaceId");
+      const userId = c.req.param("userId");
+      if (!this.spaceMgr.getSpace(spaceId)) return spaceNotFound(c);
+
+      const removed = this.spaceMgr.removeMember(spaceId, userId);
+      if (!removed) {
+        return c.json({ ok: false, error: "Space member not found" }, 404);
+      }
+      return c.json({ ok: true, removed: true, spaceId, userId });
+    });
+
+    app.post("/api/spaces/:spaceId/docs", async (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const spaceId = c.req.param("spaceId");
+      if (!this.spaceMgr.getSpace(spaceId)) return spaceNotFound(c);
+
+      let body: unknown;
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const doc = parseSpacePinnedDoc(body);
+      if (!doc) {
+        return c.json(
+          {
+            ok: false,
+            error:
+              "Pinned document requires non-empty string fields 'id', 'title', and 'uri'",
+          },
+          400,
+        );
+      }
+
+      try {
+        const space = this.spaceMgr.pinDoc(spaceId, doc);
+        return c.json({ ok: true, space });
+      } catch (err) {
+        if (err instanceof SpaceNotFoundError) {
+          return spaceNotFound(c);
+        }
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          400,
+        );
+      }
+    });
+
+    app.delete("/api/spaces/:spaceId/docs/:docId", (c) => {
+      if (!this.spaceMgr) return spaceNotConfigured(c);
+      const spaceId = c.req.param("spaceId");
+      const docId = c.req.param("docId");
+      if (!this.spaceMgr.getSpace(spaceId)) return spaceNotFound(c);
+
+      try {
+        const space = this.spaceMgr.unpinDoc(spaceId, docId);
+        return c.json({ ok: true, space });
+      } catch (err) {
+        if (err instanceof SpaceNotFoundError) {
+          return spaceNotFound(c);
+        }
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          400,
+        );
+      }
     });
 
     return app;
