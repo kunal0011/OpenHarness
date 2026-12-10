@@ -553,6 +553,7 @@ export async function runCodeInChildProcess(
       HARNESS_WORKSPACE_DIR: context.workspaceDir,
       HARNESS_SESSION_ID: context.sessionId,
       HARNESS_TURN_ID: context.turnId,
+      HARNESS_TOOL_SUBPROCESS: "1",
     };
 
     let stdout = "";

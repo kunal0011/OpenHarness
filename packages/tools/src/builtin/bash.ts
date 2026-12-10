@@ -37,6 +37,7 @@ function buildSanitizedBashEnv(
     ...sanitized,
     ...baseEnv,
     ...inputEnv,
+    HARNESS_TOOL_SUBPROCESS: "1",
   };
 }
 
