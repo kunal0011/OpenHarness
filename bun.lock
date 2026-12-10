@@ -14,9 +14,11 @@
       "version": "0.1.0",
       "dependencies": {
         "@harness/core": "workspace:*",
+        "@harness/gateway": "workspace:*",
         "@harness/storage": "workspace:*",
         "@harness/tools": "workspace:*",
         "ai": "^7.1.4",
+        "hono": "^4.7.0",
         "ink": "^8.0.0",
         "react": "^19.3.1",
       },
@@ -34,6 +36,7 @@
       "dependencies": {
         "@harness/channels": "workspace:*",
         "@harness/core": "workspace:*",
+        "@harness/gateway": "workspace:*",
         "@harness/storage": "workspace:*",
         "@harness/tools": "workspace:*",
         "ai": "^7.1.4",

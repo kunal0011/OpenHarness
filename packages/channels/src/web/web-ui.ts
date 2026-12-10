@@ -1,0 +1,373 @@
+import type { Context, Hono } from "hono";
+import type { GatewayServer } from "@harness/gateway";
+
+export interface WebUiOptions {
+  /** Page title shown in the browser tab and header. */
+  title?: string;
+  /** Default session ID pre-filled in the Web UI. */
+  defaultSessionId?: string;
+  /** Optional base path prefix (default: ""). */
+  basePath?: string;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
+ * Renders a self-contained HTML/CSS/JS thin Web UI bundle that connects to
+ * `GatewayServer` `/event` (SSE) and `/ws` (WebSocket) for live token streaming,
+ * unified diff visualization, and interactive permission approval.
+ */
+export function renderWebUiHtml(options: WebUiOptions = {}): string {
+  const title = escapeHtmlAttr(options.title ?? "Harness Web UI");
+  const defaultSessionId = escapeHtmlAttr(
+    options.defaultSessionId ?? "web-default",
+  );
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${title}</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --danger: #f85149;
+      --warn: #d29922;
+      --diff-add: rgba(63, 185, 80, 0.16);
+      --diff-del: rgba(248, 81, 73, 0.16);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+    }
+    header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    .status { font-size: 12px; color: var(--muted); display: flex; gap: 12px; align-items: center; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); margin-right: 4px; }
+    .dot.ok { background: var(--ok); }
+    .dot.err { background: var(--danger); }
+    #permissions {
+      padding: 0 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .perm-card {
+      margin-top: 10px;
+      padding: 12px;
+      border-radius: 8px;
+      background: rgba(210, 153, 34, 0.12);
+      border: 1px solid var(--warn);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .perm-actions { display: flex; gap: 8px; }
+    button {
+      cursor: pointer;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 6px 12px;
+      font-size: 13px;
+    }
+    button.allow { background: var(--ok); color: #041308; border-color: var(--ok); font-weight: 600; }
+    button.deny { background: var(--danger); color: #fff; border-color: var(--danger); font-weight: 600; }
+    button.primary { background: var(--accent); color: #051323; border-color: var(--accent); font-weight: 600; }
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .msg {
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      line-height: 1.5;
+      font-size: 14px;
+    }
+    .msg.user { border-left: 3px solid var(--accent); }
+    .msg.tool { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .diff-line { display: block; padding: 0 4px; }
+    .diff-add { background: var(--diff-add); color: #aff5b4; }
+    .diff-del { background: var(--diff-del); color: #ffdcd7; }
+    .diff-hunk { color: var(--accent); }
+    footer {
+      padding: 12px 16px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 8px;
+    }
+    input, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    #prompt { flex: 1; resize: none; min-height: 40px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>${title}</h1>
+    <div class="status">
+      <label>Session: <input id="sessionId" value="${defaultSessionId}" /></label>
+      <span><span id="sseDot" class="dot"></span>SSE</span>
+      <span><span id="wsDot" class="dot"></span>WS</span>
+    </div>
+  </header>
+  <section id="permissions" aria-live="polite"></section>
+  <main id="transcript"></main>
+  <footer>
+    <textarea id="prompt" rows="2" placeholder="Send a prompt to Harness..."></textarea>
+    <button id="sendBtn" class="primary">Send</button>
+  </footer>
+  <script>
+    (() => {
+      const transcript = document.getElementById("transcript");
+      const permissions = document.getElementById("permissions");
+      const sessionInput = document.getElementById("sessionId");
+      const promptInput = document.getElementById("prompt");
+      const sendBtn = document.getElementById("sendBtn");
+      const sseDot = document.getElementById("sseDot");
+      const wsDot = document.getElementById("wsDot");
+
+      let activeAssistantEl = null;
+      let ws = null;
+      let sse = null;
+
+      function esc(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+      }
+
+      function renderDiffHtml(text) {
+        return String(text)
+          .split("\\n")
+          .map((line) => {
+            if (line.startsWith("+") && !line.startsWith("+++")) {
+              return '<span class="diff-line diff-add">' + esc(line) + "</span>";
+            }
+            if (line.startsWith("-") && !line.startsWith("---")) {
+              return '<span class="diff-line diff-del">' + esc(line) + "</span>";
+            }
+            if (line.startsWith("@@")) {
+              return '<span class="diff-line diff-hunk">' + esc(line) + "</span>";
+            }
+            return '<span class="diff-line">' + esc(line) + "</span>";
+          })
+          .join("");
+      }
+
+      function appendMessage(cls, content, isDiff) {
+        const el = document.createElement("div");
+        el.className = "msg " + cls;
+        if (isDiff) {
+          el.innerHTML = renderDiffHtml(content);
+        } else {
+          el.textContent = content;
+        }
+        transcript.appendChild(el);
+        transcript.scrollTop = transcript.scrollHeight;
+        return el;
+      }
+
+      function renderPermissionPrompt(req) {
+        if (document.getElementById("perm-" + req.requestId)) return;
+        const card = document.createElement("div");
+        card.id = "perm-" + req.requestId;
+        card.className = "perm-card";
+        card.innerHTML =
+          '<div><strong>Permission requested:</strong> ' +
+          esc(req.toolName) +
+          ' <code>' +
+          esc(JSON.stringify(req.args || {})) +
+          "</code></div>" +
+          '<div class="perm-actions">' +
+          '<button class="allow" data-decision="allow">Allow</button>' +
+          '<button class="deny" data-decision="deny">Deny</button>' +
+          "</div>";
+        card.querySelectorAll("button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const decision = btn.getAttribute("data-decision");
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                type: "permission.response",
+                requestId: req.requestId,
+                decision,
+              }));
+            }
+            card.remove();
+          });
+        });
+        permissions.appendChild(card);
+      }
+
+      function handleEvent(ev) {
+        if (!ev || !ev.type) return;
+        switch (ev.type) {
+          case "turn.started":
+            activeAssistantEl = appendMessage("assistant", "", false);
+            break;
+          case "text.delta":
+            if (!activeAssistantEl) {
+              activeAssistantEl = appendMessage("assistant", "", false);
+            }
+            activeAssistantEl.textContent += ev.delta || "";
+            transcript.scrollTop = transcript.scrollHeight;
+            break;
+          case "tool.call_started":
+            appendMessage("tool", "[tool] " + ev.toolName + " " + JSON.stringify(ev.args || {}), false);
+            break;
+          case "tool.call_completed": {
+            const raw = ev.resultPreview !== undefined ? ev.resultPreview : ev.output;
+            const out = typeof raw === "string" ? raw : JSON.stringify(raw || "");
+            const looksLikeDiff = out.includes("@@") && (out.includes("\\n+") || out.includes("\\n-"));
+            appendMessage("tool", "[done] " + ev.toolName + (ev.ok ? "" : " (failed)") + "\\n" + out, looksLikeDiff);
+            break;
+          }
+          case "permission.requested":
+            renderPermissionPrompt(ev);
+            break;
+          case "permission.resolved": {
+            const card = document.getElementById("perm-" + ev.requestId);
+            if (card) card.remove();
+            break;
+          }
+          case "turn.completed":
+            activeAssistantEl = null;
+            break;
+          case "turn.failed":
+            activeAssistantEl = null;
+            appendMessage("tool", "[error] " + (ev.error || "Turn failed"), false);
+            break;
+        }
+      }
+
+      function connectSse() {
+        if (sse) sse.close();
+        const sid = encodeURIComponent(sessionInput.value.trim());
+        sse = new EventSource("/event" + (sid ? "?sessionId=" + sid : ""));
+        sse.onopen = () => { sseDot.className = "dot ok"; };
+        sse.onerror = () => { sseDot.className = "dot err"; };
+        sse.onmessage = (msg) => {
+          try { handleEvent(JSON.parse(msg.data)); } catch {}
+        };
+      }
+
+      function connectWs() {
+        if (ws) ws.close();
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const sid = encodeURIComponent(sessionInput.value.trim());
+        ws = new WebSocket(proto + "//" + location.host + "/ws" + (sid ? "?sessionId=" + sid : ""));
+        ws.onopen = () => { wsDot.className = "dot ok"; };
+        ws.onclose = () => { wsDot.className = "dot err"; };
+        ws.onmessage = (msg) => {
+          try {
+            const frame = JSON.parse(msg.data);
+            if (frame.type === "permission.request") {
+              renderPermissionPrompt(frame);
+            }
+          } catch {}
+        };
+      }
+
+      async function sendPrompt() {
+        const input = promptInput.value.trim();
+        const sessionId = sessionInput.value.trim() || "web-default";
+        if (!input) return;
+        promptInput.value = "";
+        appendMessage("user", input, false);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "turn.submit", sessionId, input, channel: "web" }));
+        } else {
+          await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/turns", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ input, channel: "web" }),
+          });
+        }
+      }
+
+      sendBtn.addEventListener("click", sendPrompt);
+      promptInput.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          void sendPrompt();
+        }
+      });
+      sessionInput.addEventListener("change", () => {
+        connectSse();
+        connectWs();
+      });
+
+      connectSse();
+      connectWs();
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+/**
+ * Mounts the thin Web UI bundle at `/` and `/ui` on a `GatewayServer` or Hono app.
+ */
+export function mountWebUi(
+  target: Pick<GatewayServer, "app"> | Hono,
+  options: WebUiOptions = {},
+): void {
+  const app = "app" in target ? target.app : target;
+  const html = renderWebUiHtml(options);
+  const basePath = (options.basePath ?? "").replace(/\/+$/, "");
+
+  const handler = (c: Context) => {
+    c.header(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:;",
+    );
+    return c.html(html, 200);
+  };
+
+  app.get(`${basePath}/`, handler);
+  app.get(`${basePath}/ui`, handler);
+}

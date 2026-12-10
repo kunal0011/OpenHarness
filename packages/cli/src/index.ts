@@ -4,11 +4,18 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { LanguageModel } from "ai";
 import {
+  AcpAdapter,
   JsonRpcServer,
   capturePostTurnSnapshot,
   ensureBaselineSnapshot,
+  mountWebUi,
   runInkTui,
 } from "@harness/channels";
+import {
+  DEFAULT_GATEWAY_HOST,
+  DEFAULT_GATEWAY_PORT,
+  GatewayServer,
+} from "@harness/gateway";
 import {
   AgentEngine,
   EventBus,
@@ -37,16 +44,29 @@ export interface CliRuntimeOverrides {
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
   stderr?: NodeJS.WritableStream;
+  abortSignal?: AbortSignal;
 }
 
 interface ParsedCliArgs {
-  command: "tui" | "ask" | "rpc" | "undo" | "redo" | "help" | "version";
+  command:
+    | "tui"
+    | "ask"
+    | "rpc"
+    | "acp"
+    | "web"
+    | "gateway"
+    | "undo"
+    | "redo"
+    | "help"
+    | "version";
   json: boolean;
   sessionId?: string;
   modelId?: string;
   workspaceDir?: string;
   stateDir?: string;
   maxSteps?: number;
+  host?: string;
+  port?: number;
   prompt?: string;
   error?: string;
 }
@@ -59,6 +79,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let workspaceDir: string | undefined;
   let stateDir: string | undefined;
   let maxSteps: number | undefined;
+  let host: string | undefined;
+  let port: number | undefined;
   let promptFlag: string | undefined;
   const positional: string[] = [];
 
@@ -70,6 +92,9 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     if (
       first === "ask" ||
       first === "rpc" ||
+      first === "acp" ||
+      first === "web" ||
+      first === "gateway" ||
       first === "tui" ||
       first === "undo" ||
       first === "redo"
@@ -144,6 +169,22 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       promptFlag = val;
       continue;
     }
+    if (token === "--host") {
+      const val = takeValue();
+      if (!val) return { command, json, error: `Missing value for ${token}` };
+      host = val;
+      continue;
+    }
+    if (token === "--port") {
+      const val = takeValue();
+      if (!val) return { command, json, error: `Missing value for ${token}` };
+      const parsedPort = Number.parseInt(val, 10);
+      if (!Number.isFinite(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        return { command, json, error: `Invalid --port value: ${val}` };
+      }
+      port = parsedPort;
+      continue;
+    }
     if (token === "--") {
       positional.push(...args.slice(i + 1));
       break;
@@ -167,6 +208,8 @@ function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     workspaceDir,
     stateDir,
     maxSteps,
+    host,
+    port,
     prompt,
   };
 }
@@ -179,6 +222,9 @@ function formatHelpText(): string {
     "  harness [options]                  Start interactive Ink TUI",
     "  harness ask [--json] <prompt>      Run a one-shot agent turn",
     "  harness rpc [options]              Start stdio JSON-RPC 2.0 server",
+    "  harness acp [options]              Start IDE ACP stdio JSON-RPC 2.0 adapter",
+    "  harness web [--port <n>]           Start Gateway with thin Web UI bundle",
+    "  harness gateway [--port <n>]       Start local-first HTTP/SSE/WS Gateway",
     "  harness undo [--json]              Undo last ShadowGit workspace snapshot",
     "  harness redo [--json]              Redo last undone ShadowGit snapshot",
     "",
@@ -188,6 +234,8 @@ function formatHelpText(): string {
     "  -w, --workspace <dir>              Workspace root directory (default: cwd)",
     "      --state-dir <dir>              State storage directory (default: ~/.harness)",
     "      --max-steps <n>                Maximum agent loop steps per turn",
+    "      --host <addr>                  Bind address for gateway/web (default: 127.0.0.1)",
+    "      --port <n>                     Bind port for gateway/web (default: 18789)",
     "      --json                         Emit structured JSON output",
     "  -h, --help                         Show this help message",
     "  -v, --version                      Show version",
@@ -461,6 +509,60 @@ export async function runCli(
       });
       server.start();
       await server.waitUntilClosed();
+      return 0;
+    }
+
+    if (parsed.command === "acp") {
+      const acp = new AcpAdapter({
+        engine: runtime.engine,
+        eventBus: runtime.eventBus,
+        laneScheduler: runtime.laneScheduler,
+        workspaceDir: runtime.workspaceDir,
+        input: stdin,
+        output: stdout,
+        agentVersion: CLI_VERSION,
+      });
+      acp.start();
+      await acp.waitUntilClosed();
+      return 0;
+    }
+
+    if (parsed.command === "web" || parsed.command === "gateway") {
+      const gateway = new GatewayServer({
+        hostname: parsed.host ?? DEFAULT_GATEWAY_HOST,
+        port: parsed.port ?? DEFAULT_GATEWAY_PORT,
+        eventBus: runtime.eventBus,
+        laneScheduler: runtime.laneScheduler,
+        agentEngine: runtime.engine,
+        store: runtime.store,
+      });
+      if (parsed.command === "web") {
+        mountWebUi(gateway, {
+          defaultSessionId: parsed.sessionId ?? "web-default",
+        });
+      }
+      const info = await gateway.start();
+      stdout.write(
+        parsed.json
+          ? `${JSON.stringify({ ok: true, mode: parsed.command, ...info })}\n`
+          : `Harness ${parsed.command} listening on ${info.url}\n`,
+      );
+
+      await new Promise<void>((resolve) => {
+        const stop = () => {
+          process.off("SIGINT", stop);
+          process.off("SIGTERM", stop);
+          resolve();
+        };
+        if (overrides.abortSignal?.aborted) {
+          resolve();
+          return;
+        }
+        overrides.abortSignal?.addEventListener("abort", stop, { once: true });
+        process.on("SIGINT", stop);
+        process.on("SIGTERM", stop);
+      });
+      await gateway.stop();
       return 0;
     }
 
