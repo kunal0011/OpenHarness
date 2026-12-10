@@ -12,5 +12,11 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "bunx --bun tsc --noEmit"
+  },
+  "dependencies": {
+    "ai": "^7.1.4"
+  },
+  "devDependencies": {
+    "zod": "^3.24.2"
   }
 }
