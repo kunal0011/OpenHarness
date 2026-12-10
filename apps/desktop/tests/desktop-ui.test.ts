@@ -1267,12 +1267,12 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(multiProjectSidebarHtml).toContain("Add Project");
     expect(multiProjectSidebarHtml).toContain("proj-a");
-    expect(multiProjectSidebarHtml).toContain("project-card");
     expect(multiProjectSidebarHtml).toContain("project-row");
-    expect(multiProjectSidebarHtml).toContain("sidebar-thread-dots");
-    expect(multiProjectSidebarHtml).toContain("thread-dot-btn is-running is-active");
     expect(multiProjectSidebarHtml).toContain("state-running");
     expect(multiProjectSidebarHtml).toContain("+14");
+    expect(multiProjectSidebarHtml).not.toContain("sidebar-thread-dots");
+    expect(multiProjectSidebarHtml).not.toContain("chat-thread-rail");
+    expect(multiProjectSidebarHtml).not.toContain("thread-dot-btn");
     expect(multiProjectSidebarHtml).not.toContain("thread-dot-title");
     expect(multiProjectSidebarHtml).not.toContain("No active subagent runs");
 
@@ -1316,12 +1316,73 @@ describe("Desktop UI Components & DaemonClient", () => {
         onNewConversation: () => {},
       }),
     );
-    expect(stripHtml).toContain("sidebar-thread-dots");
+    expect(stripHtml).toContain("chat-thread-rail");
+    expect(stripHtml).toContain('aria-orientation="vertical"');
+    expect(stripHtml).toContain("chat-thread-rail-dots");
     expect(stripHtml).toContain("state-running");
     expect(stripHtml).toContain("state-unread_done");
     expect(stripHtml).toContain("thread-dot-btn is-running is-active");
     expect(stripHtml).toContain("thread-dot-btn is-unread_done");
     expect(stripHtml).not.toContain("thread-dot-title");
+
+    const centerChatRailHtml = renderToStaticMarkup(
+      React.createElement(AgentChatPane, {
+        projectName: "proj-a",
+        projectSessions: [
+          {
+            id: "s-1",
+            title: "Refactor",
+            channel: "web",
+            workspaceDir: "/tmp/proj-a",
+            headEntryId: null,
+            createdAt: 1,
+            updatedAt: 2,
+            metadata: { environment: "local" },
+          },
+          {
+            id: "s-2",
+            title: "Tests",
+            channel: "web",
+            workspaceDir: "/tmp/proj-a",
+            headEntryId: null,
+            createdAt: 1,
+            updatedAt: 3,
+            metadata: { environment: "local" },
+          },
+        ],
+        session: {
+          id: "s-1",
+          title: "Refactor",
+          channel: "web",
+          workspaceDir: "/tmp/proj-a",
+          headEntryId: null,
+          createdAt: 1,
+          updatedAt: 2,
+          metadata: { environment: "local" },
+        },
+        sessionStates: { "s-1": "running", "s-2": "idle" },
+        messages: [],
+        promptDraft: "",
+        attachedFiles: [],
+        workspaceDir: "/tmp/proj-a",
+        mode: "manual",
+        approvalModes: ["manual"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        queueMode: "followUp",
+        onSelectSession: () => {},
+        onPromptDraftChange: () => {},
+        onSendPrompt: () => {},
+        onRemoveAttachment: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+        onQueueModeChange: () => {},
+        onNewThread: () => {},
+      }),
+    );
+    expect(centerChatRailHtml).toContain("chat-pane-body");
+    expect(centerChatRailHtml).toContain("chat-thread-rail");
+    expect(centerChatRailHtml).toContain("thread-dot-btn");
 
     const rightCodeHtml = renderToStaticMarkup(
       React.createElement(RightCodePane, {

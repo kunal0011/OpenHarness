@@ -350,150 +350,113 @@ export function Sidebar({
                 <div
                   key={project.path}
                   role="listitem"
-                  className={`project-card ${isActiveProject ? "is-active" : ""}`}
+                  className={`project-row ${isActiveProject ? "is-active" : ""}`}
                 >
-                  <div className={`project-row ${isActiveProject ? "is-active" : ""}`}>
+                  <button
+                    type="button"
+                    className="project-row-btn"
+                    onClick={() => {
+                      if (onSelectProject) {
+                        onSelectProject(project.path);
+                      } else if (project.sessions[0]) {
+                        onSelectSession(project.sessions[0].id);
+                      }
+                    }}
+                    title={`${project.path} (${project.sessions.length} threads · ${sessionStateLabel(projState)})`}
+                  >
+                    <span
+                      className={`progress-dot state-${projState}`}
+                      aria-hidden="true"
+                    />
+                    <span className="sr-only">
+                      {sessionStateLabel(projState)}:{" "}
+                    </span>
+                    <Folder size={13} className="accent-icon" />
+                    <span className="project-name">{project.name}</span>
+                    {(additions > 0 || deletions > 0) && (
+                      <span className="session-diff-pill">
+                        <span className="diff-plus">+{additions}</span>
+                        <span className="diff-minus">-{deletions}</span>
+                      </span>
+                    )}
+                  </button>
+
+                  <div className="project-actions popover-anchor">
+                    <span
+                      className="badge"
+                      title={`${project.sessions.length} threads`}
+                    >
+                      {project.sessions.length}
+                    </span>
                     <button
                       type="button"
-                      className="project-row-btn"
-                      onClick={() => {
-                        if (onSelectProject) {
-                          onSelectProject(project.path);
-                        } else if (project.sessions[0]) {
-                          onSelectSession(project.sessions[0].id);
-                        }
-                      }}
-                      title={`${project.path} (${project.sessions.length} threads · ${sessionStateLabel(projState)})`}
+                      className="icon-btn"
+                      title={`New thread in ${project.name}`}
+                      onClick={() =>
+                        setNewMenuProject((cur) =>
+                          cur === project.path ? null : project.path,
+                        )
+                      }
                     >
-                      <span
-                        className={`progress-dot state-${projState}`}
-                        aria-hidden="true"
-                      />
-                      <span className="sr-only">
-                        {sessionStateLabel(projState)}:{" "}
-                      </span>
-                      <Folder size={13} className="accent-icon" />
-                      <span className="project-name">{project.name}</span>
-                      {(additions > 0 || deletions > 0) && (
-                        <span className="session-diff-pill">
-                          <span className="diff-plus">+{additions}</span>
-                          <span className="diff-minus">-{deletions}</span>
-                        </span>
-                      )}
+                      <Plus size={12} />
                     </button>
 
-                    <div className="project-actions popover-anchor">
-                      <span
-                        className="badge"
-                        title={`${project.sessions.length} threads`}
-                      >
-                        {project.sessions.length}
-                      </span>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title={`New thread in ${project.name}`}
-                        onClick={() =>
-                          setNewMenuProject((cur) =>
-                            cur === project.path ? null : project.path,
-                          )
-                        }
-                      >
-                        <Plus size={12} />
-                      </button>
-
-                      {menuOpen && (
-                        <div className="popover-surface is-bottom-right project-new-menu">
-                          <button
-                            type="button"
-                            className="popover-item"
-                            onClick={() => {
-                              setNewMenuProject(null);
-                              if (onNewProjectSession) {
-                                onNewProjectSession(project.path, "local");
-                              } else {
-                                onNewSession("local");
-                              }
-                            }}
-                          >
-                            <span className="popover-item-left">
-                              <Laptop size={12} />
-                              <span className="popover-item-label">Local Thread</span>
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            className="popover-item"
-                            onClick={() => {
-                              setNewMenuProject(null);
-                              if (onNewProjectSession) {
-                                onNewProjectSession(project.path, "worktree");
-                              } else {
-                                onNewSession("worktree");
-                              }
-                            }}
-                          >
-                            <span className="popover-item-left">
-                              <GitBranch size={12} />
-                              <span className="popover-item-label">Git Worktree</span>
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            className="popover-item"
-                            onClick={() => {
-                              setNewMenuProject(null);
-                              if (onNewProjectSession) {
-                                onNewProjectSession(project.path, "cloud");
-                              } else {
-                                onNewSession("cloud");
-                              }
-                            }}
-                          >
-                            <span className="popover-item-left">
-                              <Cloud size={12} />
-                              <span className="popover-item-label">Cloud Space</span>
-                            </span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
+                    {menuOpen && (
+                      <div className="popover-surface is-bottom-right project-new-menu">
+                        <button
+                          type="button"
+                          className="popover-item"
+                          onClick={() => {
+                            setNewMenuProject(null);
+                            if (onNewProjectSession) {
+                              onNewProjectSession(project.path, "local");
+                            } else {
+                              onNewSession("local");
+                            }
+                          }}
+                        >
+                          <span className="popover-item-left">
+                            <Laptop size={12} />
+                            <span className="popover-item-label">Local Thread</span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="popover-item"
+                          onClick={() => {
+                            setNewMenuProject(null);
+                            if (onNewProjectSession) {
+                              onNewProjectSession(project.path, "worktree");
+                            } else {
+                              onNewSession("worktree");
+                            }
+                          }}
+                        >
+                          <span className="popover-item-left">
+                            <GitBranch size={12} />
+                            <span className="popover-item-label">Git Worktree</span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="popover-item"
+                          onClick={() => {
+                            setNewMenuProject(null);
+                            if (onNewProjectSession) {
+                              onNewProjectSession(project.path, "cloud");
+                            } else {
+                              onNewSession("cloud");
+                            }
+                          }}
+                        >
+                          <span className="popover-item-left">
+                            <Cloud size={12} />
+                            <span className="popover-item-label">Cloud Space</span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-
-                  {project.sessions.length > 0 && (
-                    <div
-                      className="sidebar-thread-dots"
-                      role="tablist"
-                      aria-label={`Conversations in ${project.name}`}
-                    >
-                      {project.sessions.map((session, sIdx) => {
-                        const active = session.id === activeSessionId;
-                        const state: ThreadProgressState =
-                          sessionStates[session.id] ?? "idle";
-                        const threadLabel = session.title || `Conversation ${sIdx + 1}`;
-                        return (
-                          <button
-                            key={session.id}
-                            type="button"
-                            role="tab"
-                            aria-selected={active}
-                            aria-label={`${threadLabel} — ${sessionStateLabel(state)}`}
-                            className={`thread-dot-btn is-${state}${active ? " is-active" : ""}`}
-                            onClick={() => onSelectSession(session.id)}
-                            title={`${threadLabel} · ${sessionStateLabel(state)}`}
-                          >
-                            <span
-                              className={`progress-dot state-${state}${active ? " is-active" : ""}`}
-                              aria-hidden="true"
-                            />
-                            <span className="sr-only">
-                              {threadLabel} ({sessionStateLabel(state)})
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
                 </div>
               );
             })}

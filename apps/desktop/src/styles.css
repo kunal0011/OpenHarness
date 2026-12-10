@@ -1141,7 +1141,7 @@ textarea {
   flex-direction: column;
   background: var(--bg-base);
   min-width: 0;
-  overflow: hidden;
+  overflow: clip;
   position: relative;
 }
 
@@ -1154,6 +1154,7 @@ textarea {
 .chat-topbar {
   height: 46px;
   min-height: 46px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1213,6 +1214,7 @@ textarea {
 
 .messages-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 16px 20px;
   display: flex;
@@ -3207,26 +3209,71 @@ textarea {
   cursor: pointer;
 }
 
-.project-card {
-  margin-bottom: 6px;
-  border-radius: 9px;
+.chat-pane-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: clip;
+}
+
+.chat-pane-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: clip;
+}
+
+.chat-thread-rail {
+  width: 34px;
+  height: 100%;
+  min-height: 0;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 0;
+  border-right: 1px solid color-mix(in oklab, var(--border-subtle) 65%, transparent);
+  background: color-mix(in oklab, var(--bg-panel) 45%, var(--bg-base));
+  overflow: clip;
+}
+
+.chat-thread-rail-dots {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 2px 0 8px;
+  scrollbar-width: none;
+  scroll-snap-type: y proximity;
+}
+
+.chat-thread-rail-dots::-webkit-scrollbar {
+  display: none;
+}
+
+.thread-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
   border: 1px solid transparent;
   background: transparent;
-  padding: 2px;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.project-card.is-active {
-  border-color: var(--accent-border);
-  background: color-mix(in oklab, var(--accent-soft) 52%, transparent);
-}
-
-.sidebar-thread-dots {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 8px 6px 26px;
+  cursor: pointer;
+  flex-shrink: 0;
+  scroll-snap-align: center;
+  transition: transform 120ms ease, border-color 120ms ease, background-color 120ms ease;
 }
 
 .project-card-header {
@@ -3334,64 +3381,6 @@ textarea {
 
 .diff-minus {
   color: var(--danger-fg);
-}
-
-/* Main Window Project Thread Progress Strip */
-.thread-progress-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 14px;
-  background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border-subtle);
-  overflow: hidden;
-}
-
-.thread-strip-project {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.thread-strip-count {
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.thread-strip-dots {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  scroll-snap-type: x proximity;
-  scrollbar-width: none;
-}
-
-.thread-dot-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  background: transparent;
-  cursor: pointer;
-  flex-shrink: 0;
-  scroll-snap-align: start;
-  transition: transform 120ms ease, border-color 120ms ease, background-color 120ms ease;
 }
 
 .thread-dot-btn:hover {
@@ -3626,6 +3615,7 @@ textarea {
   padding: 8px 18px 14px;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 8px;
   max-width: 860px;
   width: 100%;
@@ -4022,7 +4012,6 @@ textarea {
 }
 
 @supports (animation-timeline: scroll(self inline)) {
-  .thread-strip-dots,
   .aux-tabs {
     animation-name: reveal-fade-start, reveal-fade-end;
     animation-timeline: scroll(self inline);

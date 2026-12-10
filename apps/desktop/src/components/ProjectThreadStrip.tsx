@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import type { DesktopSessionRecord, ThreadProgressState } from "../lib/types";
 
 export interface ProjectThreadStripProps {
@@ -32,37 +32,57 @@ export const ProjectThreadStrip = React.memo(function ProjectThreadStrip({
   sessionStates = {},
   onSelectSession,
 }: ProjectThreadStripProps): React.JSX.Element {
+  const railDotsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const rail = railDotsRef.current;
+    if (!rail) return;
+    const activeBtn = rail.querySelector<HTMLElement>(".thread-dot-btn.is-active");
+    if (!activeBtn) return;
+    const top = activeBtn.offsetTop;
+    const bottom = top + activeBtn.offsetHeight;
+    if (top < rail.scrollTop || bottom > rail.scrollTop + rail.clientHeight) {
+      rail.scrollTop = Math.max(
+        0,
+        top - rail.clientHeight / 2 + activeBtn.offsetHeight / 2,
+      );
+    }
+  }, [activeSessionId, sessions.length]);
+
   return (
-    <div
-      className="sidebar-thread-dots"
+    <nav
+      className="chat-thread-rail"
       role="tablist"
+      aria-orientation="vertical"
       aria-label={`Conversations in ${projectName}`}
     >
-      {sessions.map((session, idx) => {
-        const active = session.id === activeSessionId;
-        const state: ThreadProgressState = sessionStates[session.id] ?? "idle";
-        const title = session.title || `Thread ${idx + 1}`;
-        return (
-          <button
-            key={session.id}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            aria-label={`${title} — ${progressStateLabel(state)}`}
-            className={`thread-dot-btn is-${state}${active ? " is-active" : ""}`}
-            onClick={() => onSelectSession(session.id)}
-            title={`${title} · ${progressStateLabel(state)}`}
-          >
-            <span
-              className={`progress-dot state-${state}${active ? " is-active" : ""}`}
-              aria-hidden="true"
-            />
-            <span className="sr-only">
-              {title} ({progressStateLabel(state)})
-            </span>
-          </button>
-        );
-      })}
-    </div>
+      <div className="chat-thread-rail-dots" ref={railDotsRef}>
+        {sessions.map((session, idx) => {
+          const active = session.id === activeSessionId;
+          const state: ThreadProgressState = sessionStates[session.id] ?? "idle";
+          const title = session.title || `Thread ${idx + 1}`;
+          return (
+            <button
+              key={session.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-label={`${title} — ${progressStateLabel(state)}`}
+              className={`thread-dot-btn is-${state}${active ? " is-active" : ""}`}
+              onClick={() => onSelectSession(session.id)}
+              title={`${title} · ${progressStateLabel(state)}`}
+            >
+              <span
+                className={`progress-dot state-${state}${active ? " is-active" : ""}`}
+                aria-hidden="true"
+              />
+              <span className="sr-only">
+                {title} ({progressStateLabel(state)})
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </nav>
   );
 });

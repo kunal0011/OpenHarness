@@ -31,6 +31,7 @@ import type {
 } from "../lib/types";
 import { HarnessLogo } from "./HarnessLogo";
 import { PlanProgressCard } from "./PlanProgressCard";
+import { ProjectThreadStrip } from "./ProjectThreadStrip";
 import { SmartComposer } from "./SmartComposer";
 import { ToolActivityGroup } from "./ToolActivityGroup";
 import { WorkingSetBar } from "./WorkingSetBar";
@@ -223,10 +224,12 @@ export function AgentChatPane({
   onMergeWorktree,
   onDiscardWorktree,
 }: AgentChatPaneProps): React.JSX.Element {
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
   }, [messages.length, messages[messages.length - 1]?.text]);
 
   const branchName =
@@ -328,7 +331,19 @@ export function AgentChatPane({
         </div>
       </header>
 
-      <div className="messages-scroll">
+      <div className="chat-pane-body">
+        {projectSessions.length > 0 && onSelectSession && (
+          <ProjectThreadStrip
+            projectName={projectName}
+            sessions={projectSessions}
+            activeSessionId={session?.id ?? ""}
+            sessionStates={sessionStates}
+            onSelectSession={onSelectSession}
+            onNewConversation={onNewConversation}
+          />
+        )}
+        <div className="chat-pane-main">
+          <div className="messages-scroll" ref={messagesScrollRef}>
         {planSteps.length > 0 && (
           <div className="pinned-plan-host">
             <PlanProgressCard
@@ -479,7 +494,6 @@ export function AgentChatPane({
             );
           })
         )}
-        <div ref={bottomRef} />
       </div>
 
       <div className="composer-region">
@@ -522,6 +536,8 @@ export function AgentChatPane({
           onCompactContext={onCompactContext}
           onSlashCommand={onSlashCommand}
         />
+          </div>
+        </div>
       </div>
     </section>
   );

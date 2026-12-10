@@ -993,11 +993,22 @@ async function createMainWindow(
           }
 
           let dotSwitchVerified = true;
+          let layoutMetrics: Record<string, unknown> | undefined;
           if (process.env.HARNESS_ELECTRON_VERIFY_DOT_SWITCH === "1") {
             dotSwitchVerified = false;
             const switchOk = (await win.webContents.executeJavaScript(
               `(() => {
-                const dots = Array.from(document.querySelectorAll('.sidebar-thread-dots .thread-dot-btn'));
+                if (document.querySelectorAll('.sidebar-panel .thread-dot-btn').length !== 0) {
+                  return false;
+                }
+                const dots = Array.from(document.querySelectorAll('.chat-pane .chat-thread-rail .thread-dot-btn'));
+                if (dots.length >= 2) {
+                  const r0 = dots[0].getBoundingClientRect();
+                  const r1 = dots[1].getBoundingClientRect();
+                  if (!(r1.top > r0.top && Math.abs(r1.left - r0.left) < 4)) {
+                    return false;
+                  }
+                }
                 const target = dots.find((d) => !d.classList.contains('is-active'));
                 if (!target) return false;
                 target.click();
@@ -1005,21 +1016,59 @@ async function createMainWindow(
               })()`,
             )) as boolean;
             if (switchOk) {
+              let transcriptSwitched = false;
               const waitSwitch = Date.now() + 5_000;
               while (Date.now() < waitSwitch) {
                 const text = (await win.webContents.executeJavaScript(
                   `(() => Array.from(document.querySelectorAll('.message-card')).map(c => c.textContent ?? '').join('\\n'))()`,
                 )) as string;
                 if (text && !text.includes("What apps exist in the apps directory?")) {
-                  dotSwitchVerified = true;
+                  transcriptSwitched = true;
                   break;
                 }
                 await sleep(150);
               }
               await sleep(300);
+              const layoutCheck = (await win.webContents.executeJavaScript(
+                `(() => {
+                  const topbar = document.querySelector('.chat-topbar');
+                  const chatPane = document.querySelector('.chat-pane');
+                  const splitView = chatPane ? chatPane.closest('[class*="splitViewView"]') : null;
+                  const bottomPanel = document.querySelector('.bottom-panel');
+                  const rail = document.querySelector('.chat-pane .chat-thread-rail');
+                  const activeDot = document.querySelector('.chat-pane .chat-thread-rail .thread-dot-btn.is-active');
+                  const topbarRect = topbar ? topbar.getBoundingClientRect() : null;
+                  const chatPaneRect = chatPane ? chatPane.getBoundingClientRect() : null;
+                  const bottomRect = bottomPanel ? bottomPanel.getBoundingClientRect() : null;
+                  const railRect = rail ? rail.getBoundingClientRect() : null;
+                  const dotRect = activeDot ? activeDot.getBoundingClientRect() : null;
+                  const topbarOk = Boolean(topbarRect && topbarRect.top >= 30 && topbarRect.top <= 90 && topbarRect.height >= 40);
+                  const paneScrollOk = Boolean(chatPane && chatPane.scrollTop === 0 && (!splitView || splitView.scrollTop === 0));
+                  const bottomOk = !bottomRect || Boolean(chatPaneRect && Math.abs(chatPaneRect.bottom - bottomRect.top) <= 10);
+                  const dotOk = Boolean(dotRect && railRect && dotRect.top >= railRect.top - 2 && dotRect.bottom <= railRect.bottom + 2);
+                  return {
+                    layoutVerified: topbarOk && paneScrollOk && bottomOk && dotOk,
+                    topbarOk,
+                    paneScrollOk,
+                    bottomOk,
+                    dotOk,
+                    topbarRect: topbarRect ? { top: topbarRect.top, height: topbarRect.height } : null,
+                    chatPaneScrollTop: chatPane ? chatPane.scrollTop : null,
+                    splitViewScrollTop: splitView ? splitView.scrollTop : null,
+                    chatPaneBottom: chatPaneRect ? chatPaneRect.bottom : null,
+                    bottomPanelTop: bottomRect ? bottomRect.top : null,
+                    railRect: railRect ? { top: railRect.top, bottom: railRect.bottom } : null,
+                    dotRect: dotRect ? { top: dotRect.top, bottom: dotRect.bottom } : null,
+                  };
+                })()`,
+              )) as { layoutVerified: boolean } & Record<string, unknown>;
+              dotSwitchVerified = transcriptSwitched && Boolean(layoutCheck.layoutVerified);
+              if (!layoutCheck.layoutVerified) {
+                layoutMetrics = layoutCheck;
+              }
               const switchImg = await win.webContents.capturePage();
               writeFileSync(
-                path.join(smokeConvDir, "desktop_logo_sidebar_dots_active.png"),
+                path.join(smokeConvDir, "desktop_central_vertical_dots_active.png"),
                 switchImg.toPNG(),
               );
             }
@@ -1041,6 +1090,7 @@ async function createMainWindow(
               {
                 ok: allOk,
                 dotSwitchVerified,
+                ...(layoutMetrics ? { layoutMetrics } : {}),
                 rendererErrors,
                 conversations: results,
               },
