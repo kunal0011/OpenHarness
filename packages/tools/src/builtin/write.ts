@@ -1,6 +1,8 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import type { DiffHunk } from "@harness/core";
 import { z } from "zod";
+import { computeUnifiedDiff } from "../diff-utils";
 import { StaleFileError, type FileTime } from "../file-time";
 import { defineTool } from "../tool";
 
@@ -14,6 +16,8 @@ export interface WriteToolOutput {
   path: string;
   bytesWritten: number;
   created: boolean;
+  unifiedDiff: string;
+  hunks: DiffHunk[];
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -63,15 +67,37 @@ export function createWriteTool(fileTime: FileTime) {
             });
           }
 
+          const before = existsNow ? await readFile(filePath, "utf8") : "";
+          const { unifiedDiff, hunks } = computeUnifiedDiff(
+            filePath,
+            before,
+            input.content,
+          );
+
           if (input.createDirectories !== false) {
             await mkdir(dirname(filePath), { recursive: true });
           }
 
           await writeFile(filePath, input.content, "utf8");
+
+          context.emit?.({
+            type: "diff.proposed",
+            sessionId: context.sessionId,
+            turnId: context.turnId,
+            path: filePath,
+            before,
+            after: input.content,
+            unifiedDiff,
+            hunks,
+            timestamp: Date.now(),
+          });
+
           return {
             path: filePath,
             bytesWritten: Buffer.byteLength(input.content, "utf8"),
             created: !existsNow,
+            unifiedDiff,
+            hunks,
           };
         },
         { allowUnread },

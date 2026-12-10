@@ -38,6 +38,24 @@ export type EffortLevel = "low" | "medium" | "high" | "max";
 /** Target scope for rewinding session state to a checkpoint. */
 export type RewindScope = "both" | "conversation" | "workspace";
 
+/** A single unified-diff hunk with per-hunk acceptance state. */
+export interface DiffHunk {
+  id: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  header: string;
+  lines: string[];
+  status: "pending" | "accepted" | "rejected";
+}
+
+/** Placement entrypoint for a rendered canvas surface. */
+export type CanvasEntrypoint = "inline" | "aux_pane" | "global";
+
+/** Rendering kind for a canvas surface. */
+export type CanvasKind = "mcp_app" | "sidecar" | "generative_ui";
+
 /** Token usage statistics reported at the end of a turn or model call. */
 export interface TokenUsage {
   inputTokens: number;
@@ -208,6 +226,46 @@ export type HarnessEvent =
       sessionId: SessionId;
       action: "install" | "remove" | "sync" | "registry_added";
       targetId: string;
+      timestamp: number;
+    }
+  | {
+      type: "diff.proposed";
+      sessionId: SessionId;
+      turnId: TurnId;
+      path: string;
+      before: string;
+      after: string;
+      unifiedDiff: string;
+      hunks: DiffHunk[];
+      timestamp: number;
+    }
+  | {
+      type: "diff.hunk_resolved";
+      sessionId: SessionId;
+      path: string;
+      hunkId: string;
+      resolution: "accepted" | "rejected";
+      comment?: string;
+      timestamp: number;
+    }
+  | {
+      type: "canvas.render";
+      sessionId: SessionId;
+      canvasId: string;
+      kind: CanvasKind;
+      entrypoint: CanvasEntrypoint;
+      title: string;
+      resourceUri: string;
+      serverName?: string;
+      html?: string;
+      metadata?: Record<string, unknown>;
+      timestamp: number;
+    }
+  | {
+      type: "canvas.update";
+      sessionId: SessionId;
+      canvasId: string;
+      payload: Record<string, unknown>;
       timestamp: number;
     }
   | {

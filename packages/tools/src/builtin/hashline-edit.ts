@@ -1,6 +1,8 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import type { DiffHunk } from "@harness/core";
 import { z } from "zod";
+import { computeUnifiedDiff } from "../diff-utils";
 import { computeFileHash, type FileTime } from "../file-time";
 import { defineTool } from "../tool";
 import {
@@ -36,6 +38,8 @@ export interface HashlineEditOutput {
   totalLines: number;
   fileHash: string;
   preview: string;
+  unifiedDiff: string;
+  hunks: DiffHunk[];
 }
 
 interface ResolvedEdit {
@@ -244,7 +248,24 @@ export function createHashlineEditTool(fileTime: FileTime) {
           eol,
           hadTrailingNewline,
         );
+        const { unifiedDiff, hunks } = computeUnifiedDiff(
+          filePath,
+          rawText,
+          updatedText,
+        );
         await writeFile(filePath, updatedText, "utf8");
+
+        context.emit?.({
+          type: "diff.proposed",
+          sessionId: context.sessionId,
+          turnId: context.turnId,
+          path: filePath,
+          before: rawText,
+          after: updatedText,
+          unifiedDiff,
+          hunks,
+          timestamp: Date.now(),
+        });
 
         const fileHash = computeFileHash(updatedText);
         const preview = nextLines
@@ -258,6 +279,8 @@ export function createHashlineEditTool(fileTime: FileTime) {
           totalLines: nextLines.length,
           fileHash,
           preview,
+          unifiedDiff,
+          hunks,
         };
       });
     },
