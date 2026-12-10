@@ -67,6 +67,7 @@ export class StepBudgetExceededError extends Error {
 export class StepBudget {
   readonly maxSteps: number;
   private _used = 0;
+  private _reserved = 0;
 
   constructor(maxSteps: number) {
     if (
@@ -84,11 +85,15 @@ export class StepBudget {
     return this._used;
   }
 
+  get reserved(): number {
+    return this._reserved;
+  }
+
   get remaining(): number {
     if (this.maxSteps === Number.POSITIVE_INFINITY) {
       return Number.POSITIVE_INFINITY;
     }
-    return Math.max(0, this.maxSteps - this._used);
+    return Math.max(0, this.maxSteps - this._used - this._reserved);
   }
 
   canConsume(steps = 1): boolean {
@@ -97,8 +102,47 @@ export class StepBudget {
 
   assertAvailable(minSteps = 1): void {
     if (!this.canConsume(minSteps)) {
-      throw new StepBudgetExceededError(this._used, this.maxSteps);
+      throw new StepBudgetExceededError(
+        this._used + this._reserved,
+        this.maxSteps,
+      );
     }
+  }
+
+  /**
+   * Reserves up to `requestedSteps` from the remaining budget for an in-flight
+   * child so concurrent spawns cannot over-commit the shared budget.
+   */
+  reserve(requestedSteps: number): number {
+    this.assertAvailable(1);
+    const normalized = Math.max(1, Math.floor(requestedSteps));
+    if (this.maxSteps === Number.POSITIVE_INFINITY) {
+      return normalized;
+    }
+    const allocated = Math.min(normalized, this.remaining);
+    this._reserved += allocated;
+    return allocated;
+  }
+
+  /** Releases previously reserved steps back to the budget without consuming them. */
+  release(steps: number): void {
+    if (
+      this.maxSteps === Number.POSITIVE_INFINITY ||
+      !Number.isFinite(steps) ||
+      steps <= 0
+    ) {
+      return;
+    }
+    this._reserved = Math.max(0, this._reserved - Math.floor(steps));
+  }
+
+  /**
+   * Settles a reservation upon child completion: releases `reservedSteps` and
+   * records `actualUsed` steps consumed.
+   */
+  settle(reservedSteps: number, actualUsed: number): void {
+    this.release(reservedSteps);
+    this.consume(actualUsed);
   }
 
   consume(steps: number): void {
@@ -342,10 +386,6 @@ export class SubagentOrchestrator {
       );
     }
 
-    if (this.stepBudget) {
-      this.stepBudget.assertAvailable(1);
-    }
-
     const parentCeiling =
       request.parentPermissionCeiling ?? this.defaultPermissionCeiling;
     const effectiveCeiling = clampPermission(
@@ -355,7 +395,7 @@ export class SubagentOrchestrator {
 
     const requestedMaxSteps = request.maxSteps ?? this.defaultMaxSteps;
     const effectiveMaxSteps = this.stepBudget
-      ? Math.min(requestedMaxSteps, this.stepBudget.remaining)
+      ? this.stepBudget.reserve(requestedMaxSteps)
       : requestedMaxSteps;
 
     const taskId = crypto.randomUUID();
@@ -602,6 +642,7 @@ export class SubagentOrchestrator {
     });
 
     let result: SubagentResult;
+    let actualStepsUsed = 0;
 
     try {
       const turnPromise = this.engine.runTurn(
@@ -621,8 +662,7 @@ export class SubagentOrchestrator {
       void turnPromise.catch(() => {});
 
       const turnResult = await Promise.race([turnPromise, abortPromise]);
-
-      this.stepBudget?.consume(turnResult.steps);
+      actualStepsUsed = turnResult.steps;
 
       const summary = buildSummary(turnResult.text);
       record.status = "completed";
@@ -670,6 +710,7 @@ export class SubagentOrchestrator {
         steeredInstructions: [...record.steeredInstructions],
       };
     } finally {
+      this.stepBudget?.settle(maxSteps, actualStepsUsed);
       cleanupParentAbort?.();
       const set = this.activeByParent.get(record.parentSessionId);
       if (set) {

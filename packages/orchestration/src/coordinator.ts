@@ -6,6 +6,7 @@ import type {
 } from "@harness/core";
 import { clampPermission } from "@harness/sandbox";
 import type {
+  SubagentHandle,
   SubagentOrchestrator,
   SubagentResult,
 } from "./subagent-orchestrator";
@@ -129,6 +130,14 @@ export class CoordinatorMode {
       handle: WorktreeHandle;
     }> = [];
     const worktreeByWorkerIndex = new Map<number, WorktreeHandle>();
+    const spawnedHandles: Array<{
+      idx: number;
+      workerId: string;
+      spec: CoordinatorWorkerSpec;
+      handle: SubagentHandle;
+      wt?: WorktreeHandle;
+    }> = [];
+    let settledAll = false;
 
     try {
       // 1. Provision isolated git worktrees for mutating workers
@@ -145,8 +154,10 @@ export class CoordinatorMode {
         }
       }
 
-      // 2. Spawn all workers in parallel via SubagentOrchestrator
-      const handles = options.workers.map((spec, idx) => {
+      // 2. Spawn workers incrementally so partial-spawn failures cancel & await prior workers
+      for (let idx = 0; idx < options.workers.length; idx += 1) {
+        const spec = options.workers[idx];
+        if (!spec) continue;
         const workerId = spec.id ?? `worker-${idx + 1}`;
         const wt = worktreeByWorkerIndex.get(idx);
         const effectiveCeiling = clampPermission(
@@ -165,19 +176,21 @@ export class CoordinatorMode {
           abortSignal: options.abortSignal,
           eventBus: this.eventBus,
         });
-        return { idx, workerId, spec, handle, wt };
-      });
+        spawnedHandles.push({ idx, workerId, spec, handle, wt });
+      }
 
       // 3. Collect all worker results
       const settled = await Promise.all(
-        handles.map(async (entry) => {
+        spawnedHandles.map(async (entry) => {
           const result = await entry.handle.done;
           return { ...entry, result };
         }),
       );
+      settledAll = true;
 
       // 4. Sequentially merge successful mutating worktrees in deterministic order
       const mergeConflicts: string[] = [];
+      let mergeFailed = false;
       const outcomes: CoordinatorWorkerOutcome[] = [];
 
       for (const item of settled) {
@@ -197,8 +210,11 @@ export class CoordinatorMode {
               conflict: mergeRes.conflict,
               mergeError: mergeRes.error,
             };
-            if (!mergeRes.ok && mergeRes.conflict) {
-              mergeConflicts.push(item.workerId);
+            if (!mergeRes.ok) {
+              mergeFailed = true;
+              if (mergeRes.conflict) {
+                mergeConflicts.push(item.workerId);
+              }
             }
           } else {
             wtInfo = {
@@ -254,7 +270,7 @@ export class CoordinatorMode {
       const allWorkersOk = outcomes.every((item) => item.result.ok);
 
       return {
-        ok: allWorkersOk && mergeConflicts.length === 0,
+        ok: allWorkersOk && !mergeFailed && mergeConflicts.length === 0,
         goal: options.goal,
         parentSessionId: options.parentSessionId,
         workers: outcomes,
@@ -264,6 +280,17 @@ export class CoordinatorMode {
         mergeConflicts,
       };
     } finally {
+      if (!settledAll && spawnedHandles.length > 0) {
+        for (const entry of spawnedHandles) {
+          this.orchestrator.cancel(
+            entry.handle.taskId,
+            "Coordinator aborted before all workers settled",
+          );
+        }
+        await Promise.allSettled(
+          spawnedHandles.map((entry) => entry.handle.done),
+        );
+      }
       if (this.worktreeManager && createdWorktrees.length > 0) {
         for (const entry of createdWorktrees) {
           await this.worktreeManager.remove(entry.handle, {

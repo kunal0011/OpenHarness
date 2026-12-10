@@ -732,4 +732,220 @@ describe("CoordinatorMode", () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  test("StepBudget reserves slices atomically to prevent concurrent over-commit and releases unused steps", async () => {
+    const budget = new StepBudget(3);
+    const engine = new AgentEngine({
+      model: makeMockModel((_p, idx) => ({
+        text: `child-${idx + 1} done`,
+        delayMs: 40,
+      })),
+    });
+
+    const orchestrator = new SubagentOrchestrator({
+      engine,
+      maxConcurrentChildren: 4,
+      stepBudget: budget,
+    });
+
+    // Child 1 reserves 2 of 3 steps -> remaining = 1
+    const h1 = orchestrator.spawn({
+      parentSessionId: "conc-budget-parent",
+      role: "w1",
+      prompt: "task 1",
+      maxSteps: 2,
+    });
+    expect(budget.reserved).toBe(2);
+    expect(budget.remaining).toBe(1);
+
+    // Child 2 asks for 2 steps -> capped to remaining 1 -> remaining = 0
+    const h2 = orchestrator.spawn({
+      parentSessionId: "conc-budget-parent",
+      role: "w2",
+      prompt: "task 2",
+      maxSteps: 2,
+    });
+    expect(budget.reserved).toBe(3);
+    expect(budget.remaining).toBe(0);
+
+    // Concurrent child 3 MUST fail immediately instead of over-committing
+    expect(() =>
+      orchestrator.spawn({
+        parentSessionId: "conc-budget-parent",
+        role: "w3",
+        prompt: "task 3",
+        maxSteps: 1,
+      }),
+    ).toThrow(StepBudgetExceededError);
+
+    // After h1 & h2 finish (1 step each = 2 used), 1 unused reserved step is released
+    const [r1, r2] = await Promise.all([h1.done, h2.done]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+    expect(budget.used).toBe(2);
+    expect(budget.reserved).toBe(0);
+    expect(budget.remaining).toBe(1);
+
+    // Released step can now be consumed by a subsequent child
+    const r3 = await orchestrator.spawnSubagent({
+      parentSessionId: "conc-budget-parent",
+      role: "w3-retry",
+      prompt: "task 3",
+      maxSteps: 1,
+    });
+    expect(r3.ok).toBe(true);
+    expect(budget.used).toBe(3);
+    expect(budget.remaining).toBe(0);
+  });
+
+  test("CoordinatorMode cancels and awaits already-spawned workers before cleaning up worktrees on partial-spawn failure", async () => {
+    const repoDir = await createTempGitRepo("harness-coord-partial-");
+    const worktreeManager = new WorktreeManager({ repoDir });
+    const eventBus = new EventBus();
+    const events: string[] = [];
+
+    const originalRemove = worktreeManager.remove.bind(worktreeManager);
+    worktreeManager.remove = async (wt, opts) => {
+      events.push("worktree.remove");
+      return originalRemove(wt, opts);
+    };
+
+    const engine = new AgentEngine({
+      model: makeMockModel(() => ({ text: "slow worker", delayMs: 500 })),
+      eventBus,
+    });
+
+    eventBus.subscribe("subagent.completed", () => {
+      events.push("subagent.completed");
+    });
+
+    const orchestrator = new SubagentOrchestrator({
+      engine,
+      eventBus,
+      maxConcurrentChildren: 1, // second worker spawn will throw SubagentConcurrencyError
+    });
+
+    const coordinator = new CoordinatorMode({
+      orchestrator,
+      worktreeManager,
+      eventBus,
+    });
+
+    try {
+      await expect(
+        coordinator.run({
+          parentSessionId: "coord-partial-sess",
+          goal: "Trigger partial spawn failure",
+          workers: [
+            { id: "w1", role: "first", prompt: "First work", mutating: true },
+            { id: "w2", role: "second", prompt: "Second work", mutating: true },
+          ],
+        }),
+      ).rejects.toBeInstanceOf(SubagentConcurrencyError);
+
+      // First worker must have been cancelled & settled BEFORE any worktree removal
+      const completedIdx = events.indexOf("subagent.completed");
+      const firstRemoveIdx = events.indexOf("worktree.remove");
+      expect(completedIdx).toBeGreaterThanOrEqual(0);
+      expect(firstRemoveIdx).toBeGreaterThan(completedIdx);
+
+      const tasks = orchestrator.list({ parentSessionId: "coord-partial-sess" });
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]!.status).toBe("cancelled");
+      expect(worktreeManager.getTracked()).toHaveLength(0);
+    } finally {
+      await worktreeManager.cleanupAll();
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  test("CoordinatorMode reports ok: false on non-conflict git merge failures", async () => {
+    const repoDir = await createTempGitRepo("harness-coord-dirty-");
+    const worktreeManager = new WorktreeManager({ repoDir });
+    const registry = new ToolRegistry();
+
+    registry.register(
+      defineTool({
+        name: "edit_readme",
+        description: "Modifies README.md in workspaceDir",
+        inputSchema: z.object({ content: z.string() }),
+        permission: "allow",
+        execute: async (input, ctx) => {
+          writeFileSync(join(ctx.workspaceDir, "README.md"), input.content);
+          return { ok: true };
+        },
+      }),
+    );
+
+    const model = new MockLanguageModelV3({
+      doStream: async (options) => {
+        const promptText = JSON.stringify(options.prompt);
+        if (!promptText.includes('"role":"tool"')) {
+          return {
+            stream: new ReadableStream({
+              start(controller) {
+                controller.enqueue({
+                  type: "tool-call",
+                  toolCallId: "tc-readme",
+                  toolName: "edit_readme",
+                  input: JSON.stringify({ content: "# Worker README update\n" }),
+                });
+                controller.enqueue({
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage: usageV3(),
+                });
+                controller.close();
+              },
+            }),
+            rawCall: { rawPrompt: null, rawSettings: {} },
+          };
+        }
+        return {
+          stream: makeTextStream("Updated README.md"),
+          rawCall: { rawPrompt: null, rawSettings: {} },
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model,
+      workspaceDir: repoDir,
+      toolRegistry: registry,
+      createToolExecutor: (opts) =>
+        new StreamingToolExecutor({ ...opts, registry }),
+    });
+
+    const orchestrator = new SubagentOrchestrator({ engine });
+    const coordinator = new CoordinatorMode({ orchestrator, worktreeManager });
+
+    try {
+      // Dirty README.md in main repo so git merge fails with non-conflict overwrite error
+      writeFileSync(join(repoDir, "README.md"), "# Uncommitted dirty local edit\n");
+
+      const outcome = await coordinator.run({
+        parentSessionId: "coord-dirty-sess",
+        goal: "Update README in dirty repo",
+        parentPermissionCeiling: "allow",
+        workers: [
+          {
+            id: "w-readme",
+            role: "docs",
+            prompt: "Update README.md",
+            mutating: true,
+          },
+        ],
+      });
+
+      expect(outcome.ok).toBe(false);
+      expect(outcome.mergeConflicts).toEqual([]);
+      expect(outcome.workers[0]!.worktree?.merged).toBe(false);
+      expect(outcome.workers[0]!.worktree?.conflict).toBe(false);
+      expect(outcome.workers[0]!.worktree?.mergeError).toBeTruthy();
+      expect(worktreeManager.getTracked()).toHaveLength(0);
+    } finally {
+      await worktreeManager.cleanupAll();
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });
