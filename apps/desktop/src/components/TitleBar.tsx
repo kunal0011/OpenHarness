@@ -5,6 +5,7 @@ import {
   FolderOpen,
   GitBranch,
   GitCompare,
+  Globe,
   PanelBottom,
   PanelLeft,
   PanelRight,
@@ -25,12 +26,14 @@ export interface TitleBarProps {
   sidebarVisible: boolean;
   bottomVisible: boolean;
   inspectorVisible: boolean;
+  previewActive?: boolean;
   onPickWorkspace: () => void;
   onOpenCommandPalette: () => void;
   onSelectLayout: (preset: LayoutPreset) => void;
   onToggleSidebar: () => void;
   onToggleBottom: () => void;
   onToggleInspector: () => void;
+  onTogglePreview?: () => void;
 }
 
 function basename(dirPath: string | null): string {
@@ -49,12 +52,14 @@ export function TitleBar({
   sidebarVisible,
   bottomVisible,
   inspectorVisible,
+  previewActive = false,
   onPickWorkspace,
   onOpenCommandPalette,
   onSelectLayout,
   onToggleSidebar,
   onToggleBottom,
   onToggleInspector,
+  onTogglePreview,
 }: TitleBarProps): React.JSX.Element {
   const dirtyCount = gitStatus.files.length;
   let hostLabel = "offline";
@@ -172,6 +177,17 @@ export function TitleBar({
           >
             <PanelRight size={14} />
           </button>
+          {onTogglePreview && (
+            <button
+              type="button"
+              className={`icon-toggle ${previewActive ? "is-active" : ""}`}
+              onClick={onTogglePreview}
+              title="Toggle Live Browser Preview (⌘⇧P)"
+              aria-label="Toggle Live Browser Preview"
+            >
+              <Globe size={14} />
+            </button>
+          )}
         </div>
 
         <span

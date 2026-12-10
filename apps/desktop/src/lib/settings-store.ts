@@ -30,6 +30,8 @@ export interface WorkbenchSettings {
   showWelcomePrompts: boolean;
   autoSaveFiles: boolean;
   confirmBeforeExit: boolean;
+  enableNotifications: boolean;
+  defaultPreviewUrl: string;
 
   // Appearance
   theme: WorkbenchThemeId;
@@ -126,6 +128,8 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   showWelcomePrompts: true,
   autoSaveFiles: false,
   confirmBeforeExit: true,
+  enableNotifications: true,
+  defaultPreviewUrl: "http://localhost:3000",
 
   theme: "midnight",
   accent: "blue",
@@ -223,6 +227,15 @@ export function loadWorkbenchSettings(
         typeof parsed.confirmBeforeExit === "boolean"
           ? parsed.confirmBeforeExit
           : DEFAULT_WORKBENCH_SETTINGS.confirmBeforeExit,
+      enableNotifications:
+        typeof parsed.enableNotifications === "boolean"
+          ? parsed.enableNotifications
+          : DEFAULT_WORKBENCH_SETTINGS.enableNotifications,
+      defaultPreviewUrl:
+        typeof parsed.defaultPreviewUrl === "string" &&
+        parsed.defaultPreviewUrl.trim()
+          ? parsed.defaultPreviewUrl.trim()
+          : DEFAULT_WORKBENCH_SETTINGS.defaultPreviewUrl,
 
       theme: resolveEnum(
         parsed.theme,

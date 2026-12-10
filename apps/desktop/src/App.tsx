@@ -35,6 +35,7 @@ import type {
   PendingPermissionPrompt,
   PermissionDecision,
   ProposedDiffEntry,
+  ProviderSecretStatus,
   RegisteredAgentSummary,
   RewindScope,
   SkillSummary,
@@ -55,6 +56,7 @@ import { SettingsView } from "./components/SettingsView";
 import { AgentChatPane } from "./components/AgentChatPane";
 import { MonacoCodeEditor } from "./components/MonacoCodeEditor";
 import { XtermTerminal } from "./components/XtermTerminal";
+import { BrowserPreviewPane } from "./components/BrowserPreviewPane";
 import { DiffViewer, applyHunkResolutions } from "./components/DiffViewer";
 import { CanvasHost } from "./components/CanvasHost";
 import { RewindDrawer } from "./components/RewindDrawer";
@@ -136,26 +138,43 @@ export function App({
   const [settings, setSettings] = useState<WorkbenchSettings>(() =>
     loadWorkbenchSettings(),
   );
-  const [settingsCategory, setSettingsCategory] =
-    useState<SettingsCategoryId>("appearance");
-
-  const resolvedInitialView: ActivityView = (() => {
-    if (initialView) return initialView;
-    if (typeof window !== "undefined") {
-      const h = window.location.hash.replace(/^#/, "");
-      if (
-        h === "settings" ||
-        h === "explorer" ||
-        h === "git" ||
-        h === "marketplace" ||
-        h === "spaces" ||
-        h === "automations"
-      ) {
-        return h;
-      }
+  const hashState = (() => {
+    if (typeof window === "undefined") {
+      return { view: undefined, cat: undefined, inspTab: undefined };
     }
-    return "agent";
+    const raw = window.location.hash.replace(/^#/, "");
+    if (raw === "settings-models") {
+      return {
+        view: "settings" as ActivityView,
+        cat: "models" as SettingsCategoryId,
+        inspTab: undefined,
+      };
+    }
+    if (raw === "preview") {
+      return {
+        view: "agent" as ActivityView,
+        cat: undefined,
+        inspTab: "preview" as InspectorTab,
+      };
+    }
+    if (
+      raw === "settings" ||
+      raw === "explorer" ||
+      raw === "git" ||
+      raw === "marketplace" ||
+      raw === "spaces" ||
+      raw === "automations"
+    ) {
+      return { view: raw as ActivityView, cat: undefined, inspTab: undefined };
+    }
+    return { view: undefined, cat: undefined, inspTab: undefined };
   })();
+
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategoryId>(
+    hashState.cat ?? "appearance",
+  );
+  const resolvedInitialView: ActivityView =
+    initialView ?? hashState.view ?? "agent";
 
   const [isMac, setIsMac] = useState(true);
   const [daemonUrl, setDaemonUrl] = useState(initialDaemonUrl);
@@ -177,11 +196,21 @@ export function App({
   const [sidebarVisible, setSidebarVisible] = useState(true);
   const [bottomVisible, setBottomVisible] = useState(true);
   const [inspectorVisible, setInspectorVisible] = useState(
-    settings.defaultLayout === "review",
+    Boolean(hashState.inspTab) || settings.defaultLayout === "review",
   );
-  const [inspectorTab, setInspectorTab] = useState<AuxTab>("diffs");
+  const [inspectorTab, setInspectorTab] = useState<AuxTab>(
+    hashState.inspTab ?? "diffs",
+  );
   const [bottomTab, setBottomTab] = useState<BottomTab>("pty");
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [providerSecrets, setProviderSecrets] = useState<ProviderSecretStatus[]>(
+    [],
+  );
+  const [keychainAvailable, setKeychainAvailable] = useState(false);
+  const [globalShortcut, setGlobalShortcut] = useState(
+    "CommandOrControl+Shift+Space",
+  );
 
   const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
   const [fsTree, setFsTree] = useState<WorkspaceTreeNode[]>([]);
@@ -254,7 +283,14 @@ export function App({
 
   useEffect(() => {
     applyAppearanceSettings(settings);
+    const bridge = getElectronDesktopBridge();
+    void bridge?.setNativeTheme?.(
+      settings.theme === "daylight" ? "light" : "dark",
+    );
   }, [settings]);
+
+  const notificationsEnabledRef = useRef(settings.enableNotifications);
+  notificationsEnabledRef.current = settings.enableNotifications;
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [promptDraft, setPromptDraft] = useState("");
@@ -327,6 +363,7 @@ export function App({
     (ev: HarnessEvent) => {
       switch (ev.type) {
         case "turn.started": {
+          void getElectronDesktopBridge()?.setProgressBar?.(2);
           setMessages((prev) => [
             ...prev,
             {
@@ -372,6 +409,19 @@ export function App({
           break;
         }
         case "turn.completed": {
+          const bridge = getElectronDesktopBridge();
+          void bridge?.setProgressBar?.(-1);
+          if (
+            notificationsEnabledRef.current &&
+            typeof document !== "undefined" &&
+            !document.hasFocus()
+          ) {
+            void bridge?.showNotification?.({
+              title: "Harness Turn Completed",
+              body: "Agent finished execution in your workspace.",
+              sessionId: ev.sessionId,
+            });
+          }
           if (ev.usage) {
             setMessages((prev) =>
               prev.map((m) =>
@@ -383,6 +433,20 @@ export function App({
           break;
         }
         case "turn.failed": {
+          const bridge = getElectronDesktopBridge();
+          void bridge?.setProgressBar?.(-1);
+          if (
+            notificationsEnabledRef.current &&
+            typeof document !== "undefined" &&
+            !document.hasFocus()
+          ) {
+            void bridge?.showNotification?.({
+              title: "Harness Turn Failed",
+              body: ev.error,
+              sessionId: ev.sessionId,
+              urgent: true,
+            });
+          }
           setMessages((prev) => [
             ...prev.filter(
               (m) => !(m.id === `asst-${ev.turnId}` && m.text.length === 0),
@@ -598,6 +662,19 @@ export function App({
           break;
         }
         case "permission.requested": {
+          const bridge = getElectronDesktopBridge();
+          if (
+            notificationsEnabledRef.current &&
+            typeof document !== "undefined" &&
+            !document.hasFocus()
+          ) {
+            void bridge?.showNotification?.({
+              title: `Approval Required: ${ev.toolName}`,
+              body: ev.reason ?? "Tool execution requires confirmation.",
+              sessionId: ev.sessionId,
+              urgent: true,
+            });
+          }
           setPendingPermission({
             requestId: ev.requestId,
             sessionId: ev.sessionId,
@@ -694,9 +771,44 @@ export function App({
       });
     }
 
+    if (bridge?.listProviderSecrets) {
+      void bridge
+        .listProviderSecrets()
+        .then((res) => {
+          if (!active) return;
+          setKeychainAvailable(res.available);
+          setProviderSecrets(res.secrets);
+        })
+        .catch(() => {});
+    }
+
+    if (bridge?.getGlobalShortcut) {
+      void bridge
+        .getGlobalShortcut()
+        .then((accel) => {
+          if (active) setGlobalShortcut(accel);
+        })
+        .catch(() => {});
+    }
+
     const unlistenLogs = bridge?.onDaemonLog
       ? bridge.onDaemonLog((entry) => {
           setDaemonLogs((prev) => [...prev.slice(-249), entry]);
+        })
+      : () => {};
+
+    const unlistenFs = bridge?.onWorkspaceFsChanged
+      ? bridge.onWorkspaceFsChanged(() => {
+          void refreshWorkspaceData();
+        })
+      : () => {};
+
+    const unlistenNotifClick = bridge?.onNotificationClicked
+      ? bridge.onNotificationClicked(({ sessionId }) => {
+          if (sessionId) {
+            setActiveSessionId(sessionId);
+            setActivityView("agent");
+          }
         })
       : () => {};
 
@@ -707,9 +819,11 @@ export function App({
     return () => {
       active = false;
       unlistenLogs();
+      unlistenFs();
+      unlistenNotifClick();
       unlistenDeepLinks();
     };
-  }, []);
+  }, [refreshWorkspaceData]);
 
   useEffect(() => {
     const client = clientRef.current!;
@@ -794,22 +908,32 @@ export function App({
     }
   }, [openTabs, refreshWorkspaceData]);
 
+  const switchToWorkspacePath = useCallback(
+    async (selected: string) => {
+      try {
+        const info = await clientRef.current?.setWorkspace(selected);
+        if (info) {
+          setWorkspaceDir(info.workspaceDir);
+          setGitStatus(info.git);
+          setOpenTabs([]);
+          setActiveEditorPath(undefined);
+          const bridge = getElectronDesktopBridge();
+          void bridge?.registerRecentWorkspace?.(info.workspaceDir);
+          void bridge?.watchWorkspace?.(info.workspaceDir);
+          await refreshWorkspaceData();
+        }
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [refreshWorkspaceData],
+  );
+
   const handlePickWorkspace = useCallback(async () => {
     const selected = await pickWorkspaceDirectory();
     if (!selected) return;
-    try {
-      const info = await clientRef.current?.setWorkspace(selected);
-      if (info) {
-        setWorkspaceDir(info.workspaceDir);
-        setGitStatus(info.git);
-        setOpenTabs([]);
-        setActiveEditorPath(undefined);
-        await refreshWorkspaceData();
-      }
-    } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
-    }
-  }, [refreshWorkspaceData]);
+    await switchToWorkspacePath(selected);
+  }, [switchToWorkspacePath]);
 
   const handleNewSession = useCallback(
     async (environment: SessionEnvironment = "local") => {
@@ -842,6 +966,9 @@ export function App({
         case "new-thread":
           void handleNewSession("local");
           break;
+        case "new-window":
+          void getElectronDesktopBridge()?.openNewWindow?.(workspaceDir ?? undefined);
+          break;
         case "open-workspace":
           void handlePickWorkspace();
           break;
@@ -862,6 +989,14 @@ export function App({
           break;
         case "toggle-inspector":
           setInspectorVisible((v) => !v);
+          break;
+        case "toggle-preview":
+          if (inspectorVisible && inspectorTab === "preview") {
+            setInspectorVisible(false);
+          } else {
+            setInspectorTab("preview");
+            setInspectorVisible(true);
+          }
           break;
         case "layout-agent":
           applyLayoutPreset("agent");
@@ -1245,8 +1380,123 @@ export function App({
     }
   };
 
+  // Listen for native right-click Explorer context actions
+  useEffect(() => {
+    const bridge = getElectronDesktopBridge();
+    if (!bridge?.onFileContextAction) return;
+    return bridge.onFileContextAction(({ action, relativePath }) => {
+      if (action === "open") {
+        void handleOpenFile(relativePath);
+      } else if (action === "attach") {
+        setAttachedFiles((prev) =>
+          prev.includes(relativePath) ? prev : [...prev, relativePath],
+        );
+      } else if (action === "diff") {
+        void handleInspectGitDiff(relativePath);
+      } else if (action === "new-window" && workspaceDir) {
+        const cleanRoot = workspaceDir.replace(/[\\/]+$/, "");
+        const targetDir =
+          relativePath === "." ? cleanRoot : `${cleanRoot}/${relativePath}`;
+        void bridge.openNewWindow?.(targetDir);
+      }
+    });
+  }, [handleOpenFile, workspaceDir]);
+
+  const handleSaveProviderSecret = async (envVar: string, value: string) => {
+    const bridge = getElectronDesktopBridge();
+    if (!bridge?.setProviderSecret) return;
+    await bridge.setProviderSecret(envVar, value);
+    if (bridge.listProviderSecrets) {
+      const res = await bridge.listProviderSecrets();
+      setKeychainAvailable(res.available);
+      setProviderSecrets(res.secrets);
+    }
+    if (bridge.getDaemonConnection) {
+      const conn = await bridge.getDaemonConnection();
+      setDaemonUrl(conn.daemonUrl);
+      setDaemonToken(conn.daemonToken);
+    }
+    setStatusNote(`Saved ${envVar} securely in OS Keychain & reloaded daemon.`);
+  };
+
+  const handleDeleteProviderSecret = async (envVar: string) => {
+    const bridge = getElectronDesktopBridge();
+    if (!bridge?.deleteProviderSecret) return;
+    await bridge.deleteProviderSecret(envVar);
+    if (bridge.listProviderSecrets) {
+      const res = await bridge.listProviderSecrets();
+      setKeychainAvailable(res.available);
+      setProviderSecrets(res.secrets);
+    }
+    if (bridge.getDaemonConnection) {
+      const conn = await bridge.getDaemonConnection();
+      setDaemonUrl(conn.daemonUrl);
+      setDaemonToken(conn.daemonToken);
+    }
+    setStatusNote(`Removed ${envVar} from OS Keychain.`);
+  };
+
+  const handleChangeGlobalShortcut = async (accelerator: string) => {
+    const bridge = getElectronDesktopBridge();
+    if (!bridge?.setGlobalShortcut) return;
+    const res = await bridge.setGlobalShortcut(accelerator);
+    if (res.ok) {
+      setGlobalShortcut(res.accelerator);
+    } else if (res.error) {
+      setStatusNote(res.error);
+    }
+  };
+
+  const handleWorkbenchDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+
+    const bridge = getElectronDesktopBridge();
+    const resolvedPaths = files
+      .map((f) => bridge?.getPathForFile?.(f) ?? "")
+      .filter((p) => p.length > 0);
+    if (resolvedPaths.length === 0) return;
+
+    const first = resolvedPaths[0]!;
+    const meta = await bridge?.inspectLocalPath?.(first);
+    if (meta?.isDir) {
+      await switchToWorkspacePath(meta.path);
+      return;
+    }
+
+    const rootNorm = workspaceDir?.replace(/[\\/]+$/, "");
+    const nextAttachments: string[] = [];
+    for (const absPath of resolvedPaths) {
+      if (rootNorm && absPath.startsWith(`${rootNorm}/`)) {
+        nextAttachments.push(absPath.slice(rootNorm.length + 1));
+      } else {
+        nextAttachments.push(absPath);
+      }
+    }
+    setAttachedFiles((prev) => [
+      ...prev,
+      ...nextAttachments.filter((p) => !prev.includes(p)),
+    ]);
+  };
+
   return (
-    <div className="workbench-root">
+    <div
+      className="workbench-root"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          if (!dragActive) setDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) {
+          setDragActive(false);
+        }
+      }}
+      onDrop={(e) => void handleWorkbenchDrop(e)}
+    >
       <TitleBar
         isMac={isMac}
         workspaceDir={workspaceDir}
@@ -1257,12 +1507,21 @@ export function App({
         sidebarVisible={sidebarVisible}
         bottomVisible={bottomVisible}
         inspectorVisible={inspectorVisible}
+        previewActive={inspectorVisible && inspectorTab === "preview"}
         onPickWorkspace={() => void handlePickWorkspace()}
         onOpenCommandPalette={() => setPaletteOpen(true)}
         onSelectLayout={applyLayoutPreset}
         onToggleSidebar={() => setSidebarVisible((v) => !v)}
         onToggleBottom={() => setBottomVisible((v) => !v)}
         onToggleInspector={() => setInspectorVisible((v) => !v)}
+        onTogglePreview={() => {
+          if (inspectorVisible && inspectorTab === "preview") {
+            setInspectorVisible(false);
+          } else {
+            setInspectorTab("preview");
+            setInspectorVisible(true);
+          }
+        }}
       />
 
       <div className="workbench-body">
@@ -1305,10 +1564,16 @@ export function App({
               availableModels={availableModels}
               mcpServers={mcpServers}
               skills={skills}
+              providerSecrets={providerSecrets}
+              keychainAvailable={keychainAvailable}
+              globalShortcut={globalShortcut}
               onCategoryChange={setSettingsCategory}
               onUpdateSettings={updateSettings}
               onResetSettings={resetSettings}
               onPickWorkspace={() => void handlePickWorkspace()}
+              onSaveProviderSecret={handleSaveProviderSecret}
+              onDeleteProviderSecret={handleDeleteProviderSecret}
+              onChangeGlobalShortcut={handleChangeGlobalShortcut}
               onSwitchDaemonTarget={(url, tok) => {
                 setDaemonUrl(url);
                 if (tok !== undefined) setDaemonToken(tok);
@@ -1534,6 +1799,7 @@ export function App({
                       {(
                         [
                           { id: "diffs", label: `Diffs (${diffs.length})` },
+                          { id: "preview", label: "Preview" },
                           { id: "canvas", label: `Canvas (${canvases.length})` },
                           {
                             id: "checkpoints",
@@ -1570,6 +1836,12 @@ export function App({
                               ),
                             );
                           }}
+                        />
+                      )}
+
+                      {inspectorTab === "preview" && (
+                        <BrowserPreviewPane
+                          initialUrl={settings.defaultPreviewUrl}
                         />
                       )}
 
@@ -1629,10 +1901,19 @@ export function App({
         approvalModes={APPROVAL_MODES}
         onClose={() => setPaletteOpen(false)}
         onNewThread={() => void handleNewSession("local")}
+        onNewWindow={() =>
+          void getElectronDesktopBridge()?.openNewWindow?.(
+            workspaceDir ?? undefined,
+          )
+        }
         onPickWorkspace={() => void handlePickWorkspace()}
         onToggleSidebar={() => setSidebarVisible((v) => !v)}
         onToggleBottom={() => setBottomVisible((v) => !v)}
         onToggleInspector={() => setInspectorVisible((v) => !v)}
+        onTogglePreview={() => {
+          setInspectorTab("preview");
+          setInspectorVisible(true);
+        }}
         onSelectLayout={applyLayoutPreset}
         onSelectView={(v) => {
           setActivityView(v);
@@ -1643,6 +1924,17 @@ export function App({
         onSelectModel={(m) => void handleModelChange(m)}
         onSelectMode={(m) => void handleModeChange(m)}
       />
+
+      {dragActive && (
+        <div className="workbench-drop-overlay" aria-hidden="true">
+          <div className="workbench-drop-card">
+            <div className="workbench-drop-title">Drop files or workspace folder</div>
+            <div className="hint-text">
+              Folders switch the active workspace; files attach to your Agent HQ prompt.
+            </div>
+          </div>
+        </div>
+      )}
 
       <ApprovalModal
         permissionRequest={pendingPermission}

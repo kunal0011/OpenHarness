@@ -1088,4 +1088,119 @@ describe("Desktop UI Components & DaemonClient", () => {
       true,
     );
   });
+
+  test("SettingsView renders OS Keychain Secret Vault, global shortcut, notifications, and TitleBar renders Preview toggle", () => {
+    const generalHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        settings: DEFAULT_WORKBENCH_SETTINGS,
+        activeCategory: "general",
+        workspaceDir: "/tmp/demo-ws",
+        daemonUrl: "http://127.0.0.1:18790",
+        daemonManaged: true,
+        mode: "manual",
+        approvalModes: ["manual", "agent_auto"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        mcpServers: [],
+        globalShortcut: "CommandOrControl+Shift+H",
+        onChangeGlobalShortcut: () => {},
+        onUpdateSettings: () => {},
+        onResetSettings: () => {},
+        onSwitchDaemonTarget: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+      }),
+    );
+    expect(generalHtml).toContain("Global Quick-Summon Hotkey");
+    expect(generalHtml).toContain("Native OS Notifications");
+
+    const modelsHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        settings: DEFAULT_WORKBENCH_SETTINGS,
+        activeCategory: "models",
+        workspaceDir: "/tmp/demo-ws",
+        daemonUrl: "http://127.0.0.1:18790",
+        daemonManaged: true,
+        mode: "manual",
+        approvalModes: ["manual", "agent_auto"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        mcpServers: [],
+        keychainAvailable: true,
+        providerSecrets: [
+          {
+            envVar: "ANTHROPIC_API_KEY",
+            label: "Anthropic",
+            configured: true,
+            source: "keychain",
+          },
+          {
+            envVar: "OPENAI_API_KEY",
+            label: "OpenAI",
+            configured: false,
+            source: "none",
+          },
+        ],
+        onSaveProviderSecret: () => {},
+        onDeleteProviderSecret: () => {},
+        onUpdateSettings: () => {},
+        onResetSettings: () => {},
+        onSwitchDaemonTarget: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+      }),
+    );
+    expect(modelsHtml).toContain("OS Keychain Secret Vault");
+    expect(modelsHtml).toContain("ANTHROPIC_API_KEY");
+    expect(modelsHtml).toContain("OPENAI_API_KEY");
+
+    const titleBarHtml = renderToStaticMarkup(
+      React.createElement(TitleBar, {
+        isMac: true,
+        workspaceDir: "/tmp/demo-ws",
+        gitStatus: { branch: "main", dirty: 0, files: [] },
+        connectionState: "connected",
+        daemonUrl: "http://127.0.0.1:18790",
+        layoutPreset: "ide",
+        sidebarVisible: true,
+        bottomVisible: true,
+        inspectorVisible: true,
+        previewActive: true,
+        onPickWorkspace: () => {},
+        onOpenCommandPalette: () => {},
+        onSelectLayout: () => {},
+        onToggleSidebar: () => {},
+        onToggleBottom: () => {},
+        onToggleInspector: () => {},
+        onTogglePreview: () => {},
+      }),
+    );
+    expect(titleBarHtml).toContain("Preview");
+
+    const paletteHtml = renderToStaticMarkup(
+      React.createElement(CommandPalette, {
+        open: true,
+        files: [],
+        sessions: [],
+        models: ["ollama/llama3.2:3b"],
+        approvalModes: ["manual", "agent_auto"],
+        onClose: () => {},
+        onNewThread: () => {},
+        onNewWindow: () => {},
+        onPickWorkspace: () => {},
+        onToggleSidebar: () => {},
+        onToggleBottom: () => {},
+        onToggleInspector: () => {},
+        onTogglePreview: () => {},
+        onSelectLayout: () => {},
+        onSelectView: () => {},
+        onSelectSession: () => {},
+        onOpenFile: () => {},
+        onSelectModel: () => {},
+        onSelectMode: () => {},
+      }),
+    );
+    expect(paletteHtml).toContain("New Workspace Window");
+    expect(paletteHtml).toContain("Toggle Live App Browser Preview");
+  });
 });

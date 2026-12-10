@@ -2,24 +2,50 @@ import {
   app,
   BrowserWindow,
   Menu,
+  Notification,
+  Tray,
+  clipboard,
   dialog,
+  globalShortcut,
   ipcMain,
+  nativeImage,
   nativeTheme,
+  safeStorage,
+  screen,
   shell,
   type MenuItemConstructorOptions,
 } from "electron";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   DaemonSupervisor,
   parseHarnessDeepLink,
   type InstallDeepLinkConfirmation,
 } from "./daemon-supervisor";
-import type { MenuCommandId } from "./preload";
+import type {
+  FileContextMenuPayload,
+  MenuCommandId,
+  NativeNotificationPayload,
+} from "./preload";
+import { SecretVault } from "./secret-vault";
+import {
+  DEFAULT_GLOBAL_SHORTCUT,
+  WindowStateStore,
+  clampBoundsToDisplays,
+} from "./window-state";
+import { WorkspaceWatcher } from "./workspace-watcher";
 
-let mainWindow: BrowserWindow | null = null;
+const windows = new Set<BrowserWindow>();
+const windowWorkspaceOverrides = new Map<number, string>();
+let primaryWindow: BrowserWindow | null = null;
 let supervisor: DaemonSupervisor | null = null;
+let secretVault: SecretVault | null = null;
+let windowState: WindowStateStore | null = null;
+let workspaceWatcher: WorkspaceWatcher | null = null;
+let tray: Tray | null = null;
 let pendingDeepLinks: InstallDeepLinkConfirmation[] = [];
+let registeredShortcut = "";
+let unreadBadges = 0;
 
 function resolveRepoRoot(): string {
   const envRoot = process.env.HARNESS_WORKSPACE_DIR?.trim();
@@ -36,8 +62,45 @@ function resolveRepoRoot(): string {
   return process.cwd();
 }
 
+function getTargetWindow(): BrowserWindow | null {
+  const focused = BrowserWindow.getFocusedWindow();
+  if (focused && !focused.isDestroyed()) return focused;
+  if (primaryWindow && !primaryWindow.isDestroyed()) return primaryWindow;
+  for (const win of windows) {
+    if (!win.isDestroyed()) return win;
+  }
+  return null;
+}
+
+function broadcastAll(channel: string, payload: unknown): void {
+  for (const win of windows) {
+    if (!win.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  }
+}
+
 function sendMenuCommand(command: MenuCommandId): void {
-  mainWindow?.webContents.send("menu:command", command);
+  const win = getTargetWindow();
+  win?.webContents.send("menu:command", command);
+}
+
+function focusOrSummonWindow(): void {
+  const win = getTargetWindow();
+  if (!win) {
+    void createMainWindow();
+    return;
+  }
+  if (win.isMinimized()) {
+    win.restore();
+  }
+  if (!win.isVisible()) {
+    win.show();
+  }
+  win.focus();
+  if (process.platform === "darwin") {
+    app.focus({ steal: true });
+  }
 }
 
 function forwardDeepLink(uri: string): void {
@@ -45,14 +108,173 @@ function forwardDeepLink(uri: string): void {
   if (!parsed) {
     return;
   }
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("deep-link://install-request", parsed);
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore();
-    }
-    mainWindow.focus();
+  const win = getTargetWindow();
+  if (win && !win.isDestroyed()) {
+    win.webContents.send("deep-link://install-request", parsed);
+    focusOrSummonWindow();
   } else {
     pendingDeepLinks.push(parsed);
+  }
+}
+
+function refreshDockAndTrayMenus(): void {
+  const recents = windowState?.getRecentWorkspaces() ?? [];
+  const conn = supervisor?.getConnectionInfo();
+  const daemonLabel = conn
+    ? `Daemon: ${conn.status} (${conn.daemonUrl})`
+    : "Daemon: stopped";
+
+  const recentSubmenu: MenuItemConstructorOptions[] =
+    recents.length === 0
+      ? [{ label: "No recent workspaces", enabled: false }]
+      : recents.map((dir) => ({
+          label: `${path.basename(dir)} — ${dir}`,
+          click: () => {
+            void createMainWindow({ workspaceDir: dir });
+          },
+        }));
+
+  if (process.platform === "darwin" && app.dock) {
+    const dockMenu = Menu.buildFromTemplate([
+      {
+        label: "New Workspace Window",
+        click: () => {
+          void createMainWindow();
+        },
+      },
+      {
+        label: "Recent Workspaces",
+        submenu: recentSubmenu,
+      },
+      { type: "separator" },
+      {
+        label: "Open Command Palette",
+        click: () => {
+          focusOrSummonWindow();
+          sendMenuCommand("command-palette");
+        },
+      },
+    ]);
+    app.dock.setMenu(dockMenu);
+  }
+
+  if (tray && !tray.isDestroyed()) {
+    const trayMenu = Menu.buildFromTemplate([
+      { label: daemonLabel, enabled: false },
+      { type: "separator" },
+      {
+        label: "Show Harness Workbench",
+        click: () => focusOrSummonWindow(),
+      },
+      {
+        label: "Command Palette…",
+        click: () => {
+          focusOrSummonWindow();
+          sendMenuCommand("command-palette");
+        },
+      },
+      {
+        label: "New Workspace Window",
+        click: () => {
+          void createMainWindow();
+        },
+      },
+      {
+        label: "Recent Workspaces",
+        submenu: recentSubmenu,
+      },
+      { type: "separator" },
+      {
+        label: "Restart Local Daemon",
+        click: () => {
+          void supervisor?.restart();
+        },
+      },
+      {
+        label: "Settings…",
+        click: () => {
+          focusOrSummonWindow();
+          sendMenuCommand("view-settings");
+        },
+      },
+      { type: "separator" },
+      { role: "quit" },
+    ]);
+    tray.setContextMenu(trayMenu);
+    tray.setToolTip(`Harness Workbench — ${daemonLabel}`);
+  }
+}
+
+function setupTray(): void {
+  const appRoot = app.getAppPath();
+  const iconCandidates = [
+    path.join(appRoot, "resources", "icons", "32x32.png"),
+    path.join(appRoot, "resources", "icons", "icon.png"),
+  ];
+  const iconPath = iconCandidates.find((p) => existsSync(p));
+  if (!iconPath) return;
+
+  try {
+    const baseImg = nativeImage.createFromPath(iconPath);
+    const resized = baseImg.resize({ width: 18, height: 18 });
+    if (process.platform === "darwin") {
+      resized.setTemplateImage(true);
+    }
+    tray = new Tray(resized);
+    tray.on("click", () => {
+      focusOrSummonWindow();
+    });
+    refreshDockAndTrayMenus();
+  } catch {
+    tray = null;
+  }
+}
+
+function applyGlobalShortcut(accelerator: string): {
+  ok: boolean;
+  accelerator: string;
+  error?: string;
+} {
+  if (registeredShortcut) {
+    try {
+      globalShortcut.unregister(registeredShortcut);
+    } catch {
+      // Ignore unregister errors
+    }
+    registeredShortcut = "";
+  }
+
+  const trimmed = accelerator.trim();
+  if (!trimmed || trimmed.toLowerCase() === "disabled") {
+    windowState?.setGlobalShortcut("");
+    return { ok: true, accelerator: "" };
+  }
+
+  try {
+    const success = globalShortcut.register(trimmed, () => {
+      const win = getTargetWindow();
+      if (win && win.isFocused()) {
+        win.webContents.send("menu:command", "command-palette");
+      } else {
+        focusOrSummonWindow();
+      }
+    });
+    if (!success) {
+      return {
+        ok: false,
+        accelerator: trimmed,
+        error: `Shortcut ${trimmed} is already claimed by another app.`,
+      };
+    }
+    registeredShortcut = trimmed;
+    windowState?.setGlobalShortcut(trimmed);
+    return { ok: true, accelerator: trimmed };
+  } catch (err) {
+    return {
+      ok: false,
+      accelerator: trimmed,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -93,6 +315,13 @@ function buildApplicationMenu(): void {
           click: () => sendMenuCommand("new-thread"),
         },
         {
+          label: "New Workspace Window",
+          accelerator: "CmdOrCtrl+Shift+N",
+          click: () => {
+            void createMainWindow();
+          },
+        },
+        {
           label: "Open Workspace Folder…",
           accelerator: "CmdOrCtrl+O",
           click: () => sendMenuCommand("open-workspace"),
@@ -108,7 +337,9 @@ function buildApplicationMenu(): void {
           accelerator: "CmdOrCtrl+W",
           click: () => sendMenuCommand("close-tab"),
         },
-        ...(isMac ? [] : [{ type: "separator" as const }, { role: "quit" as const }]),
+        ...(isMac
+          ? []
+          : [{ type: "separator" as const }, { role: "quit" as const }]),
       ],
     },
     {
@@ -146,6 +377,11 @@ function buildApplicationMenu(): void {
           label: "Toggle Inspector",
           accelerator: "CmdOrCtrl+Shift+I",
           click: () => sendMenuCommand("toggle-inspector"),
+        },
+        {
+          label: "Toggle Live Browser Preview",
+          accelerator: "CmdOrCtrl+Shift+P",
+          click: () => sendMenuCommand("toggle-preview"),
         },
         { type: "separator" },
         {
@@ -190,7 +426,11 @@ function buildApplicationMenu(): void {
     },
     {
       label: "Window",
-      submenu: [{ role: "minimize" }, { role: "zoom" }, ...(isMac ? [{ role: "front" as const }] : [])],
+      submenu: [
+        { role: "minimize" },
+        { role: "zoom" },
+        ...(isMac ? [{ role: "front" as const }] : []),
+      ],
     },
   ];
 
@@ -198,33 +438,43 @@ function buildApplicationMenu(): void {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle("daemon:connection", () => {
-    return supervisor?.getConnectionInfo();
+  ipcMain.handle("daemon:connection", (event) => {
+    const base = supervisor?.getConnectionInfo();
+    if (!base) return undefined;
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const overrideDir = win ? windowWorkspaceOverrides.get(win.id) : undefined;
+    return overrideDir ? { ...base, workspaceDir: overrideDir } : base;
   });
 
-  ipcMain.handle("daemon:logs", () => {
-    return supervisor?.getLogs() ?? [];
-  });
+  ipcMain.handle("daemon:logs", () => supervisor?.getLogs() ?? []);
 
   ipcMain.handle("daemon:restart", async (_event, workspaceDir?: string) => {
     if (!supervisor) {
       throw new Error("Daemon supervisor is not initialized");
     }
-    return supervisor.restart(workspaceDir);
+    const next = await supervisor.restart(workspaceDir);
+    refreshDockAndTrayMenus();
+    return next;
   });
 
-  ipcMain.handle("dialog:open-workspace", async () => {
+  ipcMain.handle("dialog:open-workspace", async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
     const dialogOptions: Electron.OpenDialogOptions = {
       title: "Select Workspace Folder",
       properties: ["openDirectory", "createDirectory"],
     };
-    const result = mainWindow
-      ? await dialog.showOpenDialog(mainWindow, dialogOptions)
+    const result = win
+      ? await dialog.showOpenDialog(win, dialogOptions)
       : await dialog.showOpenDialog(dialogOptions);
     if (result.canceled || result.filePaths.length === 0) {
       return null;
     }
-    return result.filePaths[0] ?? null;
+    const chosen = result.filePaths[0] ?? null;
+    if (chosen) {
+      windowState?.addRecentWorkspace(chosen);
+      refreshDockAndTrayMenus();
+    }
+    return chosen;
   });
 
   ipcMain.handle("shell:open-external", async (_event, rawUrl: string) => {
@@ -238,38 +488,249 @@ function registerIpcHandlers(): void {
     return false;
   });
 
-  ipcMain.handle("window:info", () => ({
-    platform: process.platform,
-    arch: process.arch,
-    electronVersion: process.versions.electron,
-    isMaximized: mainWindow?.isMaximized() ?? false,
-  }));
+  ipcMain.handle("window:info", (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    return {
+      platform: process.platform,
+      arch: process.arch,
+      electronVersion: process.versions.electron,
+      isMaximized: win?.isMaximized() ?? false,
+    };
+  });
 
   ipcMain.handle(
     "window:control",
-    (_event, action: "minimize" | "maximize" | "close") => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      if (action === "minimize") mainWindow.minimize();
+    (event, action: "minimize" | "maximize" | "close") => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win || win.isDestroyed()) return;
+      if (action === "minimize") win.minimize();
       if (action === "maximize") {
-        if (mainWindow.isMaximized()) mainWindow.unmaximize();
-        else mainWindow.maximize();
+        if (win.isMaximized()) win.unmaximize();
+        else win.maximize();
       }
-      if (action === "close") mainWindow.close();
+      if (action === "close") win.close();
+    },
+  );
+
+  ipcMain.handle("window:new", async (_event, workspaceDir?: string) => {
+    await createMainWindow({
+      ...(workspaceDir ? { workspaceDir } : {}),
+    });
+  });
+
+  ipcMain.handle("workspace:recent", () => {
+    return windowState?.getRecentWorkspaces() ?? [];
+  });
+
+  ipcMain.handle("workspace:add-recent", (_event, dir: string) => {
+    const updated = windowState?.addRecentWorkspace(dir) ?? [];
+    refreshDockAndTrayMenus();
+    return updated;
+  });
+
+  ipcMain.handle("workspace:watch", (_event, workspaceDir: string) => {
+    if (!workspaceDir || !existsSync(workspaceDir)) return;
+    workspaceWatcher?.watch(workspaceDir, (change) => {
+      broadcastAll("workspace:fs-changed", change);
+    });
+  });
+
+  ipcMain.handle("workspace:inspect-path", (_event, targetPath: string) => {
+    if (!targetPath || !existsSync(targetPath)) return null;
+    try {
+      const st = statSync(targetPath);
+      return {
+        exists: true,
+        isDir: st.isDirectory(),
+        path: targetPath,
+      };
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle("secrets:list", () => ({
+    available: secretVault?.isEncryptionAvailable() ?? false,
+    secrets: secretVault?.listStatus() ?? [],
+  }));
+
+  ipcMain.handle("secrets:set", async (_event, envVar: string, value: string) => {
+    if (!secretVault) {
+      throw new Error("SecretVault unavailable");
+    }
+    const status = secretVault.setSecret(envVar, value);
+    // Restart supervised daemon so updated OS Keychain credentials take effect
+    if (supervisor) {
+      await supervisor.restart();
+      refreshDockAndTrayMenus();
+    }
+    return status;
+  });
+
+  ipcMain.handle("secrets:delete", async (_event, envVar: string) => {
+    if (!secretVault) return false;
+    const removed = secretVault.deleteSecret(envVar);
+    if (removed && supervisor) {
+      await supervisor.restart();
+      refreshDockAndTrayMenus();
+    }
+    return removed;
+  });
+
+  ipcMain.handle("shortcut:get", () => {
+    return windowState?.getGlobalShortcut() ?? DEFAULT_GLOBAL_SHORTCUT;
+  });
+
+  ipcMain.handle("shortcut:set", (_event, accelerator: string) => {
+    return applyGlobalShortcut(accelerator);
+  });
+
+  ipcMain.handle("theme:set", (_event, source: "dark" | "light" | "system") => {
+    nativeTheme.themeSource = source;
+    const bg = source === "light" ? "#f8fafc" : "#0b0e14";
+    for (const win of windows) {
+      if (!win.isDestroyed()) {
+        win.setBackgroundColor(bg);
+      }
+    }
+  });
+
+  ipcMain.handle("native:notify", (event, payload: NativeNotificationPayload) => {
+    if (!Notification.isSupported()) return;
+    const senderWin = BrowserWindow.fromWebContents(event.sender);
+    const notif = new Notification({
+      title: payload.title,
+      body: payload.body,
+      urgency: payload.urgent ? "critical" : "normal",
+    });
+    if (senderWin && !senderWin.isFocused() && process.platform === "darwin" && app.dock) {
+      unreadBadges += 1;
+      app.dock.setBadge(String(unreadBadges));
+      if (payload.urgent) {
+        app.dock.bounce("informational");
+      }
+    }
+    notif.on("click", () => {
+      focusOrSummonWindow();
+      senderWin?.webContents.send("native:notification-clicked", {
+        sessionId: payload.sessionId,
+      });
+    });
+    notif.show();
+  });
+
+  ipcMain.handle("native:progress", (event, progress: number) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return;
+    if (progress < 0) {
+      win.setProgressBar(-1);
+    } else if (progress > 1) {
+      // Electron treats > 1 (or mode: 'indeterminate') as indeterminate progress bar
+      win.setProgressBar(2);
+    } else {
+      win.setProgressBar(progress);
+    }
+  });
+
+  ipcMain.handle(
+    "native:reveal-in-finder",
+    (_event, targetPath: string, workspaceDir?: string) => {
+      const fullPath =
+        workspaceDir && !path.isAbsolute(targetPath)
+          ? path.resolve(workspaceDir, targetPath)
+          : path.resolve(targetPath);
+      if (!existsSync(fullPath)) return false;
+      shell.showItemInFolder(fullPath);
+      return true;
+    },
+  );
+
+  ipcMain.handle("native:copy-clipboard", (_event, text: string) => {
+    clipboard.writeText(text);
+  });
+
+  ipcMain.handle(
+    "native:file-context-menu",
+    (event, payload: FileContextMenuPayload) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win || win.isDestroyed()) return;
+      const fullPath = path.resolve(payload.workspaceDir, payload.relativePath);
+      const sendAction = (
+        action: "open" | "attach" | "diff" | "new-window",
+      ) => {
+        win.webContents.send("native:file-context-action", {
+          action,
+          relativePath: payload.relativePath,
+        });
+      };
+
+      const menuTemplate: MenuItemConstructorOptions[] = [
+        ...(payload.isDir
+          ? [
+              {
+                label: "Open Folder in New Window",
+                click: () => sendAction("new-window"),
+              },
+            ]
+          : [
+              {
+                label: "Open in Monaco Editor",
+                click: () => sendAction("open"),
+              },
+              {
+                label: "Attach to Agent Prompt",
+                click: () => sendAction("attach"),
+              },
+              {
+                label: "Inspect Git Diff",
+                click: () => sendAction("diff"),
+              },
+            ]),
+        { type: "separator" },
+        {
+          label: process.platform === "darwin" ? "Reveal in Finder" : "Show in Folder",
+          click: () => {
+            if (existsSync(fullPath)) {
+              shell.showItemInFolder(fullPath);
+            }
+          },
+        },
+        {
+          label: "Copy Relative Path",
+          click: () => clipboard.writeText(payload.relativePath),
+        },
+        {
+          label: "Copy Absolute Path",
+          click: () => clipboard.writeText(fullPath),
+        },
+      ];
+
+      const menu = Menu.buildFromTemplate(menuTemplate);
+      menu.popup({ window: win });
     },
   );
 }
 
-async function createMainWindow(): Promise<void> {
+async function createMainWindow(
+  options: { workspaceDir?: string; offsetIndex?: number } = {},
+): Promise<BrowserWindow> {
   const appRoot = app.getAppPath();
   const iconPath = path.join(appRoot, "resources", "icons", "icon.png");
   const preloadPath = path.join(appRoot, "dist-electron", "preload.cjs");
 
+  const displays = screen.getAllDisplays().map((d) => d.workArea);
+  const saved = windowState?.load().bounds ?? { width: 1500, height: 940 };
+  const clamped = clampBoundsToDisplays(saved, displays);
+  const cascade = (options.offsetIndex ?? windows.size) * 28;
+
   const win = new BrowserWindow({
-    width: 1500,
-    height: 940,
+    width: clamped.width,
+    height: clamped.height,
+    ...(clamped.x !== undefined ? { x: clamped.x + cascade } : {}),
+    ...(clamped.y !== undefined ? { y: clamped.y + cascade } : {}),
     minWidth: 1024,
     minHeight: 680,
-    backgroundColor: "#0b0e14",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0b0e14" : "#f8fafc",
     title: "Harness Workbench",
     show: false,
     ...(existsSync(iconPath) ? { icon: iconPath } : {}),
@@ -287,10 +748,44 @@ async function createMainWindow(): Promise<void> {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
+      webviewTag: true,
     },
   });
 
-  mainWindow = win;
+  windows.add(win);
+  if (!primaryWindow || primaryWindow.isDestroyed()) {
+    primaryWindow = win;
+  }
+  if (options.workspaceDir) {
+    windowWorkspaceOverrides.set(win.id, options.workspaceDir);
+    windowState?.addRecentWorkspace(options.workspaceDir);
+    refreshDockAndTrayMenus();
+  }
+
+  let boundsTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleBoundsSave = () => {
+    if (boundsTimer !== null) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      if (win.isDestroyed()) return;
+      const b = win.getBounds();
+      windowState?.saveBounds({
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        isMaximized: win.isMaximized(),
+      });
+    }, 300);
+  };
+
+  win.on("resize", scheduleBoundsSave);
+  win.on("move", scheduleBoundsSave);
+  win.on("focus", () => {
+    unreadBadges = 0;
+    if (process.platform === "darwin" && app.dock) {
+      app.dock.setBadge("");
+    }
+  });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://")) {
@@ -311,6 +806,9 @@ async function createMainWindow(): Promise<void> {
   });
 
   win.webContents.on("did-finish-load", () => {
+    if (clamped.isMaximized) {
+      win.maximize();
+    }
     win.show();
     if (pendingDeepLinks.length > 0) {
       for (const link of pendingDeepLinks) {
@@ -319,7 +817,7 @@ async function createMainWindow(): Promise<void> {
       pendingDeepLinks = [];
     }
 
-    if (smokeScreenshotPath) {
+    if (smokeScreenshotPath && win === primaryWindow) {
       setTimeout(async () => {
         try {
           const image = await win.webContents.capturePage();
@@ -338,13 +836,21 @@ async function createMainWindow(): Promise<void> {
                     pid: conn.pid,
                   }
                 : null,
+              trayActive: Boolean(tray),
+              globalShortcutRegistered: Boolean(registeredShortcut),
               rendererErrors,
             }),
           );
+          workspaceWatcher?.stop();
+          globalShortcut.unregisterAll();
+          tray?.destroy();
           await supervisor?.stop();
           app.exit(rendererErrors.length === 0 ? 0 : 1);
         } catch (err) {
           console.error("Smoke capture failed:", err);
+          workspaceWatcher?.stop();
+          globalShortcut.unregisterAll();
+          tray?.destroy();
           await supervisor?.stop();
           app.exit(1);
         }
@@ -353,8 +859,11 @@ async function createMainWindow(): Promise<void> {
   });
 
   win.on("closed", () => {
-    if (mainWindow === win) {
-      mainWindow = null;
+    if (boundsTimer !== null) clearTimeout(boundsTimer);
+    windows.delete(win);
+    windowWorkspaceOverrides.delete(win.id);
+    if (primaryWindow === win) {
+      primaryWindow = windows.values().next().value ?? null;
     }
   });
 
@@ -367,6 +876,8 @@ async function createMainWindow(): Promise<void> {
     const htmlPath = path.join(app.getAppPath(), "dist", "index.html");
     await win.loadFile(htmlPath, smokeView ? { hash: smokeView } : undefined);
   }
+
+  return win;
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -381,6 +892,22 @@ if (!gotSingleInstanceLock) {
     app.setAsDefaultProtocolClient("harness");
   }
 
+  app.on("web-contents-created", (_event, contents) => {
+    if (contents.getType() === "webview") {
+      contents.on("will-navigate", (navEvent, navUrl) => {
+        if (!navUrl.startsWith("http://") && !navUrl.startsWith("https://")) {
+          navEvent.preventDefault();
+        }
+      });
+      contents.setWindowOpenHandler(({ url }) => {
+        if (url.startsWith("https://") || url.startsWith("http://")) {
+          void shell.openExternal(url);
+        }
+        return { action: "deny" };
+      });
+    }
+  });
+
   app.on("open-url", (event, url) => {
     event.preventDefault();
     forwardDeepLink(url);
@@ -390,16 +917,25 @@ if (!gotSingleInstanceLock) {
     const uri = argv.find((arg) => arg.startsWith("harness://"));
     if (uri) {
       forwardDeepLink(uri);
-    }
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+    } else {
+      focusOrSummonWindow();
     }
   });
 
   app.whenReady().then(async () => {
     nativeTheme.themeSource = "dark";
+    const userDataDir = app.getPath("userData");
+    windowState = new WindowStateStore(
+      path.join(userDataDir, "window-state.json"),
+    );
+    secretVault = new SecretVault(
+      path.join(userDataDir, "secrets.vault.json"),
+      safeStorage,
+    );
+    workspaceWatcher = new WorkspaceWatcher(350);
+
     const workspaceRoot = resolveRepoRoot();
+    windowState.addRecentWorkspace(workspaceRoot);
     const repoRoot = path.resolve(app.getAppPath(), "..", "..");
 
     supervisor = new DaemonSupervisor({
@@ -407,24 +943,45 @@ if (!gotSingleInstanceLock) {
       repoRoot,
       isPackaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
+      getExtraEnv: () => secretVault?.resolveEnvOverrides() ?? {},
       onLog: (entry) => {
-        mainWindow?.webContents.send("daemon:log", entry);
+        broadcastAll("daemon:log", entry);
       },
       onStatusChange: (info) => {
-        mainWindow?.webContents.send("daemon:status", info);
+        broadcastAll("daemon:status", info);
+        refreshDockAndTrayMenus();
       },
     });
 
     await supervisor.start(workspaceRoot);
+    workspaceWatcher.watch(workspaceRoot, (change) => {
+      broadcastAll("workspace:fs-changed", change);
+    });
+
     buildApplicationMenu();
     registerIpcHandlers();
-    await createMainWindow();
+    setupTray();
+
+    const savedShortcut = windowState.getGlobalShortcut();
+    if (savedShortcut) {
+      applyGlobalShortcut(savedShortcut);
+    }
+
+    await createMainWindow({ workspaceDir: workspaceRoot, offsetIndex: 0 });
 
     app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
+      if (windows.size === 0) {
         void createMainWindow();
+      } else {
+        focusOrSummonWindow();
       }
     });
+  });
+
+  app.on("will-quit", () => {
+    workspaceWatcher?.stop();
+    globalShortcut.unregisterAll();
+    tray?.destroy();
   });
 
   app.on("before-quit", async () => {
@@ -432,7 +989,8 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") {
+    // Keep app running in macOS Menu Bar Tray unless user quits explicitly
+    if (process.platform !== "darwin" && !tray) {
       app.quit();
     }
   });

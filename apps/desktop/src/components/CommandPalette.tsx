@@ -6,6 +6,7 @@ import {
   FileCode2,
   FolderOpen,
   GitCompare,
+  Globe,
   PanelBottom,
   PanelLeft,
   PanelRight,
@@ -13,6 +14,7 @@ import {
   Shield,
   Sliders,
   Sparkles,
+  AppWindow,
 } from "lucide-react";
 import type {
   ActivityView,
@@ -30,10 +32,12 @@ export interface CommandPaletteProps {
   approvalModes: readonly ApprovalMode[];
   onClose: () => void;
   onNewThread: () => void;
+  onNewWindow?: () => void;
   onPickWorkspace: () => void;
   onToggleSidebar: () => void;
   onToggleBottom: () => void;
   onToggleInspector: () => void;
+  onTogglePreview?: () => void;
   onSelectLayout: (preset: LayoutPreset) => void;
   onSelectView: (view: ActivityView) => void;
   onSelectSession: (sessionId: string) => void;
@@ -65,10 +69,12 @@ export function CommandPalette({
   approvalModes,
   onClose,
   onNewThread,
+  onNewWindow,
   onPickWorkspace,
   onToggleSidebar,
   onToggleBottom,
   onToggleInspector,
+  onTogglePreview,
   onSelectLayout,
   onSelectView,
   onSelectSession,
@@ -113,6 +119,13 @@ export function CommandPalette({
                 <span>New Agent Thread</span>
                 <kbd className="kbd-chip">⌘N</kbd>
               </Command.Item>
+              {onNewWindow && (
+                <Command.Item onSelect={() => run(onNewWindow)}>
+                  <AppWindow size={14} />
+                  <span>New Workspace Window</span>
+                  <kbd className="kbd-chip">⌘⇧N</kbd>
+                </Command.Item>
+              )}
               <Command.Item onSelect={() => run(onPickWorkspace)}>
                 <FolderOpen size={14} />
                 <span>Open Workspace Folder…</span>
@@ -133,6 +146,13 @@ export function CommandPalette({
                 <span>Toggle Right Inspector (Diffs / Canvas / Checkpoints)</span>
                 <kbd className="kbd-chip">⌘⇧I</kbd>
               </Command.Item>
+              {onTogglePreview && (
+                <Command.Item onSelect={() => run(onTogglePreview)}>
+                  <Globe size={14} />
+                  <span>Toggle Live App Browser Preview</span>
+                  <kbd className="kbd-chip">⌘⇧P</kbd>
+                </Command.Item>
+              )}
             </Command.Group>
 
             <Command.Group heading="Layouts & Views">

@@ -8,6 +8,7 @@ import {
   Paperclip,
   RefreshCw,
 } from "lucide-react";
+import { getElectronDesktopBridge } from "../lib/desktop-bridge";
 import type { GitFileStatusEntry, WorkspaceTreeNode } from "../lib/types";
 
 export interface FileExplorerProps {
@@ -90,6 +91,17 @@ export function FileExplorer({
         <div
           className={`tree-row ${isActive ? "is-active" : ""}`}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
+          onContextMenu={(e) => {
+            if (!workspaceDir) return;
+            const bridge = getElectronDesktopBridge();
+            if (!bridge?.showFileContextMenu) return;
+            e.preventDefault();
+            void bridge.showFileContextMenu({
+              relativePath: node.path,
+              isDir,
+              workspaceDir,
+            });
+          }}
         >
           <button
             type="button"

@@ -4,6 +4,7 @@ import {
   Check,
   Code2,
   FolderOpen,
+  KeyRound,
   Keyboard,
   Palette,
   Plug,
@@ -15,6 +16,7 @@ import {
   Sliders,
   Sparkles,
   Store,
+  Trash2,
 } from "lucide-react";
 import {
   ACCENT_PALETTES,
@@ -29,6 +31,7 @@ import type {
   ApprovalMode,
   LayoutPreset,
   McpServerSummary,
+  ProviderSecretStatus,
   RewindScope,
   SkillSummary,
 } from "../lib/types";
@@ -45,10 +48,16 @@ export interface SettingsViewProps {
   availableModels: readonly string[];
   mcpServers: readonly McpServerSummary[];
   skills?: readonly SkillSummary[];
+  providerSecrets?: readonly ProviderSecretStatus[];
+  keychainAvailable?: boolean;
+  globalShortcut?: string;
   onCategoryChange?: (category: SettingsCategoryId) => void;
   onUpdateSettings: (patch: Partial<WorkbenchSettings>) => void;
   onResetSettings: () => void;
   onPickWorkspace?: () => void;
+  onSaveProviderSecret?: (envVar: string, value: string) => Promise<void>;
+  onDeleteProviderSecret?: (envVar: string) => Promise<void>;
+  onChangeGlobalShortcut?: (accelerator: string) => Promise<void>;
   onSwitchDaemonTarget: (url: string, token?: string) => void;
   onRestartManagedDaemon?: () => void;
   onModeChange: (mode: ApprovalMode) => void;
@@ -142,13 +151,14 @@ const KEYBOARD_SHORTCUTS: ReadonlyArray<{
 }> = [
   { keys: "⌘K", action: "Open Command Palette", scope: "Global" },
   { keys: "⌘,", action: "Open Settings Center", scope: "Global" },
-  { keys: "⌘N", action: "New Agent Thread", scope: "Agent HQ" },
+  { keys: "⌘N / ⌘⇧N", action: "New Agent Thread / New Window", scope: "Agent HQ" },
   { keys: "⌘O", action: "Open Workspace Folder…", scope: "Workspace" },
   { keys: "⌘S", action: "Save Active Editor File", scope: "Monaco Editor" },
   { keys: "⌘W", action: "Close Active Editor Tab", scope: "Monaco Editor" },
   { keys: "⌘B", action: "Toggle Left Sidebar", scope: "Layout" },
   { keys: "⌘J / ⌃`", action: "Toggle Integrated PTY Terminal", scope: "Layout" },
-  { keys: "⌘⇧I", action: "Toggle Diffs / Canvas Inspector", scope: "Layout" },
+  { keys: "⌘⇧I / ⌘⇧P", action: "Toggle Diffs / Live Browser Preview", scope: "Layout" },
+  { keys: "⌘⇧Space", action: "Global Quick-Summon Window", scope: "OS Hotkey" },
   { keys: "⌘1 / ⌘2 / ⌘3", action: "Switch Agent / IDE / Review Preset", scope: "Layout" },
 ];
 
@@ -190,10 +200,16 @@ export function SettingsView({
   availableModels,
   mcpServers,
   skills = [],
+  providerSecrets = [],
+  keychainAvailable = false,
+  globalShortcut = "CommandOrControl+Shift+Space",
   onCategoryChange,
   onUpdateSettings,
   onResetSettings,
   onPickWorkspace,
+  onSaveProviderSecret,
+  onDeleteProviderSecret,
+  onChangeGlobalShortcut,
   onSwitchDaemonTarget,
   onRestartManagedDaemon,
   onModeChange,
@@ -215,6 +231,8 @@ export function SettingsView({
     setUrlInput(daemonUrl);
   }, [daemonUrl]);
   const [tokenInput, setTokenInput] = useState("");
+  const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
+  const [savingSecretKey, setSavingSecretKey] = useState<string | null>(null);
 
   const q = searchQuery.trim().toLowerCase();
   const matchesSearch = (categoryLabel: string, ...terms: string[]): boolean => {
@@ -236,6 +254,9 @@ export function SettingsView({
     autoDiff: matchesSearch("General", "auto open diff", "inspector"),
     welcome: matchesSearch("General", "welcome", "starter prompts"),
     autoSave: matchesSearch("General", "auto save", "editor", "files"),
+    notifications: matchesSearch("General", "native notifications", "dock", "badge", "alert"),
+    globalHotkey: matchesSearch("General", "global shortcut", "hotkey", "quick summon"),
+    previewUrl: matchesSearch("General", "browser preview", "localhost", "webview"),
   };
   const anyGeneral = Object.values(visibleGeneralRows).some(Boolean);
 
@@ -250,6 +271,7 @@ export function SettingsView({
 
   const visibleModelsRows = {
     activeModel: matchesSearch("Models Providers", "model", "ollama", "claude", "gpt", "gemini"),
+    keychain: matchesSearch("Models Providers", "keychain", "api key", "secret", "vault", "anthropic", "openai", "gemini", "ollama"),
     ollamaHost: matchesSearch("Models Providers", "ollama", "endpoint", "local host"),
     thinking: matchesSearch("Models Providers", "thinking", "reasoning trace"),
     usage: matchesSearch("Models Providers", "token", "usage", "cost"),
@@ -531,6 +553,78 @@ export function SettingsView({
                 </div>
               </div>
             )}
+
+            {visibleGeneralRows.notifications && (
+              <div className="setting-row">
+                <div className="setting-info">
+                  <label className="setting-label" htmlFor="set-native-notifs">
+                    Native OS Notifications &amp; Dock Badges
+                  </label>
+                  <div className="setting-desc">
+                    Alert via macOS/OS notifications and Dock badges when background turns complete or request approval.
+                  </div>
+                </div>
+                <div className="setting-control">
+                  <SettingToggle
+                    id="set-native-notifs"
+                    checked={settings.enableNotifications}
+                    label="Native OS Notifications"
+                    onChange={(v) => onUpdateSettings({ enableNotifications: v })}
+                  />
+                </div>
+              </div>
+            )}
+
+            {visibleGeneralRows.globalHotkey && (
+              <div className="setting-row">
+                <div className="setting-info">
+                  <label className="setting-label" htmlFor="set-global-hotkey">
+                    Global Quick-Summon Hotkey
+                  </label>
+                  <div className="setting-desc">
+                    System-wide OS shortcut to summon Harness Workbench from any app.
+                  </div>
+                </div>
+                <div className="setting-control setting-control-wide">
+                  <select
+                    id="set-global-hotkey"
+                    className="select-input select-input-sm"
+                    value={globalShortcut}
+                    onChange={(e) =>
+                      void onChangeGlobalShortcut?.(e.target.value)
+                    }
+                  >
+                    <option value="CommandOrControl+Shift+Space">⌘⇧Space (Default)</option>
+                    <option value="Alt+Space">⌥Space</option>
+                    <option value="CommandOrControl+Alt+H">⌘⌥H</option>
+                    <option value="">Disabled</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {visibleGeneralRows.previewUrl && (
+              <div className="setting-row">
+                <div className="setting-info">
+                  <label className="setting-label" htmlFor="set-preview-url">
+                    Default Live Preview URL
+                  </label>
+                  <div className="setting-desc">
+                    Initial target loaded when opening the built-in Electron Browser Preview pane.
+                  </div>
+                </div>
+                <div className="setting-control setting-control-wide">
+                  <input
+                    id="set-preview-url"
+                    className="text-input text-input-sm"
+                    value={settings.defaultPreviewUrl}
+                    onChange={(e) =>
+                      onUpdateSettings({ defaultPreviewUrl: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+            )}
           </section>
         )}
 
@@ -748,6 +842,104 @@ export function SettingsView({
                       onUpdateSettings({ ollamaHost: e.target.value })
                     }
                   />
+                </div>
+              </div>
+            )}
+
+            {visibleModelsRows.keychain && (
+              <div className="setting-block">
+                <div className="setting-row-top">
+                  <div className="setting-info">
+                    <div className="setting-label">
+                      OS Keychain Secret Vault
+                    </div>
+                    <div className="setting-desc">
+                      Encrypted via Electron <code>safeStorage</code> (macOS Keychain / DPAPI / libsecret) and injected automatically into the supervised daemon. Keys never leave encrypted storage to plaintext.
+                    </div>
+                  </div>
+                  <span className="version-tag">
+                    {keychainAvailable ? "Keychain Active" : "Unavailable in Browser"}
+                  </span>
+                </div>
+
+                <div className="vault-list">
+                  {(providerSecrets.length > 0
+                    ? providerSecrets
+                    : [
+                        { envVar: "ANTHROPIC_API_KEY", label: "Anthropic", configured: false },
+                        { envVar: "OPENAI_API_KEY", label: "OpenAI", configured: false },
+                        { envVar: "GOOGLE_GENERATIVE_AI_API_KEY", label: "Google Gemini", configured: false },
+                        { envVar: "OLLAMA_API_KEY", label: "Ollama Cloud", configured: false },
+                        { envVar: "HARNESS_CLOUD_TOKEN", label: "Harness Cloud Space", configured: false },
+                      ]
+                  ).map((item) => {
+                    const draft = secretDrafts[item.envVar] ?? "";
+                    const busy = savingSecretKey === item.envVar;
+                    return (
+                      <div key={item.envVar} className="vault-row">
+                        <div className="vault-meta">
+                          <div className="vault-title">
+                            <KeyRound size={13} className="accent-icon" />
+                            <span>{item.label}</span>
+                            <code className="md-inline-code">{item.envVar}</code>
+                          </div>
+                          <div className="setting-desc">
+                            {item.configured
+                              ? `Stored in OS Keychain (${"maskedHint" in item && item.maskedHint ? item.maskedHint : "encrypted"})`
+                              : "Not stored — falls back to shell environment if present."}
+                          </div>
+                        </div>
+
+                        <div className="vault-controls">
+                          <input
+                            type="password"
+                            className="text-input text-input-sm vault-input"
+                            value={draft}
+                            onChange={(e) =>
+                              setSecretDrafts((prev) => ({
+                                ...prev,
+                                [item.envVar]: e.target.value,
+                              }))
+                            }
+                            placeholder={
+                              item.configured ? "Enter new key to rotate…" : "Paste API key…"
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={!draft.trim() || busy || !onSaveProviderSecret}
+                            onClick={async () => {
+                              if (!onSaveProviderSecret || !draft.trim()) return;
+                              setSavingSecretKey(item.envVar);
+                              try {
+                                await onSaveProviderSecret(item.envVar, draft.trim());
+                                setSecretDrafts((prev) => ({
+                                  ...prev,
+                                  [item.envVar]: "",
+                                }));
+                              } finally {
+                                setSavingSecretKey(null);
+                              }
+                            }}
+                          >
+                            {item.configured ? "Update" : "Save"}
+                          </button>
+                          {item.configured && onDeleteProviderSecret && (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              disabled={busy}
+                              title={`Remove ${item.envVar} from Keychain`}
+                              onClick={() => void onDeleteProviderSecret(item.envVar)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

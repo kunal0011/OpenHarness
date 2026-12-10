@@ -37,7 +37,30 @@ export type LayoutPreset = "agent" | "ide" | "review";
 
 export type BottomTab = "pty" | "tools" | "logs";
 
-export type InspectorTab = "diffs" | "canvas" | "checkpoints";
+export type InspectorTab = "diffs" | "preview" | "canvas" | "checkpoints";
+
+export interface ProviderSecretStatus {
+  envVar:
+    | "ANTHROPIC_API_KEY"
+    | "OPENAI_API_KEY"
+    | "GOOGLE_GENERATIVE_AI_API_KEY"
+    | "OLLAMA_API_KEY"
+    | "HARNESS_CLOUD_TOKEN";
+  label: string;
+  configured: boolean;
+  maskedHint?: string;
+  updatedAt?: number;
+}
+
+export interface FileContextActionPayload {
+  action: "open" | "attach" | "diff" | "new-window";
+  relativePath: string;
+}
+
+export interface WorkspaceChangePayload {
+  workspaceDir: string;
+  paths: string[];
+}
 
 export interface DesktopSessionRecord {
   id: SessionId;

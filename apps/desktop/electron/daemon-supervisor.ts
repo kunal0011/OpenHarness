@@ -44,6 +44,7 @@ export interface DaemonSupervisorOptions {
   preferredPort?: number;
   host?: string;
   env?: Record<string, string | undefined>;
+  getExtraEnv?: () => Record<string, string>;
   onLog?: (entry: DaemonLogEntry) => void;
   onStatusChange?: (info: DaemonConnectionInfo) => void;
 }
@@ -194,6 +195,7 @@ export class DaemonSupervisor {
   private readonly resourcesPath?: string;
   private readonly repoRoot: string;
   private readonly customEnv?: Record<string, string | undefined>;
+  private readonly getExtraEnv?: () => Record<string, string>;
   private readonly onLog?: (entry: DaemonLogEntry) => void;
   private readonly onStatusChange?: (info: DaemonConnectionInfo) => void;
 
@@ -215,6 +217,7 @@ export class DaemonSupervisor {
       options.repoRoot ?? path.resolve(__dirname, "..", "..", "..");
     this.workspaceDir = options.workspaceDir ?? this.repoRoot;
     this.customEnv = options.env;
+    this.getExtraEnv = options.getExtraEnv;
     this.onLog = options.onLog;
     this.onStatusChange = options.onStatusChange;
     this.port = this.preferredPort;
@@ -318,6 +321,7 @@ export class DaemonSupervisor {
       cwd: spec.cwd,
       env: {
         ...process.env,
+        ...(this.getExtraEnv ? this.getExtraEnv() : {}),
         ...(this.customEnv ?? {}),
         HARNESS_DAEMON_TOKEN: this.daemonToken,
       },

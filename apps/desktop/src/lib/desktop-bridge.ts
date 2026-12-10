@@ -1,4 +1,10 @@
-import type { DaemonLogRecord, InstallDeepLinkConfirmation } from "./types";
+import type {
+  DaemonLogRecord,
+  FileContextActionPayload,
+  InstallDeepLinkConfirmation,
+  ProviderSecretStatus,
+  WorkspaceChangePayload,
+} from "./types";
 
 export interface DesktopDaemonConnection {
   daemonUrl: string;
@@ -13,12 +19,14 @@ export interface DesktopDaemonConnection {
 export type DesktopMenuCommandId =
   | "command-palette"
   | "new-thread"
+  | "new-window"
   | "open-workspace"
   | "save-file"
   | "close-tab"
   | "toggle-sidebar"
   | "toggle-terminal"
   | "toggle-inspector"
+  | "toggle-preview"
   | "layout-agent"
   | "layout-ide"
   | "layout-review"
@@ -45,10 +53,62 @@ export interface HarnessDesktopPreloadBridge {
   openExternal?: (url: string) => Promise<boolean>;
   getWindowInfo?: () => Promise<DesktopWindowInfo>;
   controlWindow?: (action: "minimize" | "maximize" | "close") => Promise<void>;
+  openNewWindow?: (workspaceDir?: string) => Promise<void>;
+  getRecentWorkspaces?: () => Promise<string[]>;
+  registerRecentWorkspace?: (dir: string) => Promise<string[]>;
+  watchWorkspace?: (workspaceDir: string) => Promise<void>;
+  inspectLocalPath?: (
+    targetPath: string,
+  ) => Promise<{ exists: boolean; isDir: boolean; path: string } | null>;
+  getPathForFile?: (file: File) => string;
+
+  listProviderSecrets?: () => Promise<{
+    available: boolean;
+    secrets: ProviderSecretStatus[];
+  }>;
+  setProviderSecret?: (
+    envVar: string,
+    value: string,
+  ) => Promise<ProviderSecretStatus>;
+  deleteProviderSecret?: (envVar: string) => Promise<boolean>;
+
+  getGlobalShortcut?: () => Promise<string>;
+  setGlobalShortcut?: (
+    accelerator: string,
+  ) => Promise<{ ok: boolean; accelerator: string; error?: string }>;
+  setNativeTheme?: (source: "dark" | "light" | "system") => Promise<void>;
+
+  showNotification?: (payload: {
+    title: string;
+    body: string;
+    sessionId?: string;
+    urgent?: boolean;
+  }) => Promise<void>;
+  setProgressBar?: (progress: number) => Promise<void>;
+  showFileContextMenu?: (payload: {
+    relativePath: string;
+    isDir: boolean;
+    workspaceDir: string;
+  }) => Promise<void>;
+  revealInFinder?: (
+    targetPath: string,
+    workspaceDir?: string,
+  ) => Promise<boolean>;
+  copyToClipboard?: (text: string) => Promise<void>;
+
   onDeepLink?: (cb: (payload: InstallDeepLinkConfirmation) => void) => () => void;
   onMenuCommand?: (cb: (command: DesktopMenuCommandId) => void) => () => void;
   onDaemonLog?: (cb: (entry: DaemonLogRecord) => void) => () => void;
   onDaemonStatus?: (cb: (info: DesktopDaemonConnection) => void) => () => void;
+  onWorkspaceFsChanged?: (
+    cb: (payload: WorkspaceChangePayload) => void,
+  ) => () => void;
+  onFileContextAction?: (
+    cb: (payload: FileContextActionPayload) => void,
+  ) => () => void;
+  onNotificationClicked?: (
+    cb: (payload: { sessionId?: string }) => void,
+  ) => () => void;
 }
 
 export function getElectronDesktopBridge(): HarnessDesktopPreloadBridge | null {
