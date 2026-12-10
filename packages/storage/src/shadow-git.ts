@@ -59,6 +59,18 @@ function deriveSnapshotDir(baseDir: string, workspaceDir: string): string {
   return join(baseDir, hash);
 }
 
+function sanitizeRefName(refName: string): string {
+  const stripped = refName.replace(/^refs\/harness\/checkpoints\//, "");
+  const cleaned = stripped
+    .replace(/[^a-zA-Z0-9._/-]/g, "-")
+    .replace(/\/+/g, "/")
+    .replace(/\.\.+/g, "-")
+    .replace(/^\/+|\/+$/g, "")
+    .replace(/^\.+|\.+$/g, "")
+    .replace(/\.lock$/i, "-lock");
+  return cleaned.length > 0 ? cleaned : "checkpoint";
+}
+
 /**
  * Workspace snapshot & undo/redo engine backed by an external shadow git
  * repository (`--git-dir` + `--work-tree`), keeping any user `.git` directory
@@ -124,6 +136,8 @@ export class ShadowGit {
       "user.email=harness@local",
       "-c",
       "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
     ];
     if (opts.snapshotDir) {
       cmd.push(`--git-dir=${opts.snapshotDir}`);
@@ -134,6 +148,7 @@ export class ShadowGit {
     cmd.push(...args);
 
     const proc = Bun.spawn(cmd, {
+      ...(opts.workTree ? { cwd: opts.workTree } : {}),
       env: buildSanitizedGitEnv(),
       stdout: "pipe",
       stderr: "pipe",
@@ -358,5 +373,107 @@ export class ShadowGit {
       commits: [...timeline.commits],
       cursor: timeline.cursor,
     };
+  }
+
+  private resolveSnapshotDirOnly(workspace?: string): string {
+    if (workspace) {
+      return this.resolveTargetDirs(workspace).snapshotDir;
+    }
+    if (this.resolvedSnapshotDir) {
+      return this.resolvedSnapshotDir;
+    }
+    return this.resolveTargetDirs().snapshotDir;
+  }
+
+  /**
+   * Tags `commitHash` under `refs/harness/checkpoints/<sanitizedRef>` so
+   * checkpoint commits stay permanently reachable and immune to git GC.
+   */
+  async tagRef(
+    refName: string,
+    commitHash: string,
+    workspace?: string,
+  ): Promise<void> {
+    const snapshotDir = this.resolveSnapshotDirOnly(workspace);
+    await this.ensureShadowRepo(snapshotDir);
+    const fullRef = `refs/harness/checkpoints/${sanitizeRefName(refName)}`;
+    await this.execGit(["update-ref", fullRef, commitHash], { snapshotDir });
+  }
+
+  /**
+   * Restores the workspace cleanly to `commitHash` (`reset --hard` + `clean -fd`)
+   * without truncating `commits[]` in `harness-timeline.json`.
+   */
+  async checkoutSnapshot(
+    commitHash: string,
+    workspace?: string,
+  ): Promise<{ ok: boolean; commitHash: string }> {
+    const { workspaceDir, snapshotDir } = this.resolveTargetDirs(workspace);
+    if (!existsSync(join(snapshotDir, "HEAD"))) {
+      return { ok: false, commitHash };
+    }
+
+    await this.execGit(["reset", "--hard", commitHash], {
+      snapshotDir,
+      workTree: workspaceDir,
+    });
+    await this.execGit(["clean", "-fd"], {
+      snapshotDir,
+      workTree: workspaceDir,
+    });
+
+    return { ok: true, commitHash };
+  }
+
+  /**
+   * Computes changed file paths and unified diff between two shadow commits.
+   */
+  async diffSnapshots(
+    fromHash: string,
+    toHash: string,
+    workspace?: string,
+  ): Promise<{ filesChanged: string[]; unifiedDiff: string }> {
+    const snapshotDir = this.resolveSnapshotDirOnly(workspace);
+    const [namesOutput, unifiedDiff] = await Promise.all([
+      this.execGit(["diff", "--name-only", fromHash, toHash], { snapshotDir }),
+      this.execGit(["diff", fromHash, toHash], { snapshotDir }),
+    ]);
+
+    const filesChanged = namesOutput
+      ? namesOutput
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+      : [];
+
+    return { filesChanged, unifiedDiff };
+  }
+
+  /**
+   * Returns the current `HEAD` commit hash in the shadow repository,
+   * or `null` if the shadow repository has not been initialized yet.
+   */
+  async getHeadCommit(workspace?: string): Promise<string | null> {
+    let snapshotDir: string | null = null;
+    if (workspace) {
+      snapshotDir = this.resolveTargetDirs(workspace).snapshotDir;
+    } else if (this.resolvedSnapshotDir) {
+      snapshotDir = this.resolvedSnapshotDir;
+    } else if (this.workspaceDir) {
+      snapshotDir = this.resolveTargetDirs().snapshotDir;
+    }
+
+    if (!snapshotDir || !existsSync(join(snapshotDir, "HEAD"))) {
+      return null;
+    }
+
+    try {
+      const hash = await this.execGit(["rev-parse", "--verify", "HEAD"], {
+        snapshotDir,
+      });
+      return hash.length > 0 ? hash : null;
+    } catch {
+      return null;
+    }
   }
 }

@@ -19,7 +19,12 @@ import {
   EventBus,
   LaneScheduler,
 } from "../../core/src/index";
-import { JsonlTree, ShadowGit, SqliteStore } from "../../storage/src/index";
+import {
+  CheckpointManager,
+  JsonlTree,
+  ShadowGit,
+  SqliteStore,
+} from "../../storage/src/index";
 import {
   StreamingToolExecutor,
   ToolRegistry,
@@ -32,6 +37,7 @@ import {
   capturePostTurnSnapshot,
   ensureBaselineSnapshot,
   executeSlashCommand,
+  isSlashCommand,
 } from "../src/index";
 
 function createTempDir(prefix: string): string {
@@ -1440,6 +1446,153 @@ describe("CLI & Headless JSON-RPC", () => {
 
       instance.unmount();
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("executeSlashCommand handles /rewind, /rewind redo, and /fork", async () => {
+    const dir = createTempDir("harness-slash-rewind-");
+    const workspace = join(dir, "ws");
+    const stateDir = join(dir, "state");
+    mkdirSync(workspace, { recursive: true });
+
+    const store = new SqliteStore(join(stateDir, "store.db"));
+    const trees = new Map<string, JsonlTree>();
+    const getTree = (sid: string): JsonlTree => {
+      let t = trees.get(sid);
+      if (!t) {
+        t = new JsonlTree(join(stateDir, `${sid}.jsonl`));
+        trees.set(sid, t);
+      }
+      return t;
+    };
+    const shadowGit = new ShadowGit({
+      baseSnapshotsDir: join(stateDir, "snapshots"),
+      workspaceDir: workspace,
+    });
+    const eventBus = new EventBus();
+    const checkpointManager = new CheckpointManager({
+      store,
+      getTree,
+      shadowGit,
+      eventBus,
+      workspaceDir: workspace,
+    });
+
+    const sessionId = "sess-slash-rewind";
+    try {
+      store.createSession({
+        id: sessionId,
+        title: "Slash Rewind",
+        channel: "cli",
+        workspaceDir: workspace,
+      });
+
+      const tree = getTree(sessionId);
+      writeFileSync(join(workspace, "file.txt"), "v0\n", "utf8");
+      const s0 = await shadowGit.captureSnapshot(workspace, "base");
+
+      const m1 = tree.appendEntry(null, {
+        type: "message",
+        role: "user",
+        message: { role: "user", content: "Turn 1" },
+      });
+      writeFileSync(join(workspace, "file.txt"), "v1\n", "utf8");
+      const s1 = await shadowGit.captureSnapshot(workspace, "t1");
+      const cp1 = await checkpointManager.createCheckpoint({
+        sessionId,
+        entryId: m1.id,
+        preTurnCommitHash: s0.commitHash,
+        postTurnCommitHash: s1.commitHash,
+        workspaceDir: workspace,
+        promptPreview: "Turn 1 prompt",
+      });
+
+      const m2 = tree.appendEntry(cp1.entryId, {
+        type: "message",
+        role: "user",
+        message: { role: "user", content: "Turn 2" },
+      });
+      writeFileSync(join(workspace, "file.txt"), "v2\n", "utf8");
+      const s2 = await shadowGit.captureSnapshot(workspace, "t2");
+      const cp2 = await checkpointManager.createCheckpoint({
+        sessionId,
+        entryId: m2.id,
+        preTurnCommitHash: s1.commitHash,
+        postTurnCommitHash: s2.commitHash,
+        workspaceDir: workspace,
+        promptPreview: "Turn 2 prompt",
+      });
+
+      // /rewind (no args) lists checkpoints
+      const listRes = await executeSlashCommand("/rewind", {
+        sessionId,
+        workspaceDir: workspace,
+        checkpointManager,
+      });
+      expect(listRes.handled).toBe(true);
+      expect(listRes.ok).toBe(true);
+      expect(listRes.message).toContain(cp1.id);
+      expect(listRes.message).toContain("Turn 1 prompt");
+      expect(listRes.message).toContain(cp2.id);
+
+      // /rewind <id> both
+      const rewindRes = await executeSlashCommand(`/rewind ${cp1.id} both`, {
+        sessionId,
+        workspaceDir: workspace,
+        checkpointManager,
+      });
+      expect(rewindRes.handled).toBe(true);
+      expect(rewindRes.ok).toBe(true);
+      expect(readFileSync(join(workspace, "file.txt"), "utf8")).toBe("v1\n");
+      expect(store.getSession(sessionId)?.headEntryId).toBe(cp1.entryId);
+
+      // /rewind redo
+      const redoRes = await executeSlashCommand("/rewind redo", {
+        sessionId,
+        workspaceDir: workspace,
+        checkpointManager,
+      });
+      expect(redoRes.handled).toBe(true);
+      expect(redoRes.ok).toBe(true);
+      expect(readFileSync(join(workspace, "file.txt"), "utf8")).toBe("v2\n");
+      expect(store.getSession(sessionId)?.headEntryId).toBe(cp2.entryId);
+
+      // /fork <id> [title]
+      let activeSession = sessionId;
+      const forkRes = await executeSlashCommand(`/fork ${cp1.id} Experiment Branch`, {
+        sessionId,
+        workspaceDir: workspace,
+        checkpointManager,
+        onSessionChange: (nextId) => {
+          activeSession = nextId;
+        },
+      });
+      expect(forkRes.handled).toBe(true);
+      expect(forkRes.ok).toBe(true);
+      expect(forkRes.newSessionId).toBeTruthy();
+      expect(activeSession).toBe(forkRes.newSessionId!);
+      expect(store.getSession(activeSession)?.title).toBe("Experiment Branch");
+
+      // Validation & isSlashCommand checks
+      expect(isSlashCommand("/rewind")).toBe(true);
+      expect(isSlashCommand("/fork")).toBe(true);
+
+      const badScope = await executeSlashCommand(`/rewind ${cp1.id} bogus`, {
+        sessionId,
+        workspaceDir: workspace,
+        checkpointManager,
+      });
+      expect(badScope.ok).toBe(false);
+
+      const missingForkArg = await executeSlashCommand("/fork", {
+        sessionId,
+        workspaceDir: workspace,
+        checkpointManager,
+      });
+      expect(missingForkArg.ok).toBe(false);
+    } finally {
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

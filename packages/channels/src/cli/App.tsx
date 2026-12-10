@@ -17,6 +17,7 @@ import {
   capturePostTurnSnapshot,
   ensureBaselineSnapshot,
   executeSlashCommand,
+  type CheckpointManagerLike,
 } from "./commands";
 
 export interface ToolActivity {
@@ -59,6 +60,7 @@ export interface AppProps {
   workspaceDir: string;
   laneScheduler?: LaneScheduler;
   shadowGit?: ShadowGit;
+  checkpointManager?: CheckpointManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
   getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -84,6 +86,7 @@ export function App(props: AppProps): React.JSX.Element {
     workspaceDir,
     laneScheduler,
     shadowGit,
+    checkpointManager,
     store,
     tree,
     getTree,
@@ -359,6 +362,7 @@ export function App(props: AppProps): React.JSX.Element {
           sessionId: activeSessionRef.current,
           workspaceDir,
           shadowGit,
+          checkpointManager,
           store,
           tree,
           getTree,

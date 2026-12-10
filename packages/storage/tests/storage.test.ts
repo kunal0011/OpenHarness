@@ -281,6 +281,74 @@ describe("SqliteStore", () => {
       store.close();
     }
   });
+
+  it("manages checkpoints CRUD and rebuildSessionFts removes ghost FTS5 matches", () => {
+    const dir = makeTempDir("harness-checkpoints-sql-");
+    const store = new SqliteStore(join(dir, "checkpoints.db"));
+
+    try {
+      store.createSession({ id: "s-cp", title: "Checkpoint session", channel: "cli" });
+
+      const cp1 = store.insertCheckpoint({
+        id: "cp-1",
+        sessionId: "s-cp",
+        entryId: "entry-1",
+        parentCheckpointId: null,
+        preTurnCommitHash: "aaa111",
+        postTurnCommitHash: "bbb222",
+        filesChanged: ["src/a.ts"],
+        promptPreview: "Add feature A",
+        createdAt: 1000,
+      });
+      const cp2 = store.insertCheckpoint({
+        id: "cp-2",
+        sessionId: "s-cp",
+        entryId: "entry-2",
+        parentCheckpointId: "cp-1",
+        preTurnCommitHash: "bbb222",
+        postTurnCommitHash: "ccc333",
+        filesChanged: ["src/a.ts", "src/b.ts"],
+        promptPreview: "Add feature B",
+        createdAt: 2000,
+      });
+
+      expect(cp1.filesChanged).toEqual(["src/a.ts"]);
+      expect(store.getCheckpoint("cp-1")).toEqual(cp1);
+      expect(store.getCheckpoint("missing-cp")).toBeNull();
+      expect(store.listCheckpoints("s-cp").map((c) => c.id)).toEqual(["cp-1", "cp-2"]);
+
+      store.indexMessage({
+        sessionId: "s-cp",
+        entryId: "e1",
+        role: "user",
+        content: "Implement alpha module",
+        createdAt: 100,
+      });
+      store.indexMessage({
+        sessionId: "s-cp",
+        entryId: "e2",
+        role: "assistant",
+        content: "Implemented phantom beta logic",
+        createdAt: 200,
+      });
+
+      expect(store.sessionSearch("phantom", { sessionId: "s-cp" })).toHaveLength(1);
+
+      store.rebuildSessionFts("s-cp", [
+        {
+          entryId: "e1",
+          role: "user",
+          content: "Implement alpha module",
+          createdAt: 100,
+        },
+      ]);
+
+      expect(store.sessionSearch("alpha", { sessionId: "s-cp" })).toHaveLength(1);
+      expect(store.sessionSearch("phantom", { sessionId: "s-cp" })).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("JsonlTree", () => {
@@ -521,5 +589,49 @@ describe("ShadowGit", () => {
     expect(undoA.ok).toBe(true);
     expect(readFileSync(join(workspaceA, "a.txt"), "utf8")).toBe("A-v1\n");
     expect(readFileSync(join(workspaceB, "b.txt"), "utf8")).toBe("B-v1\n");
+  });
+
+  it("supports tagRef, checkoutSnapshot (non-truncating), diffSnapshots, and getHeadCommit", async () => {
+    const root = makeTempDir("harness-shadowgit-refs-");
+    const workspace = join(root, "ws");
+    const snapshotDir = join(root, "shadow");
+    mkdirSync(workspace, { recursive: true });
+
+    const shadow = new ShadowGit({ snapshotDir, workspaceDir: workspace });
+    expect(await shadow.getHeadCommit(workspace)).toBeNull();
+
+    writeFileSync(join(workspace, "a.ts"), "export const a = 1;\n");
+    const s1 = await shadow.captureSnapshot(workspace, "turn-1");
+    expect(await shadow.getHeadCommit(workspace)).toBe(s1.commitHash);
+
+    writeFileSync(join(workspace, "a.ts"), "export const a = 2;\n");
+    writeFileSync(join(workspace, "extra.ts"), "export const extra = true;\n");
+    const s2 = await shadow.captureSnapshot(workspace, "turn-2");
+
+    await shadow.tagRef("cp-1", s1.commitHash, workspace);
+    await shadow.tagRef("cp-2", s2.commitHash, workspace);
+
+    // Verify refs/harness/checkpoints/* exist in shadow repo
+    const refProc = Bun.spawn(
+      ["git", `--git-dir=${snapshotDir}`, "rev-parse", "refs/harness/checkpoints/cp-1"],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const resolvedRef = (await new Response(refProc.stdout).text()).trim();
+    expect(await refProc.exited).toBe(0);
+    expect(resolvedRef).toBe(s1.commitHash);
+
+    const diff = await shadow.diffSnapshots(s1.commitHash, s2.commitHash, workspace);
+    expect(diff.filesChanged.sort()).toEqual(["a.ts", "extra.ts"]);
+    expect(diff.unifiedDiff).toContain("export const a = 2;");
+
+    // Non-destructive checkoutSnapshot back to s1 cleans untracked/new files without truncating commits[]
+    const checkoutRes = await shadow.checkoutSnapshot(s1.commitHash, workspace);
+    expect(checkoutRes).toEqual({ ok: true, commitHash: s1.commitHash });
+    expect(readFileSync(join(workspace, "a.ts"), "utf8")).toBe("export const a = 1;\n");
+    expect(existsSync(join(workspace, "extra.ts"))).toBe(false);
+    expect(await shadow.getHeadCommit(workspace)).toBe(s1.commitHash);
+
+    const historyAfter = await shadow.getHistory();
+    expect(historyAfter.commits).toEqual([s1.commitHash, s2.commitHash]);
   });
 });

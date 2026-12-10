@@ -17,6 +17,7 @@ import {
   ensureBaselineSnapshot,
   executeSlashCommand,
   runWithShadowLock,
+  type CheckpointManagerLike,
 } from "../cli/commands";
 
 export type JsonRpcId = string | number | null;
@@ -62,6 +63,7 @@ export interface JsonRpcServerOptions {
   defaultSessionId?: SessionId;
   laneScheduler?: LaneScheduler;
   shadowGit?: ShadowGit;
+  checkpointManager?: CheckpointManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
   getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -88,6 +90,7 @@ export class JsonRpcServer {
   private activeSessionId: SessionId;
   private readonly laneScheduler?: LaneScheduler;
   private readonly shadowGit?: ShadowGit;
+  private readonly checkpointManager?: CheckpointManagerLike;
   private readonly store?: SessionStoreLike;
   private readonly tree?: TranscriptTreeLike;
   private readonly getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -115,6 +118,7 @@ export class JsonRpcServer {
     this.activeSessionId = options.defaultSessionId ?? "default";
     this.laneScheduler = options.laneScheduler;
     this.shadowGit = options.shadowGit;
+    this.checkpointManager = options.checkpointManager;
     this.store = options.store;
     this.tree = options.tree;
     this.getTree = options.getTree;
@@ -509,6 +513,7 @@ export class JsonRpcServer {
           sessionId,
           workspaceDir: this.workspaceDir,
           shadowGit: this.shadowGit,
+          checkpointManager: this.checkpointManager,
           store: this.store,
           tree: this.tree,
           getTree: this.getTree,

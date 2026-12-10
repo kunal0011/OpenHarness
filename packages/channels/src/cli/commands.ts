@@ -6,16 +6,41 @@ import {
   type CompactionBudget,
   type CompactionResult,
   type EventBus,
+  type RewindScope,
   type SessionId,
   type SessionStoreLike,
   type TranscriptTreeLike,
 } from "@harness/core";
-import type { ShadowGit, UndoRedoResult } from "@harness/storage";
+import type {
+  CheckpointRecord,
+  ForkCheckpointResult,
+  RewindResult,
+  ShadowGit,
+  UndoRedoResult,
+} from "@harness/storage";
+
+/** Structural interface matching `@harness/storage` `CheckpointManager`. */
+export interface CheckpointManagerLike {
+  listCheckpoints(sessionId: SessionId): CheckpointRecord[];
+  rewind(
+    sessionId: SessionId,
+    targetCheckpointId: string,
+    scope?: RewindScope,
+  ): Promise<RewindResult>;
+  redoRewind(sessionId: SessionId, scope?: RewindScope): Promise<RewindResult>;
+  forkFromCheckpoint(
+    sessionId: SessionId,
+    targetCheckpointId: string,
+    newTitle?: string,
+  ): Promise<ForkCheckpointResult>;
+}
 
 /** Supported interactive and RPC slash commands. */
 export type SlashCommandName =
   | "/undo"
   | "/redo"
+  | "/rewind"
+  | "/fork"
   | "/compact"
   | "/handoff"
   | "/mode"
@@ -30,6 +55,7 @@ export interface SlashCommandContext {
   sessionId: SessionId;
   workspaceDir: string;
   shadowGit?: ShadowGit;
+  checkpointManager?: CheckpointManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
   getTree?: (sessionId: SessionId) => TranscriptTreeLike;
@@ -62,6 +88,9 @@ export interface SlashCommandResult {
   newSessionId?: SessionId;
   handoffSummary?: string;
   undoRedo?: UndoRedoResult;
+  rewind?: RewindResult;
+  checkpoints?: CheckpointRecord[];
+  forkedEntriesCount?: number;
   compaction?: CompactionResult;
   mode?: ApprovalMode;
   modelId?: string;
@@ -76,9 +105,17 @@ const VALID_APPROVAL_MODES: readonly ApprovalMode[] = [
   "full_auto",
 ];
 
+const VALID_REWIND_SCOPES: readonly RewindScope[] = [
+  "both",
+  "conversation",
+  "workspace",
+];
+
 const KNOWN_COMMANDS = new Set<string>([
   "/undo",
   "/redo",
+  "/rewind",
+  "/fork",
   "/compact",
   "/handoff",
   "/mode",
@@ -290,6 +327,8 @@ export async function executeSlashCommand(
           "Available commands:",
           "  /undo     Restore workspace to previous ShadowGit snapshot",
           "  /redo     Re-apply undone ShadowGit snapshot",
+          "  /rewind   List checkpoints or rewind to <id> [both|conversation|workspace] / redo",
+          "  /fork     Fork session from checkpoint <id> [title]",
           "  /compact  Run context compaction on the active session",
           "  /handoff  Summarize current session and hand off to a fresh session",
           "  /mode     Inspect or switch approval mode (manual|agent_auto|classifier_auto|full_auto)",
@@ -380,6 +419,160 @@ export async function executeSlashCommand(
         undoRedo: res,
         message: `Redid workspace to snapshot ${res.index + 1}/${res.total}${shortHash}.`,
       };
+    }
+
+    case "/rewind": {
+      if (!ctx.checkpointManager) {
+        return {
+          handled: true,
+          command: "/rewind",
+          ok: false,
+          message: "CheckpointManager is not configured for this session.",
+        };
+      }
+
+      const args = trimmed.slice(cmd.length).trim();
+      if (!args) {
+        const checkpoints = ctx.checkpointManager.listCheckpoints(ctx.sessionId);
+        if (checkpoints.length === 0) {
+          return {
+            handled: true,
+            command: "/rewind",
+            ok: true,
+            checkpoints: [],
+            message: "No checkpoints recorded for this session.",
+          };
+        }
+        const lines = checkpoints.map(
+          (cp, idx) =>
+            `  ${idx + 1}. ${cp.id} | ${cp.promptPreview} (${cp.filesChanged.length} file(s) changed)`,
+        );
+        return {
+          handled: true,
+          command: "/rewind",
+          ok: true,
+          checkpoints,
+          message: ["Checkpoints:", ...lines].join("\n"),
+        };
+      }
+
+      const parts = args.split(/\s+/);
+      const targetArg = parts[0] ?? "";
+      const scopeArg = parts[1];
+
+      if (
+        scopeArg !== undefined &&
+        !VALID_REWIND_SCOPES.includes(scopeArg as RewindScope)
+      ) {
+        return {
+          handled: true,
+          command: "/rewind",
+          ok: false,
+          message: `Invalid rewind scope "${scopeArg}". Expected one of: ${VALID_REWIND_SCOPES.join(", ")}.`,
+        };
+      }
+      const scope: RewindScope = (scopeArg as RewindScope | undefined) ?? "both";
+
+      try {
+        if (targetArg.toLowerCase() === "redo") {
+          const res = await ctx.checkpointManager.redoRewind(ctx.sessionId, scope);
+          if (!res.ok) {
+            return {
+              handled: true,
+              command: "/rewind",
+              ok: false,
+              rewind: res,
+              message: `Rewind redo skipped: ${res.reason ?? "unknown reason"}`,
+            };
+          }
+          return {
+            handled: true,
+            command: "/rewind",
+            ok: true,
+            rewind: res,
+            message: `Redid rewind to ${res.targetCheckpointId || "latest state"} (scope: ${res.scope}).`,
+          };
+        }
+
+        const res = await ctx.checkpointManager.rewind(
+          ctx.sessionId,
+          targetArg,
+          scope,
+        );
+        if (!res.ok) {
+          return {
+            handled: true,
+            command: "/rewind",
+            ok: false,
+            rewind: res,
+            message: `Rewind skipped: ${res.reason ?? "unknown reason"}`,
+          };
+        }
+        return {
+          handled: true,
+          command: "/rewind",
+          ok: true,
+          rewind: res,
+          message: `Rewound session to checkpoint ${targetArg} (scope: ${res.scope}).`,
+        };
+      } catch (err) {
+        return {
+          handled: true,
+          command: "/rewind",
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    case "/fork": {
+      if (!ctx.checkpointManager) {
+        return {
+          handled: true,
+          command: "/fork",
+          ok: false,
+          message: "CheckpointManager is not configured for this session.",
+        };
+      }
+
+      const args = trimmed.slice(cmd.length).trim();
+      if (!args) {
+        return {
+          handled: true,
+          command: "/fork",
+          ok: false,
+          message: "Usage: /fork <checkpointId> [title]",
+        };
+      }
+
+      const firstSpace = args.search(/\s/);
+      const targetCheckpointId = firstSpace === -1 ? args : args.slice(0, firstSpace);
+      const rawTitle = firstSpace === -1 ? "" : args.slice(firstSpace).trim();
+      const newTitle = rawTitle.length > 0 ? rawTitle : undefined;
+
+      try {
+        const res = await ctx.checkpointManager.forkFromCheckpoint(
+          ctx.sessionId,
+          targetCheckpointId,
+          newTitle,
+        );
+        ctx.onSessionChange?.(res.newSessionId);
+        return {
+          handled: true,
+          command: "/fork",
+          ok: true,
+          newSessionId: res.newSessionId,
+          forkedEntriesCount: res.forkedEntriesCount,
+          message: `Forked checkpoint ${targetCheckpointId} into new session ${res.newSessionId} (${res.forkedEntriesCount} entries).`,
+        };
+      } catch (err) {
+        return {
+          handled: true,
+          command: "/fork",
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
     }
 
     case "/compact": {

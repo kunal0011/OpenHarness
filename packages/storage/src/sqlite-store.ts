@@ -109,6 +109,30 @@ export interface PermissionGrantFilter {
   agentId?: string;
 }
 
+export interface CheckpointRecord {
+  id: string;
+  sessionId: SessionId;
+  entryId: string;
+  parentCheckpointId: string | null;
+  preTurnCommitHash: string | null;
+  postTurnCommitHash: string | null;
+  filesChanged: string[];
+  promptPreview: string;
+  createdAt: number;
+}
+
+export interface CreateCheckpointRecordInput {
+  id?: string;
+  sessionId: SessionId;
+  entryId: string;
+  parentCheckpointId?: string | null;
+  preTurnCommitHash?: string | null;
+  postTurnCommitHash?: string | null;
+  filesChanged?: string[];
+  promptPreview: string;
+  createdAt?: number;
+}
+
 interface SessionRow {
   id: string;
   title: string | null;
@@ -141,6 +165,18 @@ interface PermissionGrantRow {
   decision: PermissionDecision;
   created_at: number;
   expires_at: number | null;
+}
+
+interface CheckpointRow {
+  id: string;
+  session_id: string;
+  entry_id: string;
+  parent_checkpoint_id: string | null;
+  pre_turn_commit_hash: string | null;
+  post_turn_commit_hash: string | null;
+  files_changed: string;
+  prompt_preview: string;
+  created_at: number;
 }
 
 interface SearchRow {
@@ -203,6 +239,32 @@ function mapPermissionGrantRow(row: PermissionGrantRow): PermissionGrantRecord {
     decision: row.decision,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
+  };
+}
+
+function parseFilesChanged(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === "string");
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function mapCheckpointRow(row: CheckpointRow): CheckpointRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    entryId: row.entry_id,
+    parentCheckpointId: row.parent_checkpoint_id,
+    preTurnCommitHash: row.pre_turn_commit_hash,
+    postTurnCommitHash: row.post_turn_commit_hash,
+    filesChanged: parseFilesChanged(row.files_changed),
+    promptPreview: row.prompt_preview,
+    createdAt: row.created_at,
   };
 }
 
@@ -299,6 +361,21 @@ export class SqliteStore {
 
       CREATE INDEX IF NOT EXISTS idx_permission_grants_session_agent
         ON permission_grants(session_id, agent_id);
+
+      CREATE TABLE IF NOT EXISTS checkpoints (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        parent_checkpoint_id TEXT,
+        pre_turn_commit_hash TEXT,
+        post_turn_commit_hash TEXT,
+        files_changed TEXT NOT NULL,
+        prompt_preview TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_checkpoints_session_created
+        ON checkpoints(session_id, created_at);
     `);
   }
 
@@ -456,6 +533,41 @@ export class SqliteStore {
       .query("DELETE FROM messages_fts WHERE session_id = ?")
       .run(sessionId);
     return result.changes;
+  }
+
+  /**
+   * Atomically replaces all FTS5 rows for `sessionId` with `entries` inside a
+   * single SQLite transaction so rewound turns never leave ghost matches.
+   */
+  rebuildSessionFts(
+    sessionId: SessionId,
+    entries: Array<{
+      entryId: string;
+      role: string;
+      content: string;
+      createdAt?: number;
+    }>,
+  ): void {
+    const run = this.db.transaction(() => {
+      this.db
+        .query("DELETE FROM messages_fts WHERE session_id = ?")
+        .run(sessionId);
+      const insertStmt = this.db.query(
+        `INSERT INTO messages_fts (session_id, entry_id, role, content, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      const fallbackNow = Date.now();
+      for (const entry of entries) {
+        insertStmt.run(
+          sessionId,
+          entry.entryId,
+          entry.role,
+          entry.content,
+          String(entry.createdAt ?? fallbackNow),
+        );
+      }
+    });
+    run();
   }
 
   /**
@@ -710,6 +822,66 @@ export class SqliteStore {
       .query("DELETE FROM permission_grants WHERE session_id = ?")
       .run(sessionId);
     return result.changes;
+  }
+
+  /** Persists a checkpoint record and returns it. */
+  insertCheckpoint(input: CreateCheckpointRecordInput): CheckpointRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const parentCheckpointId = input.parentCheckpointId ?? null;
+    const preTurnCommitHash = input.preTurnCommitHash ?? null;
+    const postTurnCommitHash = input.postTurnCommitHash ?? null;
+    const filesChanged = input.filesChanged ? [...input.filesChanged] : [];
+    const createdAt = input.createdAt ?? Date.now();
+
+    this.db
+      .query(
+        `INSERT INTO checkpoints (
+           id, session_id, entry_id, parent_checkpoint_id,
+           pre_turn_commit_hash, post_turn_commit_hash,
+           files_changed, prompt_preview, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.sessionId,
+        input.entryId,
+        parentCheckpointId,
+        preTurnCommitHash,
+        postTurnCommitHash,
+        JSON.stringify(filesChanged),
+        input.promptPreview,
+        createdAt,
+      );
+
+    return {
+      id,
+      sessionId: input.sessionId,
+      entryId: input.entryId,
+      parentCheckpointId,
+      preTurnCommitHash,
+      postTurnCommitHash,
+      filesChanged,
+      promptPreview: input.promptPreview,
+      createdAt,
+    };
+  }
+
+  /** Fetches a checkpoint record by ID, or null if not found. */
+  getCheckpoint(id: string): CheckpointRecord | null {
+    const row = this.db
+      .query<CheckpointRow, [string]>("SELECT * FROM checkpoints WHERE id = ?")
+      .get(id);
+    return row ? mapCheckpointRow(row) : null;
+  }
+
+  /** Lists checkpoints for a session ordered chronologically (oldest first). */
+  listCheckpoints(sessionId: SessionId): CheckpointRecord[] {
+    const rows = this.db
+      .query<CheckpointRow, [string]>(
+        "SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+      )
+      .all(sessionId);
+    return rows.map(mapCheckpointRow);
   }
 
   /** Closes the underlying SQLite connection. */
