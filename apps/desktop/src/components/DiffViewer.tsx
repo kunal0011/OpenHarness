@@ -170,7 +170,7 @@ export function DiffViewer({
         </div>
         <h3 className="pane-empty-title">No proposed diffs yet</h3>
         <p className="pane-empty-desc">
-          File edits and writes from agent runs appear here with split or unified hunk review.
+          File edits from this thread show up here line by line for hunk review.
         </p>
         {onOpenSource && (
           <button
@@ -178,7 +178,7 @@ export function DiffViewer({
             className="btn btn-subtle btn-sm"
             onClick={() => onOpenSource("package.json")}
           >
-            Browse Source Code
+            Browse source code
           </button>
         )}
       </div>

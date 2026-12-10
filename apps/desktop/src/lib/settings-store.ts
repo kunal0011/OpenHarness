@@ -13,6 +13,7 @@ export type SettingsCategoryId =
 export type WorkbenchThemeId = "midnight" | "obsidian" | "slate" | "daylight";
 
 export type AccentColorId =
+  | "teal"
   | "blue"
   | "indigo"
   | "emerald"
@@ -74,6 +75,7 @@ export const ACCENT_PALETTES: Record<
   AccentColorId,
   { label: string; hex: string; soft: string }
 > = {
+  teal: { label: "Veridian", hex: "#14b8a6", soft: "rgba(20, 184, 166, 0.16)" },
   blue: { label: "Cobalt Blue", hex: "#3b82f6", soft: "rgba(59, 130, 246, 0.16)" },
   indigo: { label: "Indigo", hex: "#6366f1", soft: "rgba(99, 102, 241, 0.16)" },
   emerald: { label: "Emerald", hex: "#10b981", soft: "rgba(16, 185, 129, 0.16)" },
@@ -93,19 +95,19 @@ export const WORKBENCH_THEMES: ReadonlyArray<{
 }> = [
   {
     id: "midnight",
-    label: "Midnight",
-    description: "Deep navy-slate studio theme",
-    bg: "#0b0e14",
-    panel: "#0f141d",
-    border: "#1e293b",
+    label: "Midnight Graphite",
+    description: "Machined charcoal workbench with quiet depth",
+    bg: "#111417",
+    panel: "#15191d",
+    border: "#262c34",
   },
   {
     id: "obsidian",
     label: "Obsidian",
     description: "True OLED pitch-black contrast",
-    bg: "#050608",
-    panel: "#0a0c10",
-    border: "#181b22",
+    bg: "#060708",
+    panel: "#0c0d10",
+    border: "#1d2026",
   },
   {
     id: "slate",
@@ -117,11 +119,11 @@ export const WORKBENCH_THEMES: ReadonlyArray<{
   },
   {
     id: "daylight",
-    label: "Daylight",
-    description: "Clean high-contrast light workbench",
-    bg: "#f8fafc",
+    label: "Daylight Vellum",
+    description: "Cool architectural light paper and carbon ink",
+    bg: "#f6f8fa",
     panel: "#ffffff",
-    border: "#cbd5e1",
+    border: "#d5dde5",
     isLight: true,
   },
 ];
@@ -137,7 +139,7 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   defaultPreviewUrl: "http://localhost:3000",
 
   theme: "midnight",
-  accent: "blue",
+  accent: "teal",
   density: "comfortable",
   uiFontSize: 13,
   reducedMotion: false,
@@ -253,7 +255,7 @@ export function loadWorkbenchSettings(
       ),
       accent: resolveEnum(
         parsed.accent,
-        ["blue", "indigo", "emerald", "violet", "amber", "rose"] as const,
+        ["teal", "blue", "indigo", "emerald", "violet", "amber", "rose"] as const,
         DEFAULT_WORKBENCH_SETTINGS.accent,
       ),
       density: resolveEnum(

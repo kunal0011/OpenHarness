@@ -182,7 +182,7 @@ export function App({
 
   const hashState = (() => {
     if (typeof window === "undefined") {
-      return { view: undefined, cat: undefined, inspTab: undefined, theme: undefined };
+      return { view: undefined, cat: undefined, inspTab: undefined, theme: undefined, accent: undefined, emptyWelcome: false };
     }
     const raw = window.location.hash.replace(/^#/, "");
     if (raw === "settings-models") {
@@ -191,6 +191,8 @@ export function App({
         cat: "models" as SettingsCategoryId,
         inspTab: undefined,
         theme: undefined,
+        accent: undefined,
+        emptyWelcome: false,
       };
     }
     if (raw === "preview") {
@@ -199,6 +201,8 @@ export function App({
         cat: undefined,
         inspTab: "preview" as InspectorTab,
         theme: undefined,
+        accent: undefined,
+        emptyWelcome: false,
       };
     }
     if (raw === "code-right") {
@@ -207,6 +211,28 @@ export function App({
         cat: undefined,
         inspTab: "code" as InspectorTab,
         theme: "midnight" as const,
+        accent: "teal" as const,
+        emptyWelcome: false,
+      };
+    }
+    if (raw === "welcome-dark") {
+      return {
+        view: "agent" as ActivityView,
+        cat: undefined,
+        inspTab: "diffs" as InspectorTab,
+        theme: "midnight" as const,
+        accent: "teal" as const,
+        emptyWelcome: true,
+      };
+    }
+    if (raw === "welcome-daylight") {
+      return {
+        view: "agent" as ActivityView,
+        cat: undefined,
+        inspTab: "diffs" as InspectorTab,
+        theme: "daylight" as const,
+        accent: "teal" as const,
+        emptyWelcome: true,
       };
     }
     if (raw === "daylight") {
@@ -215,6 +241,8 @@ export function App({
         cat: undefined,
         inspTab: "diffs" as InspectorTab,
         theme: "daylight" as const,
+        accent: "teal" as const,
+        emptyWelcome: false,
       };
     }
     if (raw === "flagship") {
@@ -223,6 +251,8 @@ export function App({
         cat: undefined,
         inspTab: "diffs" as InspectorTab,
         theme: "midnight" as const,
+        accent: "teal" as const,
+        emptyWelcome: false,
       };
     }
     if (
@@ -234,14 +264,18 @@ export function App({
       raw === "spaces" ||
       raw === "automations"
     ) {
-      return { view: raw as ActivityView, cat: undefined, inspTab: undefined, theme: undefined };
+      return { view: raw as ActivityView, cat: undefined, inspTab: undefined, theme: undefined, accent: undefined, emptyWelcome: false };
     }
-    return { view: undefined, cat: undefined, inspTab: undefined, theme: undefined };
+    return { view: undefined, cat: undefined, inspTab: undefined, theme: undefined, accent: undefined, emptyWelcome: false };
   })();
 
   const [settings, setSettings] = useState<WorkbenchSettings>(() => {
     const loaded = loadWorkbenchSettings();
-    return hashState.theme ? { ...loaded, theme: hashState.theme } : loaded;
+    return {
+      ...loaded,
+      ...(hashState.theme ? { theme: hashState.theme } : {}),
+      ...(hashState.accent ? { accent: hashState.accent } : {}),
+    };
   });
 
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategoryId>(
@@ -877,7 +911,7 @@ export function App({
           setSessions(loadedSessions);
         }
         setCheckpoints(loadedCheckpoints);
-        if (loadedMessages.length > 0) {
+        if (loadedMessages.length > 0 && !hashState.emptyWelcome) {
           setMessages(loadedMessages);
         }
         if (modeState?.mode) {

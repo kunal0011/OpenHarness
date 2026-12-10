@@ -116,7 +116,16 @@ export function TitleBar({
     >
       <div className="titlebar-left no-drag">
         <div className="titlebar-brand">
-          <span className="titlebar-logo">H</span>
+          <span className="titlebar-logo" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M4 2.5V13.5M12 2.5V13.5M4 8.5L12 5.5"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+              />
+            </svg>
+          </span>
           <span className="titlebar-name">Harness</span>
         </div>
 

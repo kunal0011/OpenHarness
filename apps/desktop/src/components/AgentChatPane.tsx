@@ -16,7 +16,6 @@ import {
   GitMerge,
   Loader2,
   Plus,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import type {
@@ -96,22 +95,22 @@ const STARTER_PROMPTS: ReadonlyArray<{
   Icon: React.ComponentType<{ size?: number }>;
 }> = [
   {
-    title: "Architecture Audit",
-    description: "Map entrypoints, packages, and data flow in this repo.",
+    title: "Map this codebase",
+    description: "Trace packages, entrypoints, and module boundaries across the workspace.",
     prompt:
       "Inspect this workspace structure and summarize the key packages, entrypoints, and architecture patterns.",
     Icon: Compass,
   },
   {
-    title: "Git Diff Review",
-    description: "Inspect uncommitted changes and identify risks or regressions.",
+    title: "Review uncommitted changes",
+    description: "Inspect working tree diffs and surface edge cases or missing tests.",
     prompt:
       "Review the current uncommitted git changes in this repository and flag any bugs, edge cases, or missing tests.",
     Icon: GitCompare,
   },
   {
-    title: "Run & Fix Tests",
-    description: "Execute tests inside the sandbox and summarize failures.",
+    title: "Run test suite",
+    description: "Execute workspace checks inside the sandbox and summarize failures.",
     prompt:
       "Run the relevant unit tests for this workspace and report the exact pass/fail results.",
     Icon: CheckCircle2,
@@ -335,34 +334,30 @@ export function AgentChatPane({
 
         {messages.length === 0 ? (
           <div className="welcome-stage">
-            <div className="welcome-badge">
-              <Sparkles size={13} />
-              <span>Harness Studio</span>
-            </div>
             <h1 className="welcome-title">
-              What should we build next?
+              What are we building?
             </h1>
             <p className="welcome-subtitle">
-              Run parallel conversations across projects and isolated Git worktrees,
-              inspect diffs &amp; source code side by side, and steer execution in real time.
+              Run parallel threads across workspaces and isolated Git worktrees, inspect diffs beside source code, and steer execution inline.
             </p>
 
             {showWelcomePrompts && (
-              <div className="starter-grid">
+              <div className="starter-list" role="list">
                 {STARTER_PROMPTS.map(({ title, description, prompt, Icon }) => (
                   <button
                     key={title}
                     type="button"
-                    className="starter-card"
+                    role="listitem"
+                    className="starter-row"
                     onClick={() => onSendPrompt(prompt)}
                   >
-                    <div className="starter-card-head">
-                      <span className="starter-icon" aria-hidden="true">
-                        <Icon size={13} />
-                      </span>
-                      <div className="starter-title">{title}</div>
-                    </div>
-                    <div className="starter-desc">{description}</div>
+                    <span className="starter-icon" aria-hidden="true">
+                      <Icon size={14} />
+                    </span>
+                    <span className="starter-copy">
+                      <span className="starter-title">{title}</span>
+                      <span className="starter-desc">{description}</span>
+                    </span>
                   </button>
                 ))}
               </div>
@@ -370,13 +365,13 @@ export function AgentChatPane({
 
             <div className="welcome-hints">
               <span>
-                <kbd className="kbd-chip">⌘K</kbd> Command Palette
+                <kbd className="kbd-chip">⌘K</kbd> Commands
               </span>
               <span>
-                <kbd className="kbd-chip">@</kbd> Attach Files
+                <kbd className="kbd-chip">@</kbd> Attach file
               </span>
               <span>
-                <kbd className="kbd-chip">/</kbd> Slash Commands
+                <kbd className="kbd-chip">/</kbd> Slash actions
               </span>
               <span>
                 <kbd className="kbd-chip">⌘J</kbd> Terminal
@@ -394,7 +389,7 @@ export function AgentChatPane({
                   {msg.role === "user"
                     ? "You"
                     : msg.role === "assistant"
-                      ? "Harness Agent"
+                      ? "Harness"
                       : "System"}
                 </span>
                 {showTokenUsage && msg.usage && (

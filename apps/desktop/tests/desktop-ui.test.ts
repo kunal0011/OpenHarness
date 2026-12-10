@@ -54,10 +54,12 @@ import { WorkingSetBar } from "../src/components/WorkingSetBar";
 import { SmartComposer } from "../src/components/SmartComposer";
 import { AgentInboxView } from "../src/components/AgentInboxView";
 import {
+  ACCENT_PALETTES,
   DEFAULT_WORKBENCH_SETTINGS,
   loadWorkbenchSettings,
   saveWorkbenchSettings,
 } from "../src/lib/settings-store";
+import { TitleBar } from "../src/components/TitleBar";
 import { App } from "../src/App";
 
 describe("Desktop UI Components & DaemonClient", () => {
@@ -1481,7 +1483,32 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(emptyDiffHtml).toContain("pane-empty-card");
     expect(emptyDiffHtml).toContain("No proposed diffs yet");
-    expect(emptyDiffHtml).toContain("Browse Source Code");
+    expect(emptyDiffHtml).toContain("Browse source code");
+
+    expect(ACCENT_PALETTES.teal.label).toBe("Veridian");
+    expect(DEFAULT_WORKBENCH_SETTINGS.accent).toBe("teal");
+
+    const titleBarHtml = renderToStaticMarkup(
+      React.createElement(TitleBar, {
+        isMac: true,
+        workspaceDir: "/tmp/demo",
+        gitStatus: { isGitRepo: false, branch: null, ahead: 0, behind: 0, files: [] },
+        connectionState: "connected",
+        daemonUrl: "http://127.0.0.1:18790",
+        layoutPreset: "agent",
+        sidebarVisible: true,
+        bottomVisible: true,
+        inspectorVisible: true,
+        onPickWorkspace: () => {},
+        onOpenCommandPalette: () => {},
+        onSelectLayout: () => {},
+        onToggleSidebar: () => {},
+        onToggleBottom: () => {},
+        onToggleInspector: () => {},
+      }),
+    );
+    expect(titleBarHtml).toContain("<svg");
+    expect(titleBarHtml).toContain("Harness");
 
     const statusComposerHtml = renderToStaticMarkup(
       React.createElement(SmartComposer, {
@@ -1529,6 +1556,11 @@ describe("Desktop UI Components & DaemonClient", () => {
     const stylesPath = new URL("../src/styles.css", import.meta.url).pathname;
     const css = await Bun.file(stylesPath).text();
     expect(css).toContain(":focus-visible");
+    expect(css).toContain("--font-display:");
+    expect(css).toContain("--font-sans:");
+    expect(css).toContain("--font-mono:");
+    expect(css).toContain(".starter-list");
+    expect(css).not.toContain("text-transform: uppercase");
     expect(css).toContain("@container chat-pane");
     expect(css).toContain("@container code-pane");
     expect(css).toContain("@starting-style");
