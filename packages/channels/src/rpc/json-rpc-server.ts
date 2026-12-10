@@ -7,9 +7,12 @@ import type {
   EventBus,
   HarnessEvent,
   LaneScheduler,
+  PermissionDecision,
+  RewindScope,
   SessionId,
   SessionStoreLike,
   TranscriptTreeLike,
+  TurnId,
   Unsubscribe,
 } from "@harness/core";
 import type { ShadowGit } from "@harness/storage";
@@ -78,9 +81,51 @@ export interface JsonRpcServerOptions {
   currentModelId?: string;
   onModeChange?: SlashCommandContext["onModeChange"];
   onModelChange?: SlashCommandContext["onModelChange"];
+  onPermissionResolve?: (payload: {
+    requestId: string;
+    decision: PermissionDecision;
+    reason?: string;
+  }) => boolean | void | Promise<boolean | void>;
+  onDiffResolve?: (payload: {
+    sessionId: SessionId;
+    path: string;
+    hunkId: string;
+    resolution: "accepted" | "rejected";
+    comment?: string;
+  }) => void | Promise<void>;
+  permissionTimeoutMs?: number;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   onShutdown?: () => void;
+}
+
+const VALID_APPROVAL_MODES = new Set<ApprovalMode>([
+  "manual",
+  "agent_auto",
+  "classifier_auto",
+  "full_auto",
+]);
+
+const VALID_REWIND_SCOPES = new Set<RewindScope>([
+  "both",
+  "conversation",
+  "workspace",
+]);
+
+const VALID_PERMISSION_DECISIONS = new Set<PermissionDecision>([
+  "allow",
+  "ask",
+  "deny",
+]);
+
+const VALID_PLUGIN_SCOPES = new Set(["managed", "user", "project", "local"]);
+
+interface PendingRpcPermission {
+  requestId: string;
+  sessionId: SessionId;
+  turnId: TurnId;
+  resolve: (decision: PermissionDecision) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,6 +155,9 @@ export class JsonRpcServer {
   private currentModelId?: string;
   private readonly onModeChange?: SlashCommandContext["onModeChange"];
   private readonly onModelChange?: SlashCommandContext["onModelChange"];
+  private readonly onPermissionResolve?: JsonRpcServerOptions["onPermissionResolve"];
+  private readonly onDiffResolve?: JsonRpcServerOptions["onDiffResolve"];
+  private readonly permissionTimeoutMs: number;
   private readonly input: NodeJS.ReadableStream;
   private readonly output: NodeJS.WritableStream;
   private readonly onShutdown?: () => void;
@@ -120,6 +168,7 @@ export class JsonRpcServer {
   private unsubscribeBus: Unsubscribe | null = null;
   private readonly activeTurns = new Map<SessionId, Set<AbortController>>();
   private readonly pendingDispatches = new Map<SessionId, Set<Promise<void>>>();
+  private readonly pendingPermissions = new Map<string, PendingRpcPermission>();
   private readonly pending = new Set<Promise<void>>();
   private closeResolvers: Array<() => void> = [];
   private onDataHandler: ((chunk: Buffer | string) => void) | null = null;
@@ -152,6 +201,9 @@ export class JsonRpcServer {
         : undefined);
     this.onModeChange = options.onModeChange;
     this.onModelChange = options.onModelChange;
+    this.onPermissionResolve = options.onPermissionResolve;
+    this.onDiffResolve = options.onDiffResolve;
+    this.permissionTimeoutMs = options.permissionTimeoutMs ?? 60_000;
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.onShutdown = options.onShutdown;
@@ -215,6 +267,12 @@ export class JsonRpcServer {
       this.onEndHandler = null;
     }
 
+    for (const [requestId, pendingPerm] of this.pendingPermissions.entries()) {
+      clearTimeout(pendingPerm.timer);
+      this.pendingPermissions.delete(requestId);
+      pendingPerm.resolve("deny");
+    }
+
     for (const controllers of this.activeTurns.values()) {
       for (const controller of controllers) {
         controller.abort();
@@ -229,6 +287,105 @@ export class JsonRpcServer {
     for (const resolve of resolvers) {
       resolve();
     }
+  }
+
+  /**
+   * Emits a `permission.requested` event and awaits resolution via `permission/resolve`
+   * (failing closed to `"deny"` on timeout or server stop).
+   */
+  requestPermission(request: {
+    requestId?: string;
+    sessionId: SessionId;
+    turnId: TurnId;
+    toolName: string;
+    args: Record<string, unknown>;
+    reason?: string;
+    timeoutMs?: number;
+  }): Promise<PermissionDecision> {
+    const requestId = request.requestId ?? crypto.randomUUID();
+    const timeoutMs = request.timeoutMs ?? this.permissionTimeoutMs;
+
+    this.eventBus.emit({
+      type: "permission.requested",
+      sessionId: request.sessionId,
+      turnId: request.turnId,
+      requestId,
+      toolName: request.toolName,
+      args: request.args,
+      reason: request.reason,
+      timestamp: Date.now(),
+    });
+
+    return new Promise<PermissionDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        const pendingPerm = this.pendingPermissions.get(requestId);
+        if (!pendingPerm) return;
+        this.pendingPermissions.delete(requestId);
+        this.eventBus.emit({
+          type: "permission.resolved",
+          sessionId: pendingPerm.sessionId,
+          turnId: pendingPerm.turnId,
+          requestId,
+          decision: "deny",
+          timestamp: Date.now(),
+        });
+        pendingPerm.resolve("deny");
+      }, timeoutMs);
+
+      this.pendingPermissions.set(requestId, {
+        requestId,
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        resolve,
+        timer,
+      });
+    });
+  }
+
+  private async applyModeChange(
+    nextMode: ApprovalMode,
+    sessionId: SessionId,
+  ): Promise<{ ok: boolean; message?: string } | undefined> {
+    if (this.onModeChange) {
+      const res = await this.onModeChange(nextMode);
+      if (res && typeof res === "object" && res.ok === false) {
+        return res;
+      }
+      this.currentMode = nextMode;
+      return res ?? undefined;
+    }
+    if (
+      typeof (this.engine as Partial<AgentEngine>).setApprovalMode === "function"
+    ) {
+      this.engine.setApprovalMode(nextMode, sessionId);
+    }
+    this.currentMode = nextMode;
+    return undefined;
+  }
+
+  private async applyModelChange(
+    nextModelId: string,
+    sessionId: SessionId,
+  ): Promise<{ ok: boolean; message?: string; modelId?: string } | undefined> {
+    if (this.onModelChange) {
+      const res = await this.onModelChange(nextModelId);
+      if (res && typeof res === "object" && res.ok === false) {
+        return res;
+      }
+      this.currentModelId =
+        (res && typeof res === "object" && res.modelId) || nextModelId;
+      return res ?? undefined;
+    }
+    if (typeof (this.engine as Partial<AgentEngine>).setModel === "function") {
+      this.engine.setModel(nextModelId, sessionId);
+      this.currentModelId =
+        typeof (this.engine as Partial<AgentEngine>).getModelId === "function"
+          ? this.engine.getModelId()
+          : nextModelId;
+    } else {
+      this.currentModelId = nextModelId;
+    }
+    return undefined;
   }
 
   /** Resolves once the server shuts down or reaches EOF after draining in-flight requests. */
@@ -573,49 +730,9 @@ export class JsonRpcServer {
             "function"
               ? this.engine.getModelId()
               : undefined),
-          onModeChange: async (nextMode) => {
-            if (this.onModeChange) {
-              const res = await this.onModeChange(nextMode);
-              if (res && typeof res === "object" && res.ok === false) {
-                return res;
-              }
-              this.currentMode = nextMode;
-              return res;
-            }
-            if (
-              typeof (this.engine as Partial<AgentEngine>).setApprovalMode ===
-              "function"
-            ) {
-              this.engine.setApprovalMode(nextMode, sessionId);
-            }
-            this.currentMode = nextMode;
-            return undefined;
-          },
-          onModelChange: async (nextModelId) => {
-            if (this.onModelChange) {
-              const res = await this.onModelChange(nextModelId);
-              if (res && typeof res === "object" && res.ok === false) {
-                return res;
-              }
-              this.currentModelId =
-                (res && typeof res === "object" && res.modelId) || nextModelId;
-              return res;
-            }
-            if (
-              typeof (this.engine as Partial<AgentEngine>).setModel ===
-              "function"
-            ) {
-              this.engine.setModel(nextModelId, sessionId);
-              this.currentModelId =
-                typeof (this.engine as Partial<AgentEngine>).getModelId ===
-                "function"
-                  ? this.engine.getModelId()
-                  : nextModelId;
-            } else {
-              this.currentModelId = nextModelId;
-            }
-            return undefined;
-          },
+          onModeChange: (nextMode) => this.applyModeChange(nextMode, sessionId),
+          onModelChange: (nextModelId) =>
+            this.applyModelChange(nextModelId, sessionId),
           onSessionChange: (newSessionId) => {
             if (sessionId === this.activeSessionId) {
               this.activeSessionId = newSessionId;
@@ -699,6 +816,287 @@ export class JsonRpcServer {
           headEntryId,
           entries,
           shadowHistory,
+        };
+      }
+
+      case "mode/set": {
+        const rawMode = params.mode;
+        if (
+          typeof rawMode !== "string" ||
+          !VALID_APPROVAL_MODES.has(rawMode as ApprovalMode)
+        ) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INVALID_PARAMS,
+            "mode/set requires valid mode ('manual' | 'agent_auto' | 'classifier_auto' | 'full_auto')",
+          );
+        }
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.length > 0
+            ? params.sessionId
+            : this.activeSessionId;
+        const mode = rawMode as ApprovalMode;
+        const res = await this.applyModeChange(mode, sessionId);
+        if (res && res.ok === false) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INTERNAL_ERROR,
+            res.message ?? `Failed to switch approval mode to ${mode}`,
+          );
+        }
+        return { ok: true, sessionId, mode };
+      }
+
+      case "model/set": {
+        const rawModelId = params.modelId;
+        if (typeof rawModelId !== "string" || rawModelId.trim().length === 0) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INVALID_PARAMS,
+            "model/set requires a non-empty string 'modelId'",
+          );
+        }
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.length > 0
+            ? params.sessionId
+            : this.activeSessionId;
+        const trimmedModelId = rawModelId.trim();
+        const res = await this.applyModelChange(trimmedModelId, sessionId);
+        if (res && res.ok === false) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INTERNAL_ERROR,
+            res.message ?? `Failed to switch model to ${trimmedModelId}`,
+          );
+        }
+        return {
+          ok: true,
+          sessionId,
+          modelId: this.currentModelId ?? trimmedModelId,
+        };
+      }
+
+      case "checkpoint/list": {
+        if (!this.checkpointManager) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INTERNAL_ERROR,
+            "CheckpointManager is not configured",
+          );
+        }
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.length > 0
+            ? params.sessionId
+            : this.activeSessionId;
+        const checkpoints = this.checkpointManager.listCheckpoints(sessionId);
+        return { ok: true, sessionId, checkpoints };
+      }
+
+      case "checkpoint/rewind": {
+        if (!this.checkpointManager) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INTERNAL_ERROR,
+            "CheckpointManager is not configured",
+          );
+        }
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.length > 0
+            ? params.sessionId
+            : this.activeSessionId;
+        const checkpointId =
+          typeof params.checkpointId === "string"
+            ? params.checkpointId
+            : typeof params.targetCheckpointId === "string"
+              ? params.targetCheckpointId
+              : "";
+        if (!checkpointId) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INVALID_PARAMS,
+            "checkpoint/rewind requires non-empty 'checkpointId'",
+          );
+        }
+        const rawScope = params.scope;
+        const scope: RewindScope =
+          rawScope === undefined ? "both" : (rawScope as RewindScope);
+        if (!VALID_REWIND_SCOPES.has(scope)) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INVALID_PARAMS,
+            "checkpoint/rewind scope must be 'both', 'conversation', or 'workspace'",
+          );
+        }
+        return this.checkpointManager.rewind(sessionId, checkpointId, scope);
+      }
+
+      case "permission/resolve": {
+        const requestId =
+          typeof params.requestId === "string" ? params.requestId : "";
+        const decision = params.decision;
+        const reason =
+          typeof params.reason === "string" ? params.reason : undefined;
+        if (
+          !requestId ||
+          typeof decision !== "string" ||
+          !VALID_PERMISSION_DECISIONS.has(decision as PermissionDecision) ||
+          (params.reason !== undefined && typeof params.reason !== "string")
+        ) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INVALID_PARAMS,
+            "permission/resolve requires string 'requestId', decision ('allow' | 'ask' | 'deny'), and optional string 'reason'",
+          );
+        }
+
+        const typedDecision = decision as PermissionDecision;
+        const pendingPerm = this.pendingPermissions.get(requestId);
+        if (pendingPerm) {
+          clearTimeout(pendingPerm.timer);
+          this.pendingPermissions.delete(requestId);
+          this.eventBus.emit({
+            type: "permission.resolved",
+            sessionId: pendingPerm.sessionId,
+            turnId: pendingPerm.turnId,
+            requestId,
+            decision: typedDecision,
+            timestamp: Date.now(),
+          });
+          pendingPerm.resolve(typedDecision);
+          return {
+            ok: true,
+            resolved: true,
+            requestId,
+            decision: typedDecision,
+            ...(reason !== undefined ? { reason } : {}),
+          };
+        }
+
+        if (this.onPermissionResolve) {
+          const cbResult = await this.onPermissionResolve({
+            requestId,
+            decision: typedDecision,
+            ...(reason !== undefined ? { reason } : {}),
+          });
+          const resolved = cbResult !== false;
+          return {
+            ok: resolved,
+            resolved,
+            requestId,
+            decision: typedDecision,
+            ...(reason !== undefined ? { reason } : {}),
+          };
+        }
+
+        return {
+          ok: false,
+          resolved: false,
+          requestId,
+          decision: typedDecision,
+          ...(reason !== undefined ? { reason } : {}),
+        };
+      }
+
+      case "marketplace/install": {
+        if (!this.marketplaceManager) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INTERNAL_ERROR,
+            "MarketplaceManager is not configured",
+          );
+        }
+        const id =
+          typeof params.id === "string"
+            ? params.id.trim()
+            : typeof params.pluginId === "string"
+              ? params.pluginId.trim()
+              : "";
+        if (!id) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INVALID_PARAMS,
+            "marketplace/install requires non-empty string 'id'",
+          );
+        }
+        let scope: "managed" | "user" | "project" | "local" | undefined;
+        if (params.scope !== undefined) {
+          if (
+            typeof params.scope !== "string" ||
+            !VALID_PLUGIN_SCOPES.has(params.scope)
+          ) {
+            throw new RpcMethodError(
+              JSON_RPC_ERRORS.INVALID_PARAMS,
+              "marketplace/install scope must be 'user', 'project', 'local', or 'managed'",
+            );
+          }
+          scope = params.scope as "managed" | "user" | "project" | "local";
+        }
+        const projectPath =
+          typeof params.projectPath === "string" &&
+          params.projectPath.length > 0
+            ? params.projectPath
+            : this.workspaceDir;
+
+        const report = await this.marketplaceManager.installPlugin(id, {
+          ...(scope ? { scope } : {}),
+          projectPath,
+        });
+        this.eventBus.emit({
+          type: "registry.updated",
+          sessionId: "global",
+          action: "install",
+          targetId: id,
+          timestamp: Date.now(),
+        });
+        return {
+          ok: true,
+          id,
+          scope: scope ?? "user",
+          report,
+        };
+      }
+
+      case "diff/resolve": {
+        const sessionId =
+          params.sessionId === undefined
+            ? this.activeSessionId
+            : typeof params.sessionId === "string" &&
+                params.sessionId.length > 0
+              ? params.sessionId
+              : "";
+        const path = typeof params.path === "string" ? params.path : "";
+        const hunkId = typeof params.hunkId === "string" ? params.hunkId : "";
+        const resolution = params.resolution;
+        const comment =
+          typeof params.comment === "string" ? params.comment : undefined;
+
+        if (
+          !sessionId ||
+          !path ||
+          !hunkId ||
+          (resolution !== "accepted" && resolution !== "rejected") ||
+          (params.comment !== undefined && typeof params.comment !== "string")
+        ) {
+          throw new RpcMethodError(
+            JSON_RPC_ERRORS.INVALID_PARAMS,
+            "diff/resolve requires sessionId, path, hunkId, and resolution ('accepted' | 'rejected')",
+          );
+        }
+
+        this.eventBus.emit({
+          type: "diff.hunk_resolved",
+          sessionId,
+          path,
+          hunkId,
+          resolution,
+          ...(comment !== undefined ? { comment } : {}),
+          timestamp: Date.now(),
+        });
+
+        await this.onDiffResolve?.({
+          sessionId,
+          path,
+          hunkId,
+          resolution,
+          ...(comment !== undefined ? { comment } : {}),
+        });
+
+        return {
+          ok: true,
+          sessionId,
+          path,
+          hunkId,
+          resolution,
+          ...(comment !== undefined ? { comment } : {}),
         };
       }
 

@@ -18,6 +18,7 @@ import {
 } from "@harness/core";
 import {
   AgentRegistry,
+  AppBridgeHost,
   MarketplaceManager,
   MarketplaceNameSchema,
   MarketplaceSourceSchema,
@@ -109,6 +110,7 @@ export interface GatewayServerOptions {
   marketplaceManager?: MarketplaceManager;
   agentRegistry?: AgentRegistry;
   tokenVault?: TokenVault;
+  appBridgeHost?: AppBridgeHost;
   /** Default fail-closed timeout (ms) for interactive permission prompts. Defaults to 60000ms. */
   permissionTimeoutMs?: number;
   /** Optional custom turn handler used when `agentEngine` is not provided. */
@@ -233,6 +235,7 @@ export class GatewayServer implements GatewayHandle {
   private readonly marketplaceMgr?: MarketplaceManager;
   private readonly agentReg?: AgentRegistry;
   private readonly tokenVaultInstance?: TokenVault;
+  private readonly appBridgeHostInstance?: AppBridgeHost;
   private readonly permissionTimeoutMs: number;
   private readonly onTurn?: (
     request: GatewayTurnRequest,
@@ -271,6 +274,7 @@ export class GatewayServer implements GatewayHandle {
     this.marketplaceMgr = options.marketplaceManager;
     this.agentReg = options.agentRegistry;
     this.tokenVaultInstance = options.tokenVault;
+    this.appBridgeHostInstance = options.appBridgeHost;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
     this.onTurn = options.onTurn;
@@ -309,6 +313,10 @@ export class GatewayServer implements GatewayHandle {
 
   get tokenVault(): TokenVault | undefined {
     return this.tokenVaultInstance;
+  }
+
+  get appBridgeHost(): AppBridgeHost | undefined {
+    return this.appBridgeHostInstance;
   }
 
   /** Active bound port (available after `start()`). */
@@ -1935,6 +1943,80 @@ export class GatewayServer implements GatewayHandle {
           type: "checkpoint.rewind.result",
           ok: result.ok,
           result,
+        });
+        return;
+      }
+
+      case "diff.hunk_resolve": {
+        const sessionId =
+          typeof frame.sessionId === "string" && frame.sessionId.length > 0
+            ? frame.sessionId
+            : ws.data.sessionId;
+        const path = typeof frame.path === "string" ? frame.path : "";
+        const hunkId = typeof frame.hunkId === "string" ? frame.hunkId : "";
+        const resolution = frame.resolution;
+        const comment =
+          typeof frame.comment === "string" ? frame.comment : undefined;
+        if (
+          !sessionId ||
+          !path ||
+          !hunkId ||
+          (resolution !== "accepted" && resolution !== "rejected") ||
+          (frame.comment !== undefined && typeof frame.comment !== "string")
+        ) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message:
+              "diff.hunk_resolve requires sessionId, path, hunkId, and resolution ('accepted' | 'rejected')",
+          });
+          return;
+        }
+        this.eventBus.emit({
+          type: "diff.hunk_resolved",
+          sessionId,
+          path,
+          hunkId,
+          resolution,
+          ...(comment !== undefined ? { comment } : {}),
+          timestamp: Date.now(),
+        });
+        this.safeWsSend(ws, {
+          type: "diff.hunk_resolved.ack",
+          ok: true,
+          sessionId,
+          path,
+          hunkId,
+          resolution,
+          ...(comment !== undefined ? { comment } : {}),
+        });
+        return;
+      }
+
+      case "canvas.rpc": {
+        if (!this.appBridgeHostInstance) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "AppBridgeHost is not configured",
+          });
+          return;
+        }
+        const canvasId =
+          typeof frame.canvasId === "string" ? frame.canvasId : "";
+        if (!canvasId || !("frame" in frame)) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "canvas.rpc requires canvasId and frame",
+          });
+          return;
+        }
+        const response = await this.appBridgeHostInstance.handleMessage(
+          canvasId,
+          frame.frame,
+        );
+        this.safeWsSend(ws, {
+          type: "canvas.rpc_result",
+          canvasId,
+          response,
         });
         return;
       }

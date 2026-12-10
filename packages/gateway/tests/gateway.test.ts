@@ -12,6 +12,7 @@ import {
 } from "@harness/core";
 import {
   AgentRegistry,
+  AppBridgeHost,
   MarketplaceManager,
   TokenVault,
 } from "@harness/extensibility";
@@ -1212,5 +1213,107 @@ Audit everything carefully.
     expect((sseEvents[2]?.data as { action: string; targetId: string }).action).toBe(
       "remove",
     );
+  });
+
+  test("WebSocket /ws handles diff.hunk_resolve and forwards canvas.rpc to AppBridgeHost", async () => {
+    const eventBus = new EventBus();
+    const toolInvocations: Array<{ serverName: string; toolName: string; args: Record<string, unknown> }> = [];
+    const appBridgeHost = new AppBridgeHost({
+      invokeServerTool: async (serverName, toolName, args) => {
+        toolInvocations.push({ serverName, toolName, args });
+        return { content: [{ type: "text", text: `ok:${toolName}` }] };
+      },
+      evaluateApproval: () => ({ decision: "allow" }),
+    });
+    appBridgeHost.mountCanvas({
+      canvasId: "canvas-ws-1",
+      serverName: "chart-srv",
+      sessionId: "sess-ws-parity",
+      entrypoint: "aux_pane",
+      resourceUri: "ui://chart-srv/view",
+    });
+
+    const gateway = new GatewayServer({
+      port: 0,
+      eventBus,
+      appBridgeHost,
+    });
+    servers.push(gateway);
+    const { url } = await gateway.start();
+
+    const receivedEvents: HarnessEvent[] = [];
+    const unsub = eventBus.subscribe({ type: "*" }, (ev) => {
+      receivedEvents.push(ev);
+    });
+
+    const wsUrl = url.replace("http://", "ws://") + "/ws?sessionId=sess-ws-parity";
+    const ws = new WebSocket(wsUrl);
+    const frames: Array<Record<string, unknown>> = [];
+
+    await new Promise<void>((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = (err) => reject(err);
+    });
+    ws.onmessage = (msg) => {
+      frames.push(JSON.parse(String(msg.data)) as Record<string, unknown>);
+    };
+
+    try {
+      // 1. Send diff.hunk_resolve over /ws
+      ws.send(
+        JSON.stringify({
+          type: "diff.hunk_resolve",
+          sessionId: "sess-ws-parity",
+          path: "src/index.ts",
+          hunkId: "hunk-0",
+          resolution: "accepted",
+          comment: "Ship it",
+        }),
+      );
+
+      await Bun.sleep(50);
+      const diffEvent = receivedEvents.find((e) => e.type === "diff.hunk_resolved");
+      expect(diffEvent).toBeDefined();
+      if (diffEvent?.type === "diff.hunk_resolved") {
+        expect(diffEvent.path).toBe("src/index.ts");
+        expect(diffEvent.hunkId).toBe("hunk-0");
+        expect(diffEvent.resolution).toBe("accepted");
+        expect(diffEvent.comment).toBe("Ship it");
+      }
+
+      // 2. Send canvas.rpc over /ws and expect canvas.rpc_result
+      ws.send(
+        JSON.stringify({
+          type: "canvas.rpc",
+          canvasId: "canvas-ws-1",
+          frame: {
+            jsonrpc: "2.0",
+            id: 42,
+            method: "tools/call",
+            params: { name: "refresh_chart", arguments: { range: "7d" } },
+          },
+        }),
+      );
+
+      await Bun.sleep(60);
+      const rpcResult = frames.find((f) => f.type === "canvas.rpc_result");
+      expect(rpcResult).toBeDefined();
+      expect(rpcResult?.canvasId).toBe("canvas-ws-1");
+      expect(rpcResult?.response).toEqual({
+        jsonrpc: "2.0",
+        id: 42,
+        result: { content: [{ type: "text", text: "ok:refresh_chart" }] },
+      });
+      expect(toolInvocations).toEqual([
+        {
+          serverName: "chart-srv",
+          toolName: "refresh_chart",
+          args: { range: "7d" },
+        },
+      ]);
+    } finally {
+      unsub();
+      ws.close();
+    }
   });
 });

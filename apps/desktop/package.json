@@ -1,0 +1,27 @@
+{
+  "name": "@harness/desktop",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bunx --bun vite --port 1420",
+    "build": "bunx --bun vite build",
+    "typecheck": "bunx --bun tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@pierre/diffs": "^1.7.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@harness/core": "workspace:*",
+    "@harness/extensibility": "workspace:*",
+    "@harness/gateway": "workspace:*",
+    "@harness/storage": "workspace:*",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "vite": "^8.4.2"
+  }
+}

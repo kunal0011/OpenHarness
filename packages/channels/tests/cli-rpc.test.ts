@@ -1829,4 +1829,291 @@ describe("CLI & Headless JSON-RPC", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("JsonRpcServer parity: mode/set, model/set, checkpoint/list, checkpoint/rewind, permission/resolve, marketplace/install, diff/resolve", async () => {
+    const dir = createTempDir("harness-rpc-parity-");
+    const workspace = join(dir, "ws");
+    const stateDir = join(dir, "state");
+    const mktDir = join(dir, "mkt");
+    const pluginDir = join(mktDir, "plugins", "demo");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(join(pluginDir, ".harness-plugin"), { recursive: true });
+
+    writeFileSync(join(workspace, "file.txt"), "v1\n", "utf8");
+    writeFileSync(
+      join(mktDir, "marketplace.json"),
+      JSON.stringify({
+        name: "acme",
+        plugins: [
+          {
+            name: "demo",
+            source: "./plugins/demo",
+            description: "Demo plugin",
+            version: "1.0.0",
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(pluginDir, ".harness-plugin", "plugin.json"),
+      JSON.stringify({
+        name: "demo",
+        version: "1.0.0",
+        description: "Demo plugin",
+      }),
+    );
+
+    const store = new SqliteStore(join(stateDir, "state.db"));
+    const tree = new JsonlTree(join(stateDir, "sess-parity.jsonl"));
+    const shadowGit = new ShadowGit({
+      baseSnapshotsDir: join(stateDir, "snapshots"),
+      workspaceDir: workspace,
+    });
+    const eventBus = new EventBus();
+    const laneScheduler = new LaneScheduler({ eventBus });
+    const checkpointManager = new CheckpointManager({
+      store,
+      tree,
+      shadowGit,
+      eventBus,
+      workspaceDir: workspace,
+    });
+    const { MarketplaceManager } = await import("../../extensibility/src/index");
+    const marketplaceManager = new MarketplaceManager({
+      stateDir,
+      workspaceDir: workspace,
+    });
+    await marketplaceManager.addMarketplace(
+      "acme",
+      { source: "directory", path: mktDir },
+      "user",
+    );
+
+    const observedEvents: Array<{ type: string; [key: string]: unknown }> = [];
+    const unsub = eventBus.subscribe("*", (ev) => {
+      observedEvents.push(ev as unknown as { type: string; [key: string]: unknown });
+    });
+
+    const modeHistory: string[] = [];
+    const modelHistory: string[] = [];
+    const diffResolves: Array<Record<string, unknown>> = [];
+    const permResolves: Array<Record<string, unknown>> = [];
+
+    let step = 0;
+    const model = new MockLanguageModelV3({
+      doStream: async () => {
+        step += 1;
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: `t-${step}` },
+            { type: "text-delta", id: `t-${step}`, delta: `reply-${step}` },
+            { type: "text-end", id: `t-${step}` },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(10, 4),
+            },
+          ]),
+        };
+      },
+    });
+
+    const registry = new ToolRegistry();
+    const engine = new AgentEngine({
+      model,
+      eventBus,
+      laneScheduler,
+      store,
+      tree,
+      toolRegistry: registry,
+      workspaceDir: workspace,
+    });
+
+    const input = new PassThrough();
+    const output = new MemoryWritable();
+
+    const server = new JsonRpcServer({
+      engine,
+      eventBus,
+      laneScheduler,
+      shadowGit,
+      checkpointManager,
+      marketplaceManager,
+      store,
+      tree,
+      workspaceDir: workspace,
+      defaultSessionId: "sess-parity",
+      onModeChange: (mode) => {
+        modeHistory.push(mode);
+        engine.setApprovalMode(mode, "sess-parity");
+      },
+      onModelChange: (modelId) => {
+        modelHistory.push(modelId);
+        engine.setModel(modelId, "sess-parity");
+      },
+      onDiffResolve: (payload) => {
+        diffResolves.push(payload);
+      },
+      onPermissionResolve: (payload) => {
+        permResolves.push(payload);
+        return true;
+      },
+      input,
+      output,
+    });
+
+    try {
+      server.start();
+
+      // Create two turns to generate checkpoints
+      const sendRpc = async (id: number, method: string, params: Record<string, unknown>) => {
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        await waitFor(() =>
+          output.getLines().some((l) => {
+            const parsed = JSON.parse(l) as { id?: number };
+            return parsed.id === id;
+          }),
+        );
+        const line = output
+          .getLines()
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .find((m) => m.id === id);
+        return line as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+      };
+
+      const baseCommit = await ensureBaselineSnapshot(shadowGit, workspace);
+      await sendRpc(101, "turn.run", { sessionId: "sess-parity", input: "turn one" });
+      writeFileSync(join(workspace, "file.txt"), "v2\n", "utf8");
+      const post2 = await capturePostTurnSnapshot(shadowGit, workspace, "manual-2");
+      const cp1 = checkpointManager.listCheckpoints("sess-parity")[0];
+      expect(cp1).toBeDefined();
+      expect(baseCommit).toBeTruthy();
+      expect(post2).toBeTruthy();
+
+      const turn2 = await sendRpc(102, "turn.run", { sessionId: "sess-parity", input: "turn two" });
+      expect(turn2.result).toBeDefined();
+
+      // 1. mode/set
+      const modeRes = await sendRpc(103, "mode/set", {
+        sessionId: "sess-parity",
+        mode: "agent_auto",
+      });
+      expect(modeRes.error).toBeUndefined();
+      expect(modeRes.result?.mode).toBe("agent_auto");
+      expect(modeHistory).toContain("agent_auto");
+      expect(engine.getApprovalMode()).toBe("agent_auto");
+
+      // 2. model/set
+      const modelRes = await sendRpc(104, "model/set", {
+        sessionId: "sess-parity",
+        modelId: "claude-sonnet-4-6",
+      });
+      expect(modelRes.error).toBeUndefined();
+      expect(modelRes.result?.modelId).toBe("claude-sonnet-4-6");
+      expect(modelHistory).toContain("claude-sonnet-4-6");
+      expect(engine.getModelId()).toBe("anthropic/claude-sonnet-4-6");
+
+      // 3. checkpoint/list
+      const cpListRes = await sendRpc(105, "checkpoint/list", {
+        sessionId: "sess-parity",
+      });
+      expect(cpListRes.error).toBeUndefined();
+      const checkpoints = cpListRes.result?.checkpoints as Array<{ id: string }>;
+      expect(checkpoints.length).toBeGreaterThanOrEqual(2);
+
+      // 4. checkpoint/rewind
+      const targetCpId = checkpoints[0]!.id;
+      const rewindRes = await sendRpc(106, "checkpoint/rewind", {
+        sessionId: "sess-parity",
+        checkpointId: targetCpId,
+        scope: "both",
+      });
+      expect(rewindRes.error).toBeUndefined();
+      expect(rewindRes.result?.ok).toBe(true);
+      expect(rewindRes.result?.targetCheckpointId).toBe(targetCpId);
+
+      // 5. permission/resolve (via built-in requestPermission AND onPermissionResolve)
+      const permPromise = server.requestPermission({
+        requestId: "req-rpc-1",
+        sessionId: "sess-parity",
+        turnId: "turn-rpc-1",
+        toolName: "bash",
+        args: { command: "ls" },
+        timeoutMs: 2000,
+      });
+      const permRes = await sendRpc(107, "permission/resolve", {
+        requestId: "req-rpc-1",
+        decision: "allow",
+        reason: "User approved in UI",
+      });
+      expect(permRes.error).toBeUndefined();
+      expect(permRes.result?.ok).toBe(true);
+      expect(await permPromise).toBe("allow");
+
+      const extPermRes = await sendRpc(108, "permission/resolve", {
+        requestId: "req-external-1",
+        decision: "deny",
+        reason: "Blocked",
+      });
+      expect(extPermRes.error).toBeUndefined();
+      expect(extPermRes.result?.ok).toBe(true);
+      expect(permResolves).toEqual([
+        { requestId: "req-external-1", decision: "deny", reason: "Blocked" },
+      ]);
+
+      // 6. marketplace/install
+      const installRes = await sendRpc(109, "marketplace/install", {
+        id: "demo@acme",
+        scope: "project",
+        projectPath: workspace,
+      });
+      expect(installRes.error).toBeUndefined();
+      expect(installRes.result?.ok).toBe(true);
+      const installed = await marketplaceManager.listInstalled({
+        scope: "project",
+        projectPath: workspace,
+      });
+      expect(installed.some((p) => p.pluginId === "demo@acme")).toBe(true);
+
+      // 7. diff/resolve
+      const diffRes = await sendRpc(110, "diff/resolve", {
+        sessionId: "sess-parity",
+        path: "file.txt",
+        hunkId: "hunk-1",
+        resolution: "accepted",
+        comment: "LGTM",
+      });
+      expect(diffRes.error).toBeUndefined();
+      expect(diffRes.result?.ok).toBe(true);
+      expect(diffResolves).toEqual([
+        {
+          sessionId: "sess-parity",
+          path: "file.txt",
+          hunkId: "hunk-1",
+          resolution: "accepted",
+          comment: "LGTM",
+        },
+      ]);
+      expect(
+        observedEvents.some(
+          (ev) =>
+            ev.type === "diff.hunk_resolved" &&
+            ev.path === "file.txt" &&
+            ev.hunkId === "hunk-1" &&
+            ev.resolution === "accepted" &&
+            ev.comment === "LGTM",
+        ),
+      ).toBe(true);
+
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 111, method: "shutdown" })}\n`);
+      await server.waitUntilClosed();
+    } finally {
+      unsub();
+      laneScheduler.dispose();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -203,8 +203,12 @@ pub fn parse_deep_link(uri: &str) -> Result<DeepLinkIntent, String> {
     match route {
         "install" => {
             let kind = get_param(&params, "kind")
+                .or_else(|| get_param(&params, "type"))
                 .ok_or_else(|| "missing required 'kind' parameter".to_string())?;
-            if !matches!(kind, "plugin" | "agent" | "skill" | "mcp" | "bundle") {
+            if !matches!(
+                kind,
+                "plugin" | "agent" | "skill" | "mcp" | "bundle" | "marketplace"
+            ) {
                 return Err(format!("invalid install kind '{kind}'"));
             }
 
@@ -293,7 +297,7 @@ mod tests {
             }
         );
 
-        for kind in ["plugin", "agent", "skill", "mcp", "bundle"] {
+        for kind in ["plugin", "agent", "skill", "mcp", "bundle", "marketplace"] {
             let uri = format!("harness://install?kind={kind}&id=my_item-1.0/sub");
             let parsed = parse_deep_link(&uri).expect("valid kind");
             assert_eq!(
@@ -306,6 +310,20 @@ mod tests {
                 }
             );
         }
+
+        let aliased = parse_deep_link(
+            "harness://install?type=plugin&id=formatter%40acme&scope=user",
+        )
+        .expect("type= alias should match kind=");
+        assert_eq!(
+            aliased,
+            DeepLinkIntent::Install {
+                kind: "plugin".to_string(),
+                id: "formatter@acme".to_string(),
+                source: None,
+                scope: Some("user".to_string()),
+            }
+        );
 
         for scope in ["user", "project", "local"] {
             let uri = format!("harness://install?kind=skill&id=lint&scope={scope}");
