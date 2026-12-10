@@ -2,9 +2,11 @@ export {
   GatewayServer,
   DEFAULT_GATEWAY_HOST,
   DEFAULT_GATEWAY_PORT,
+  type GatewayServerConfig,
   type GatewayServerOptions,
   type GatewayTurnRequest,
   type PermissionPromptRequest,
+  type SubagentOrchestratorLike,
 } from "./server";
 
 export type {

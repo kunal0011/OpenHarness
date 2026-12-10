@@ -4,15 +4,20 @@ import {
   EventBus,
   LaneScheduler,
   type AgentEngine,
+  type ApprovalMode,
   type ChannelSource,
   type HarnessEvent,
+  type ModelRegistry,
   type PermissionDecision,
   type QueueMode,
+  type RewindScope,
   type SessionId,
   type TurnId,
   type Unsubscribe,
 } from "@harness/core";
+import type { ApprovalPolicyEngine } from "@harness/sandbox";
 import type {
+  CheckpointManager,
   CreateSessionInput,
   PairingStatus,
   SessionRecord,
@@ -54,6 +59,12 @@ export interface PermissionPromptRequest {
   timeoutMs?: number;
 }
 
+/** Structural interface matching `@harness/orchestration` `SubagentOrchestrator`. */
+export interface SubagentOrchestratorLike {
+  listTasks?(parentSessionId?: SessionId): unknown[];
+  cancel?(taskId: string, reason?: string): boolean;
+}
+
 /** Configuration options for {@link GatewayServer}. */
 export interface GatewayServerOptions {
   /** Bind address. Defaults to `"127.0.0.1"` (loopback-only, fail-closed). */
@@ -62,10 +73,21 @@ export interface GatewayServerOptions {
   port?: number;
   eventBus?: EventBus;
   laneScheduler?: LaneScheduler;
-  agentEngine?: Pick<AgentEngine, "runTurn">;
+  agentEngine?: Pick<AgentEngine, "runTurn"> &
+    Partial<
+      Pick<
+        AgentEngine,
+        "setApprovalMode" | "getApprovalMode" | "setModel" | "getModelId"
+      >
+    >;
   store?: SqliteStore;
   pairing?: PairingManager;
   cron?: CronScheduler;
+  cronScheduler?: CronScheduler;
+  approvalPolicy?: ApprovalPolicyEngine;
+  checkpointManager?: CheckpointManager;
+  modelRegistry?: ModelRegistry;
+  orchestrator?: SubagentOrchestratorLike;
   /** Default fail-closed timeout (ms) for interactive permission prompts. Defaults to 60000ms. */
   permissionTimeoutMs?: number;
   /** Optional custom turn handler used when `agentEngine` is not provided. */
@@ -77,6 +99,9 @@ export interface GatewayServerOptions {
     headers: Record<string, string>,
   ) => unknown | Promise<unknown>;
 }
+
+/** Alias for {@link GatewayServerOptions}. */
+export type GatewayServerConfig = GatewayServerOptions;
 
 /** Per-connection metadata attached to Bun WebSocket clients. */
 interface WsClientData {
@@ -106,6 +131,19 @@ function isValidQueueMode(value: unknown): value is QueueMode {
   return value === "steer" || value === "followUp" || value === "collect";
 }
 
+function isValidApprovalMode(value: unknown): value is ApprovalMode {
+  return (
+    value === "manual" ||
+    value === "agent_auto" ||
+    value === "classifier_auto" ||
+    value === "full_auto"
+  );
+}
+
+function isValidRewindScope(value: unknown): value is RewindScope {
+  return value === "both" || value === "conversation" || value === "workspace";
+}
+
 function extractDispatchText(result: unknown): string | undefined {
   if (typeof result === "string" && result.length > 0) {
     return result;
@@ -133,9 +171,13 @@ export class GatewayServer implements GatewayHandle {
   readonly pairing: PairingManager;
   readonly app: Hono;
 
-  private readonly agentEngine?: Pick<AgentEngine, "runTurn">;
+  private readonly agentEngine?: GatewayServerOptions["agentEngine"];
   private readonly store?: SqliteStore;
   private readonly cron?: CronScheduler;
+  private readonly approvalPolicyEngine?: ApprovalPolicyEngine;
+  private readonly checkpointMgr?: CheckpointManager;
+  private readonly modelReg?: ModelRegistry;
+  private readonly orchestratorInstance?: SubagentOrchestratorLike;
   private readonly permissionTimeoutMs: number;
   private readonly onTurn?: (
     request: GatewayTurnRequest,
@@ -166,13 +208,37 @@ export class GatewayServer implements GatewayHandle {
     this.store = options.store;
     this.pairing =
       options.pairing ?? new PairingManager({ store: options.store });
-    this.cron = options.cron;
+    this.cron = options.cronScheduler ?? options.cron;
+    this.approvalPolicyEngine = options.approvalPolicy;
+    this.checkpointMgr = options.checkpointManager;
+    this.modelReg = options.modelRegistry;
+    this.orchestratorInstance = options.orchestrator;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
     this.onTurn = options.onTurn;
     this.onWebhook = options.onWebhook;
 
     this.app = this.buildApp();
+  }
+
+  get approvalPolicy(): ApprovalPolicyEngine | undefined {
+    return this.approvalPolicyEngine;
+  }
+
+  get checkpointManager(): CheckpointManager | undefined {
+    return this.checkpointMgr;
+  }
+
+  get modelRegistry(): ModelRegistry | undefined {
+    return this.modelReg;
+  }
+
+  get cronScheduler(): CronScheduler | undefined {
+    return this.cron;
+  }
+
+  get orchestrator(): SubagentOrchestratorLike | undefined {
+    return this.orchestratorInstance;
   }
 
   /** Active bound port (available after `start()`). */
@@ -534,6 +600,70 @@ export class GatewayServer implements GatewayHandle {
     );
   }
 
+  /** Switches approval mode across `ApprovalPolicyEngine` and `AgentEngine`. */
+  setApprovalMode(
+    mode: ApprovalMode,
+    sessionId?: SessionId,
+    reason?: string,
+  ): ApprovalMode {
+    if (!isValidApprovalMode(mode)) {
+      throw new Error(
+        `Invalid approval mode "${String(mode)}". Expected one of: manual, agent_auto, classifier_auto, full_auto`,
+      );
+    }
+    const previousMode =
+      this.approvalPolicyEngine?.getMode() ??
+      this.agentEngine?.getApprovalMode?.() ??
+      "manual";
+    const engineHasSetter =
+      typeof this.agentEngine?.setApprovalMode === "function";
+
+    if (this.approvalPolicyEngine) {
+      this.approvalPolicyEngine.setMode(
+        mode,
+        engineHasSetter ? undefined : sessionId,
+        reason,
+      );
+    }
+    if (engineHasSetter) {
+      this.agentEngine!.setApprovalMode!(mode, sessionId);
+    } else if (!this.approvalPolicyEngine && mode !== previousMode) {
+      this.eventBus.emit({
+        type: "mode.changed",
+        sessionId: sessionId ?? "default",
+        mode,
+        previousMode,
+        reason,
+        timestamp: Date.now(),
+      });
+    }
+    return mode;
+  }
+
+  /** Switches active language model via `ModelRegistry` and/or `AgentEngine`. */
+  setModel(modelId: string, sessionId?: SessionId): { modelId: string } {
+    const trimmed = modelId.trim();
+    if (!trimmed) {
+      throw new Error("modelId must be a non-empty string");
+    }
+    const resolved = this.modelReg?.resolve(trimmed);
+    const effectiveModelId = resolved ? resolved.modelId : trimmed;
+
+    if (typeof this.agentEngine?.setModel === "function") {
+      this.agentEngine.setModel(effectiveModelId, sessionId);
+    } else {
+      this.eventBus.emit({
+        type: "model.changed",
+        sessionId: sessionId ?? "default",
+        modelId: effectiveModelId,
+        effort: resolved?.effort,
+        timestamp: Date.now(),
+      });
+    }
+
+    return { modelId: effectiveModelId };
+  }
+
   private async startAdapter(adapter: ChannelAdapter): Promise<void> {
     const maybeUnsub = adapter.onInboundMessage(async (msg) => {
       const fallbackSessionId =
@@ -881,6 +1011,138 @@ export class GatewayServer implements GatewayHandle {
       return c.json({ ok: revoked });
     });
 
+    app.get("/api/mode", (c) => {
+      return c.json({
+        ok: true,
+        mode:
+          this.approvalPolicyEngine?.getMode() ??
+          this.agentEngine?.getApprovalMode?.() ??
+          "manual",
+        sandboxActive: this.approvalPolicyEngine?.isSandboxActive() ?? false,
+      });
+    });
+
+    app.post("/api/mode", async (c) => {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      if (!isValidApprovalMode(body.mode)) {
+        return c.json(
+          {
+            ok: false,
+            error:
+              "Field 'mode' must be one of: manual, agent_auto, classifier_auto, full_auto",
+          },
+          400,
+        );
+      }
+      const sessionId =
+        typeof body.sessionId === "string" ? body.sessionId : undefined;
+      const reason = typeof body.reason === "string" ? body.reason : undefined;
+      try {
+        const mode = this.setApprovalMode(body.mode, sessionId, reason);
+        return c.json({ ok: true, mode });
+      } catch (err) {
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          400,
+        );
+      }
+    });
+
+    app.get("/api/model", (c) => {
+      return c.json({
+        ok: true,
+        modelId: this.agentEngine?.getModelId?.() ?? null,
+        models: this.modelReg?.listModels() ?? [],
+      });
+    });
+
+    app.post("/api/model", async (c) => {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const modelId = typeof body.modelId === "string" ? body.modelId : "";
+      if (!modelId.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'modelId' must be a non-empty string" },
+          400,
+        );
+      }
+      const sessionId =
+        typeof body.sessionId === "string" ? body.sessionId : undefined;
+      try {
+        const res = this.setModel(modelId, sessionId);
+        return c.json({ ok: true, modelId: res.modelId });
+      } catch (err) {
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          400,
+        );
+      }
+    });
+
+    app.get("/api/sessions/:id/checkpoints", (c) => {
+      if (!this.checkpointMgr) {
+        return c.json(
+          { ok: false, error: "CheckpointManager is not configured" },
+          501,
+        );
+      }
+      const sessionId = c.req.param("id");
+      const checkpoints = this.checkpointMgr.listCheckpoints(sessionId);
+      return c.json({ ok: true, sessionId, checkpoints });
+    });
+
+    app.post("/api/sessions/:id/rewind", async (c) => {
+      if (!this.checkpointMgr) {
+        return c.json(
+          { ok: false, error: "CheckpointManager is not configured" },
+          501,
+        );
+      }
+      const sessionId = c.req.param("id");
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const checkpointId =
+        typeof body.checkpointId === "string"
+          ? body.checkpointId
+          : typeof body.targetCheckpointId === "string"
+            ? body.targetCheckpointId
+            : "";
+      if (!checkpointId) {
+        return c.json(
+          { ok: false, error: "Field 'checkpointId' is required" },
+          400,
+        );
+      }
+      const scope: RewindScope = isValidRewindScope(body.scope)
+        ? body.scope
+        : "both";
+      const result = await this.checkpointMgr.rewind(
+        sessionId,
+        checkpointId,
+        scope,
+      );
+      return c.json({ ok: result.ok, result }, result.ok ? 200 : 404);
+    });
+
     return app;
   }
 
@@ -1011,6 +1273,139 @@ export class GatewayServer implements GatewayHandle {
             message: err instanceof Error ? err.message : String(err),
           });
         }
+        return;
+      }
+
+      case "mode.set": {
+        if (!isValidApprovalMode(frame.mode)) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message:
+              "mode.set requires mode ('manual' | 'agent_auto' | 'classifier_auto' | 'full_auto')",
+          });
+          return;
+        }
+        const sessionId =
+          typeof frame.sessionId === "string"
+            ? frame.sessionId
+            : ws.data.sessionId;
+        const reason =
+          typeof frame.reason === "string" ? frame.reason : undefined;
+        try {
+          const mode = this.setApprovalMode(frame.mode, sessionId, reason);
+          this.safeWsSend(ws, {
+            type: "mode.result",
+            ok: true,
+            mode,
+            sessionId: sessionId ?? null,
+          });
+        } catch (err) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      case "model.set": {
+        const modelId =
+          typeof frame.modelId === "string" ? frame.modelId : "";
+        if (!modelId.trim()) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "model.set requires non-empty string modelId",
+          });
+          return;
+        }
+        const sessionId =
+          typeof frame.sessionId === "string"
+            ? frame.sessionId
+            : ws.data.sessionId;
+        try {
+          const res = this.setModel(modelId, sessionId);
+          this.safeWsSend(ws, {
+            type: "model.result",
+            ok: true,
+            modelId: res.modelId,
+            sessionId: sessionId ?? null,
+          });
+        } catch (err) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
+      case "checkpoint.list": {
+        if (!this.checkpointMgr) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "CheckpointManager is not configured",
+          });
+          return;
+        }
+        const sessionId =
+          typeof frame.sessionId === "string"
+            ? frame.sessionId
+            : ws.data.sessionId;
+        if (!sessionId) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "checkpoint.list requires sessionId",
+          });
+          return;
+        }
+        const checkpoints = this.checkpointMgr.listCheckpoints(sessionId);
+        this.safeWsSend(ws, {
+          type: "checkpoint.list.result",
+          ok: true,
+          sessionId,
+          checkpoints,
+        });
+        return;
+      }
+
+      case "checkpoint.rewind": {
+        if (!this.checkpointMgr) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "CheckpointManager is not configured",
+          });
+          return;
+        }
+        const sessionId =
+          typeof frame.sessionId === "string"
+            ? frame.sessionId
+            : ws.data.sessionId;
+        const checkpointId =
+          typeof frame.checkpointId === "string"
+            ? frame.checkpointId
+            : typeof frame.targetCheckpointId === "string"
+              ? frame.targetCheckpointId
+              : "";
+        if (!sessionId || !checkpointId) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "checkpoint.rewind requires sessionId and checkpointId",
+          });
+          return;
+        }
+        const scope: RewindScope = isValidRewindScope(frame.scope)
+          ? frame.scope
+          : "both";
+        const result = await this.checkpointMgr.rewind(
+          sessionId,
+          checkpointId,
+          scope,
+        );
+        this.safeWsSend(ws, {
+          type: "checkpoint.rewind.result",
+          ok: result.ok,
+          result,
+        });
         return;
       }
 

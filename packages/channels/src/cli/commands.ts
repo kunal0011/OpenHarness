@@ -13,6 +13,7 @@ import {
 } from "@harness/core";
 import type {
   CheckpointRecord,
+  CreateCheckpointInput,
   ForkCheckpointResult,
   RewindResult,
   ShadowGit,
@@ -21,6 +22,7 @@ import type {
 
 /** Structural interface matching `@harness/storage` `CheckpointManager`. */
 export interface CheckpointManagerLike {
+  createCheckpoint?(input: CreateCheckpointInput): Promise<CheckpointRecord>;
   listCheckpoints(sessionId: SessionId): CheckpointRecord[];
   rewind(
     sessionId: SessionId,
@@ -74,9 +76,9 @@ export interface SlashCommandContext {
   onModelChange?: (
     modelId: string,
   ) =>
-    | Promise<void | { ok: boolean; message?: string }>
+    | Promise<void | { ok: boolean; message?: string; modelId?: string }>
     | void
-    | { ok: boolean; message?: string };
+    | { ok: boolean; message?: string; modelId?: string };
 }
 
 /** Structured outcome returned by {@link executeSlashCommand}. */
@@ -270,32 +272,74 @@ function persistCompactionEntry(
 }
 
 /**
- * Ensures an initial baseline ShadowGit snapshot exists before a turn mutates files.
+ * Ensures an initial baseline ShadowGit snapshot exists before a turn mutates files
+ * and returns the current shadow `HEAD` commit hash (or `null` when disabled).
  */
 export async function ensureBaselineSnapshot(
   shadowGit: ShadowGit | undefined,
   workspaceDir: string,
-): Promise<void> {
-  if (!shadowGit) return;
-  await runWithShadowLock(shadowGit, async () => {
+): Promise<string | null> {
+  if (!shadowGit) return null;
+  return runWithShadowLock(shadowGit, async () => {
     const history = await shadowGit.getHistory();
     if (history.commits.length === 0) {
-      await shadowGit.captureSnapshot(workspaceDir, "baseline");
+      const snap = await shadowGit.captureSnapshot(workspaceDir, "baseline");
+      return snap.commitHash;
     }
+    return shadowGit.getHeadCommit(workspaceDir);
   });
 }
 
 /**
- * Captures a post-turn ShadowGit snapshot so `/undo` can restore pre-turn state.
+ * Captures a post-turn ShadowGit snapshot so `/undo` can restore pre-turn state
+ * and returns the captured commit hash (or `null` when disabled).
  */
 export async function capturePostTurnSnapshot(
   shadowGit: ShadowGit | undefined,
   workspaceDir: string,
   turnId: string,
-): Promise<void> {
-  if (!shadowGit) return;
-  await runWithShadowLock(shadowGit, async () => {
-    await shadowGit.captureSnapshot(workspaceDir, `turn:${turnId}`);
+): Promise<string | null> {
+  if (!shadowGit) return null;
+  return runWithShadowLock(shadowGit, async () => {
+    const snap = await shadowGit.captureSnapshot(
+      workspaceDir,
+      `turn:${turnId}`,
+    );
+    return snap.commitHash;
+  });
+}
+
+/**
+ * Records an atomic post-turn checkpoint via {@link CheckpointManagerLike.createCheckpoint}
+ * when both `checkpointManager` and a persisted `headEntryId` are available.
+ */
+export async function recordPostTurnCheckpoint(params: {
+  checkpointManager?: CheckpointManagerLike;
+  store?: SessionStoreLike;
+  sessionId: SessionId;
+  promptPreview: string;
+  preTurnCommitHash?: string | null;
+  postTurnCommitHash?: string | null;
+  workspaceDir?: string;
+}): Promise<CheckpointRecord | null> {
+  const { checkpointManager, store, sessionId } = params;
+  if (!checkpointManager?.createCheckpoint) {
+    return null;
+  }
+  const entryId = store?.getSession(sessionId)?.headEntryId;
+  if (!entryId) {
+    return null;
+  }
+  const trimmed = params.promptPreview.trim();
+  const promptPreview =
+    trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
+  return checkpointManager.createCheckpoint({
+    sessionId,
+    entryId,
+    preTurnCommitHash: params.preTurnCommitHash ?? null,
+    postTurnCommitHash: params.postTurnCommitHash ?? null,
+    workspaceDir: params.workspaceDir,
+    promptPreview,
   });
 }
 
@@ -789,14 +833,16 @@ export async function executeSlashCommand(
             message: res.message ?? `Failed to switch model to ${arg}.`,
           };
         }
+        const resolvedModelId =
+          (res && typeof res === "object" && res.modelId) || arg;
         return {
           handled: true,
           command: "/model",
           ok: true,
-          modelId: arg,
+          modelId: resolvedModelId,
           message:
             (res && typeof res === "object" && res.message) ||
-            `Switched model to ${arg}.`,
+            `Switched model to ${resolvedModelId}.`,
         };
       } catch (err) {
         return {

@@ -1,5 +1,6 @@
 import type {
   AgentEngine,
+  ApprovalMode,
   ChannelSource,
   CompactionBudget,
   CompactionPipeline,
@@ -16,8 +17,10 @@ import {
   capturePostTurnSnapshot,
   ensureBaselineSnapshot,
   executeSlashCommand,
+  recordPostTurnCheckpoint,
   runWithShadowLock,
   type CheckpointManagerLike,
+  type SlashCommandContext,
 } from "../cli/commands";
 
 export type JsonRpcId = string | number | null;
@@ -69,6 +72,10 @@ export interface JsonRpcServerOptions {
   getTree?: (sessionId: SessionId) => TranscriptTreeLike;
   compaction?: CompactionPipeline;
   contextBudget?: CompactionBudget;
+  currentMode?: ApprovalMode;
+  currentModelId?: string;
+  onModeChange?: SlashCommandContext["onModeChange"];
+  onModelChange?: SlashCommandContext["onModelChange"];
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   onShutdown?: () => void;
@@ -96,6 +103,10 @@ export class JsonRpcServer {
   private readonly getTree?: (sessionId: SessionId) => TranscriptTreeLike;
   private readonly compaction?: CompactionPipeline;
   private readonly contextBudget?: CompactionBudget;
+  private currentMode?: ApprovalMode;
+  private currentModelId?: string;
+  private readonly onModeChange?: SlashCommandContext["onModeChange"];
+  private readonly onModelChange?: SlashCommandContext["onModelChange"];
   private readonly input: NodeJS.ReadableStream;
   private readonly output: NodeJS.WritableStream;
   private readonly onShutdown?: () => void;
@@ -124,6 +135,19 @@ export class JsonRpcServer {
     this.getTree = options.getTree;
     this.compaction = options.compaction;
     this.contextBudget = options.contextBudget;
+    this.currentMode =
+      options.currentMode ??
+      (typeof (options.engine as Partial<AgentEngine>).getApprovalMode ===
+      "function"
+        ? options.engine.getApprovalMode()
+        : undefined);
+    this.currentModelId =
+      options.currentModelId ??
+      (typeof (options.engine as Partial<AgentEngine>).getModelId === "function"
+        ? options.engine.getModelId()
+        : undefined);
+    this.onModeChange = options.onModeChange;
+    this.onModelChange = options.onModelChange;
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.onShutdown = options.onShutdown;
@@ -402,7 +426,10 @@ export class JsonRpcServer {
         gates.add(dispatchGate);
 
         try {
-          await ensureBaselineSnapshot(this.shadowGit, workspaceDir);
+          const preTurnCommitHash = await ensureBaselineSnapshot(
+            this.shadowGit,
+            workspaceDir,
+          );
           if (controller.signal.aborted) {
             throw new Error("Turn cancelled");
           }
@@ -418,11 +445,20 @@ export class JsonRpcServer {
           if (controller.signal.aborted) {
             throw new Error("Turn cancelled");
           }
-          await capturePostTurnSnapshot(
+          const postTurnCommitHash = await capturePostTurnSnapshot(
             this.shadowGit,
             workspaceDir,
             result.turnId,
           );
+          await recordPostTurnCheckpoint({
+            checkpointManager: this.checkpointManager,
+            store: this.store,
+            sessionId,
+            promptPreview: input,
+            preTurnCommitHash,
+            postTurnCommitHash,
+            workspaceDir,
+          });
           return result;
         } finally {
           releaseDispatch();
@@ -520,6 +556,61 @@ export class JsonRpcServer {
           compaction: this.compaction,
           eventBus: this.eventBus,
           contextBudget: this.contextBudget,
+          currentMode:
+            this.currentMode ??
+            (typeof (this.engine as Partial<AgentEngine>).getApprovalMode ===
+            "function"
+              ? this.engine.getApprovalMode()
+              : undefined),
+          currentModelId:
+            this.currentModelId ??
+            (typeof (this.engine as Partial<AgentEngine>).getModelId ===
+            "function"
+              ? this.engine.getModelId()
+              : undefined),
+          onModeChange: async (nextMode) => {
+            if (this.onModeChange) {
+              const res = await this.onModeChange(nextMode);
+              if (res && typeof res === "object" && res.ok === false) {
+                return res;
+              }
+              this.currentMode = nextMode;
+              return res;
+            }
+            if (
+              typeof (this.engine as Partial<AgentEngine>).setApprovalMode ===
+              "function"
+            ) {
+              this.engine.setApprovalMode(nextMode, sessionId);
+            }
+            this.currentMode = nextMode;
+            return undefined;
+          },
+          onModelChange: async (nextModelId) => {
+            if (this.onModelChange) {
+              const res = await this.onModelChange(nextModelId);
+              if (res && typeof res === "object" && res.ok === false) {
+                return res;
+              }
+              this.currentModelId =
+                (res && typeof res === "object" && res.modelId) || nextModelId;
+              return res;
+            }
+            if (
+              typeof (this.engine as Partial<AgentEngine>).setModel ===
+              "function"
+            ) {
+              this.engine.setModel(nextModelId, sessionId);
+              this.currentModelId =
+                typeof (this.engine as Partial<AgentEngine>).getModelId ===
+                "function"
+                  ? this.engine.getModelId()
+                  : nextModelId;
+            } else {
+              this.currentModelId = nextModelId;
+            }
+            return undefined;
+          },
           onSessionChange: (newSessionId) => {
             if (sessionId === this.activeSessionId) {
               this.activeSessionId = newSessionId;

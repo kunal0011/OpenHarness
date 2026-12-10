@@ -155,6 +155,7 @@ export interface AgentEngineConfig {
   sessionSpendCapUsd?: number;
   effortLevel?: EffortLevel;
   approvalMode?: ApprovalMode;
+  permissionCeiling?: PermissionDecision;
   fastMode?: FastModeStateMachine;
   eventBus?: EventBus;
   laneScheduler?: LaneScheduler;
@@ -614,6 +615,7 @@ export class AgentEngine {
   private effortLevel: EffortLevel;
   private hasExplicitEffort: boolean;
   private approvalMode: ApprovalMode;
+  private readonly defaultPermissionCeiling: PermissionDecision;
   private readonly fastMode?: FastModeStateMachine;
   private readonly eventBus?: EventBus;
   private readonly laneScheduler?: LaneScheduler;
@@ -639,6 +641,7 @@ export class AgentEngine {
     this.effortLevel = config.effortLevel ?? "medium";
     this.hasExplicitEffort = config.effortLevel !== undefined;
     this.approvalMode = config.approvalMode ?? "manual";
+    this.defaultPermissionCeiling = config.permissionCeiling ?? "ask";
     this.fastMode = config.fastMode;
 
     if (config.model) {
@@ -877,7 +880,8 @@ export class AgentEngine {
     const turnId = options.turnId ?? crypto.randomUUID();
     const channel = options.channel ?? "cli";
     const workspaceDir = options.workspaceDir ?? this.workspaceDir;
-    const permissionCeiling = options.permissionCeiling ?? "ask";
+    const permissionCeiling =
+      options.permissionCeiling ?? this.defaultPermissionCeiling;
     const approvalMode = options.approvalMode ?? this.approvalMode;
     const requestedEffort =
       options.effortLevel ??

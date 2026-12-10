@@ -17,7 +17,9 @@ import {
   capturePostTurnSnapshot,
   ensureBaselineSnapshot,
   executeSlashCommand,
+  recordPostTurnCheckpoint,
   type CheckpointManagerLike,
+  type SlashCommandContext,
 } from "./commands";
 
 export interface ToolActivity {
@@ -69,8 +71,8 @@ export interface AppProps {
   initialPrompt?: string;
   initialMode?: ApprovalMode;
   initialModelId?: string;
-  onModeChange?: (mode: ApprovalMode) => Promise<void> | void;
-  onModelChange?: (modelId: string) => Promise<void> | void;
+  onModeChange?: SlashCommandContext["onModeChange"];
+  onModelChange?: SlashCommandContext["onModelChange"];
   onPermissionResponse?: (
     request: PendingApprovalRequest,
     choice: ApprovalGrantChoice,
@@ -163,7 +165,12 @@ export function App(props: AppProps): React.JSX.Element {
     async (nextMode: ApprovalMode) => {
       try {
         if (onModeChange) {
-          await onModeChange(nextMode);
+          const res = await onModeChange(nextMode);
+          if (res && typeof res === "object" && res.ok === false) {
+            throw new Error(
+              res.message ?? `Failed to switch approval mode to ${nextMode}.`,
+            );
+          }
         } else if (
           typeof (engine as Partial<AgentEngine>).setApprovalMode === "function"
         ) {
@@ -184,13 +191,32 @@ export function App(props: AppProps): React.JSX.Element {
 
   const applyModelChange = useCallback(
     async (nextModelId: string) => {
+      let resolvedId = nextModelId;
+      let outcome:
+        | Awaited<ReturnType<NonNullable<SlashCommandContext["onModelChange"]>>>
+        | undefined;
       if (onModelChange) {
-        await onModelChange(nextModelId);
+        outcome = await onModelChange(nextModelId);
+        if (outcome && typeof outcome === "object") {
+          if (outcome.ok === false) {
+            throw new Error(
+              outcome.message ?? `Failed to switch model to ${nextModelId}.`,
+            );
+          }
+          if (outcome.modelId) {
+            resolvedId = outcome.modelId;
+          }
+        }
       } else if (typeof (engine as Partial<AgentEngine>).setModel === "function") {
         engine.setModel(nextModelId, activeSessionRef.current);
+        resolvedId =
+          typeof (engine as Partial<AgentEngine>).getModelId === "function"
+            ? engine.getModelId()
+            : nextModelId;
       }
-      modelIdRef.current = nextModelId;
-      setModelId(nextModelId);
+      modelIdRef.current = resolvedId;
+      setModelId(resolvedId);
+      return outcome;
     },
     [engine, onModelChange],
   );
@@ -373,7 +399,10 @@ export function App(props: AppProps): React.JSX.Element {
           currentModelId: modelIdRef.current,
           onModeChange: async (nextMode) => {
             if (onModeChange) {
-              await onModeChange(nextMode);
+              const modeRes = await onModeChange(nextMode);
+              if (modeRes && typeof modeRes === "object" && modeRes.ok === false) {
+                return modeRes;
+              }
             } else if (
               typeof (engine as Partial<AgentEngine>).setApprovalMode ===
               "function"
@@ -382,6 +411,7 @@ export function App(props: AppProps): React.JSX.Element {
             }
             modeRef.current = nextMode;
             setMode(nextMode);
+            return undefined;
           },
           onModelChange: applyModelChange,
           onSessionChange: (newSessionId) => {
@@ -440,7 +470,10 @@ export function App(props: AppProps): React.JSX.Element {
         appendItem({ role: "user", text: trimmed });
 
         try {
-          await ensureBaselineSnapshot(shadowGit, workspaceDir);
+          const preTurnCommitHash = await ensureBaselineSnapshot(
+            shadowGit,
+            workspaceDir,
+          );
           if (controller.signal.aborted) {
             resolveDispatch();
             return;
@@ -456,11 +489,20 @@ export function App(props: AppProps): React.JSX.Element {
           if (controller.signal.aborted) {
             return;
           }
-          await capturePostTurnSnapshot(
+          const postTurnCommitHash = await capturePostTurnSnapshot(
             shadowGit,
             workspaceDir,
             turnResult.turnId,
           );
+          await recordPostTurnCheckpoint({
+            checkpointManager,
+            store,
+            sessionId: targetSessionId,
+            promptPreview: trimmed,
+            preTurnCommitHash,
+            postTurnCommitHash,
+            workspaceDir,
+          });
         } catch (err) {
           resolveDispatch();
           // turn.failed event already appends error item when emitted by AgentEngine;
@@ -493,6 +535,7 @@ export function App(props: AppProps): React.JSX.Element {
     [
       appendItem,
       applyModelChange,
+      checkpointManager,
       compaction,
       contextBudget,
       engine,
