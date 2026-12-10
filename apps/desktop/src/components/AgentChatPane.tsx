@@ -39,6 +39,9 @@ export interface AgentChatPaneProps {
   modelId: string;
   availableModels: readonly string[];
   queueMode: "followUp" | "steer";
+  showThinkingTraces?: boolean;
+  showTokenUsage?: boolean;
+  showWelcomePrompts?: boolean;
   statusNote?: string;
   onPromptDraftChange: (value: string) => void;
   onSendPrompt: (overridePrompt?: string) => void;
@@ -188,6 +191,9 @@ export function AgentChatPane({
   modelId,
   availableModels,
   queueMode,
+  showThinkingTraces = true,
+  showTokenUsage = true,
+  showWelcomePrompts = true,
   statusNote,
   onPromptDraftChange,
   onSendPrompt,
@@ -285,19 +291,21 @@ export function AgentChatPane({
               can inspect or rewind at any step.
             </p>
 
-            <div className="starter-grid">
-              {STARTER_PROMPTS.map((item) => (
-                <button
-                  key={item.title}
-                  type="button"
-                  className="starter-card"
-                  onClick={() => onSendPrompt(item.prompt)}
-                >
-                  <div className="starter-title">{item.title}</div>
-                  <div className="starter-desc">{item.description}</div>
-                </button>
-              ))}
-            </div>
+            {showWelcomePrompts && (
+              <div className="starter-grid">
+                {STARTER_PROMPTS.map((item) => (
+                  <button
+                    key={item.title}
+                    type="button"
+                    className="starter-card"
+                    onClick={() => onSendPrompt(item.prompt)}
+                  >
+                    <div className="starter-title">{item.title}</div>
+                    <div className="starter-desc">{item.description}</div>
+                  </button>
+                ))}
+              </div>
+            )}
 
             <div className="welcome-hints">
               <span>
@@ -322,7 +330,7 @@ export function AgentChatPane({
                       ? "Harness Agent"
                       : "System"}
                 </span>
-                {msg.usage && (
+                {showTokenUsage && msg.usage && (
                   <span className="message-usage">
                     {msg.usage.inputTokens ?? 0} in / {msg.usage.outputTokens ?? 0} out
                   </span>
@@ -345,7 +353,7 @@ export function AgentChatPane({
                 </div>
               )}
 
-              {msg.thinking && <ThinkingBlock text={msg.thinking} />}
+              {showThinkingTraces && msg.thinking && <ThinkingBlock text={msg.thinking} />}
 
               {msg.toolCalls && msg.toolCalls.length > 0 && (
                 <div className="tool-cards-stack">

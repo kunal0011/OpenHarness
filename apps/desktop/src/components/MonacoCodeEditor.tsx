@@ -1,10 +1,21 @@
 import React, { useEffect, useRef } from "react";
 import { Bot, FileCode2, Save, X } from "lucide-react";
+import type { WorkbenchThemeId } from "../lib/settings-store";
 import type { OpenEditorTab } from "../lib/types";
+
+export interface MonacoEditorPreferences {
+  theme?: WorkbenchThemeId;
+  fontSize?: number;
+  tabSize?: 2 | 4;
+  wordWrap?: "on" | "off";
+  minimap?: boolean;
+  lineNumbers?: "on" | "relative" | "off";
+}
 
 export interface MonacoCodeEditorProps {
   tabs: readonly OpenEditorTab[];
   activePath?: string;
+  preferences?: MonacoEditorPreferences;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onChangeContent: (path: string, content: string) => void;
@@ -73,6 +84,7 @@ async function loadMonacoModule(): Promise<typeof import("monaco-editor")> {
 export function MonacoCodeEditor({
   tabs,
   activePath,
+  preferences,
   onSelectTab,
   onCloseTab,
   onChangeContent,
@@ -106,14 +118,16 @@ export function MonacoCodeEditor({
       const editor = monaco.editor.create(containerRef.current, {
         value: activeTab?.content ?? "",
         language: activeTab?.language ?? "plaintext",
-        theme: "harness-dark",
+        theme: preferences?.theme === "daylight" ? "vs" : "harness-dark",
         automaticLayout: true,
-        minimap: { enabled: true },
-        fontSize: 13,
+        minimap: { enabled: preferences?.minimap ?? true },
+        fontSize: preferences?.fontSize ?? 13,
         lineHeight: 20,
         fontFamily:
           '"JetBrains Mono", "SF Mono", "Fira Code", Menlo, Consolas, monospace',
-        tabSize: 2,
+        tabSize: preferences?.tabSize ?? 2,
+        wordWrap: preferences?.wordWrap ?? "off",
+        lineNumbers: preferences?.lineNumbers ?? "on",
         scrollBeyondLastLine: false,
         smoothScrolling: true,
         cursorBlinking: "smooth",
@@ -147,7 +161,30 @@ export function MonacoCodeEditor({
       resizeObserver.observe(containerRef.current);
     });
 
-    return () => {
+    useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco || !preferences) return;
+    monaco.editor.setTheme(
+      preferences.theme === "daylight" ? "vs" : "harness-dark",
+    );
+    editor.updateOptions({
+      fontSize: preferences.fontSize ?? 13,
+      tabSize: preferences.tabSize ?? 2,
+      wordWrap: preferences.wordWrap ?? "off",
+      minimap: { enabled: preferences.minimap ?? true },
+      lineNumbers: preferences.lineNumbers ?? "on",
+    });
+  }, [
+    preferences?.theme,
+    preferences?.fontSize,
+    preferences?.tabSize,
+    preferences?.wordWrap,
+    preferences?.minimap,
+    preferences?.lineNumbers,
+  ]);
+
+  return () => {
       disposed = true;
       resizeObserver?.disconnect();
       editorRef.current?.dispose();
@@ -170,13 +207,59 @@ export function MonacoCodeEditor({
     }
   }, [activeTab?.path, activeTab?.language, activeTab?.binary]);
 
+  useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco || !preferences) return;
+    monaco.editor.setTheme(
+      preferences.theme === "daylight" ? "vs" : "harness-dark",
+    );
+    editor.updateOptions({
+      fontSize: preferences.fontSize ?? 13,
+      tabSize: preferences.tabSize ?? 2,
+      wordWrap: preferences.wordWrap ?? "off",
+      minimap: { enabled: preferences.minimap ?? true },
+      lineNumbers: preferences.lineNumbers ?? "on",
+    });
+  }, [
+    preferences?.theme,
+    preferences?.fontSize,
+    preferences?.tabSize,
+    preferences?.wordWrap,
+    preferences?.minimap,
+    preferences?.lineNumbers,
+  ]);
+
   return (
     <section className="editor-pane" aria-label="Monaco Code Editor">
       <div className="editor-tabs-bar">
         <div className="editor-tabs-scroll" role="tablist">
           {tabs.map((tab) => {
             const isActive = tab.path === activeTab?.path;
-            return (
+            useEffect(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco || !preferences) return;
+    monaco.editor.setTheme(
+      preferences.theme === "daylight" ? "vs" : "harness-dark",
+    );
+    editor.updateOptions({
+      fontSize: preferences.fontSize ?? 13,
+      tabSize: preferences.tabSize ?? 2,
+      wordWrap: preferences.wordWrap ?? "off",
+      minimap: { enabled: preferences.minimap ?? true },
+      lineNumbers: preferences.lineNumbers ?? "on",
+    });
+  }, [
+    preferences?.theme,
+    preferences?.fontSize,
+    preferences?.tabSize,
+    preferences?.wordWrap,
+    preferences?.minimap,
+    preferences?.lineNumbers,
+  ]);
+
+  return (
               <div
                 key={tab.path}
                 role="tab"

@@ -61,6 +61,14 @@ import { RewindDrawer } from "./components/RewindDrawer";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { StatusBar } from "./components/StatusBar";
+import {
+  DEFAULT_WORKBENCH_SETTINGS,
+  applyAppearanceSettings,
+  loadWorkbenchSettings,
+  saveWorkbenchSettings,
+  type SettingsCategoryId,
+  type WorkbenchSettings,
+} from "./lib/settings-store";
 
 export type AuxTab = InspectorTab;
 export type { ChatMessageItem };
@@ -68,6 +76,7 @@ export type { ChatMessageItem };
 export interface AppProps {
   initialDaemonUrl?: string;
   initialSessionId?: string;
+  initialView?: ActivityView;
 }
 
 const APPROVAL_MODES: readonly ApprovalMode[] = [
@@ -117,11 +126,36 @@ function mergeAvailableModels(
 export function App({
   initialDaemonUrl = DEFAULT_LOCAL_DAEMON_URL,
   initialSessionId = "desktop-default",
+  initialView,
 }: AppProps): React.JSX.Element {
   const clientRef = useRef<DaemonClient | null>(null);
   if (!clientRef.current) {
     clientRef.current = new DaemonClient({ baseUrl: initialDaemonUrl });
   }
+
+  const [settings, setSettings] = useState<WorkbenchSettings>(() =>
+    loadWorkbenchSettings(),
+  );
+  const [settingsCategory, setSettingsCategory] =
+    useState<SettingsCategoryId>("appearance");
+
+  const resolvedInitialView: ActivityView = (() => {
+    if (initialView) return initialView;
+    if (typeof window !== "undefined") {
+      const h = window.location.hash.replace(/^#/, "");
+      if (
+        h === "settings" ||
+        h === "explorer" ||
+        h === "git" ||
+        h === "marketplace" ||
+        h === "spaces" ||
+        h === "automations"
+      ) {
+        return h;
+      }
+    }
+    return "agent";
+  })();
 
   const [isMac, setIsMac] = useState(true);
   const [daemonUrl, setDaemonUrl] = useState(initialDaemonUrl);
@@ -131,11 +165,20 @@ export function App({
   const [connectionState, setConnectionState] =
     useState<ConnectionState>("disconnected");
 
-  const [activityView, setActivityView] = useState<ActivityView>("agent");
-  const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>("agent");
+  const [activityView, setActivityView] = useState<ActivityView>(
+    resolvedInitialView,
+  );
+  const lastNonSettingsViewRef = useRef<ActivityView>(
+    resolvedInitialView === "settings" ? "agent" : resolvedInitialView,
+  );
+  const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>(
+    settings.defaultLayout,
+  );
   const [sidebarVisible, setSidebarVisible] = useState(true);
   const [bottomVisible, setBottomVisible] = useState(true);
-  const [inspectorVisible, setInspectorVisible] = useState(false);
+  const [inspectorVisible, setInspectorVisible] = useState(
+    settings.defaultLayout === "review",
+  );
   const [inspectorTab, setInspectorTab] = useState<AuxTab>("diffs");
   const [bottomTab, setBottomTab] = useState<BottomTab>("pty");
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -175,7 +218,43 @@ export function App({
   const [availableModels, setAvailableModels] = useState<string[]>([
     ...DEFAULT_MODELS,
   ]);
-  const [queueMode, setQueueMode] = useState<"followUp" | "steer">("followUp");
+  const [queueMode, setQueueMode] = useState<"followUp" | "steer">(
+    settings.defaultQueueMode,
+  );
+  const [rewindScope, setRewindScope] = useState<RewindScope>(
+    settings.defaultRewindScope,
+  );
+
+  const updateSettings = useCallback((patch: Partial<WorkbenchSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveWorkbenchSettings(next);
+      applyAppearanceSettings(next);
+      if (patch.defaultQueueMode) {
+        setQueueMode(patch.defaultQueueMode);
+      }
+      if (patch.defaultRewindScope) {
+        setRewindScope(patch.defaultRewindScope);
+      }
+      if (patch.defaultLayout) {
+        setLayoutPreset(patch.defaultLayout);
+      }
+      return next;
+    });
+  }, []);
+
+  const resetSettings = useCallback(() => {
+    const next = { ...DEFAULT_WORKBENCH_SETTINGS };
+    setSettings(next);
+    saveWorkbenchSettings(next);
+    applyAppearanceSettings(next);
+    setQueueMode(next.defaultQueueMode);
+    setRewindScope(next.defaultRewindScope);
+  }, []);
+
+  useEffect(() => {
+    applyAppearanceSettings(settings);
+  }, [settings]);
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [promptDraft, setPromptDraft] = useState("");
@@ -186,7 +265,6 @@ export function App({
   const [terminalEntries, setTerminalEntries] = useState<TerminalLogEntry[]>([]);
   const [daemonLogs, setDaemonLogs] = useState<DaemonLogRecord[]>([]);
   const [checkpoints, setCheckpoints] = useState<DesktopCheckpointRecord[]>([]);
-  const [rewindScope, setRewindScope] = useState<RewindScope>("both");
   const [canRedo, setCanRedo] = useState(false);
   const [subagents, setSubagents] = useState<SubagentInboxItem[]>([]);
   const [pendingPermission, setPendingPermission] =
@@ -405,7 +483,9 @@ export function App({
             return copy;
           });
           setInspectorTab("diffs");
-          setInspectorVisible(true);
+          if (settings.autoOpenDiffOnProposal) {
+            setInspectorVisible(true);
+          }
           break;
         }
         case "diff.hunk_resolved": {
@@ -839,6 +919,9 @@ export function App({
       } else if (meta && e.shiftKey && e.key.toLowerCase() === "i") {
         e.preventDefault();
         setInspectorVisible((v) => !v);
+      } else if (meta && e.key === ",") {
+        e.preventDefault();
+        setActivityView("settings");
       } else if (e.key === "Escape" && paletteOpen) {
         setPaletteOpen(false);
       }
@@ -1142,35 +1225,8 @@ export function App({
             }
           />
         );
-      case "settings":
-        return (
-          <SettingsView
-            daemonUrl={daemonUrl}
-            daemonManaged={daemonManaged}
-            mode={mode}
-            approvalModes={APPROVAL_MODES}
-            modelId={modelId}
-            availableModels={availableModels}
-            mcpServers={mcpServers}
-            onSwitchDaemonTarget={(url, tok) => {
-              setDaemonUrl(url);
-              if (tok !== undefined) setDaemonToken(tok);
-              setDaemonManaged(false);
-            }}
-            onRestartManagedDaemon={() => {
-              const bridge = getElectronDesktopBridge();
-              if (!bridge?.restartDaemon) return;
-              void bridge.restartDaemon(workspaceDir ?? undefined).then((conn) => {
-                setDaemonUrl(conn.daemonUrl);
-                setDaemonToken(conn.daemonToken);
-                setDaemonManaged(conn.managed);
-              });
-            }}
-            onModeChange={(m) => void handleModeChange(m)}
-            onModelChange={(m) => void handleModelChange(m)}
-          />
-        );
       case "agent":
+      case "settings":
       default:
         return (
           <Sidebar
@@ -1216,6 +1272,16 @@ export function App({
           spacesCount={spaces.length}
           cronCount={cronJobs.length}
           onSelectView={(view) => {
+            if (view === "settings") {
+              if (activityView === "settings") {
+                setActivityView(lastNonSettingsViewRef.current);
+              } else {
+                lastNonSettingsViewRef.current = activityView;
+                setActivityView("settings");
+              }
+              return;
+            }
+            lastNonSettingsViewRef.current = view;
             if (view === activityView && sidebarVisible) {
               setSidebarVisible(false);
             } else {
@@ -1226,245 +1292,320 @@ export function App({
         />
 
         <div className="workbench-split-host">
-          <Allotment>
-            {sidebarVisible && (
-              <Allotment.Pane preferredSize={276} minSize={210} maxSize={460}>
-                {renderLeftSidebar()}
-              </Allotment.Pane>
-            )}
-
-            <Allotment.Pane>
-              <Allotment vertical>
-                <Allotment.Pane>
-                  {layoutPreset === "ide" ? (
-                    <Allotment>
-                      <Allotment.Pane minSize={280}>
-                        <MonacoCodeEditor
-                          tabs={openTabs}
-                          activePath={activeTab?.path}
-                          onSelectTab={setActiveEditorPath}
-                          onCloseTab={(p) =>
-                            setOpenTabs((prev) =>
-                              prev.filter((t) => t.path !== p),
-                            )
-                          }
-                          onChangeContent={(p, content) =>
-                            setOpenTabs((prev) =>
-                              prev.map((t) =>
-                                t.path === p
-                                  ? {
-                                      ...t,
-                                      content,
-                                      dirty: content !== t.savedContent,
-                                    }
-                                  : t,
-                              ),
-                            )
-                          }
-                          onSaveFile={(p) => void handleSaveEditorTab(p)}
-                          onAttachToAgent={(p) =>
-                            setAttachedFiles((prev) =>
-                              prev.includes(p) ? prev : [...prev, p],
-                            )
-                          }
-                          onCursorChange={setCursorPos}
-                        />
-                      </Allotment.Pane>
-                      <Allotment.Pane minSize={320} preferredSize="46%">
-                        <AgentChatPane
-                          session={activeSession}
-                          messages={messages}
-                          promptDraft={promptDraft}
-                          attachedFiles={attachedFiles}
-                          activeEditorPath={activeTab?.path}
-                          workspaceDir={workspaceDir}
-                          mode={mode}
-                          approvalModes={APPROVAL_MODES}
-                          modelId={modelId}
-                          availableModels={availableModels}
-                          queueMode={queueMode}
-                          statusNote={statusNote}
-                          onPromptDraftChange={setPromptDraft}
-                          onSendPrompt={(p) => void handleSendPrompt(p)}
-                          onRemoveAttachment={(p) =>
-                            setAttachedFiles((prev) => prev.filter((x) => x !== p))
-                          }
-                          onAttachActiveFile={() => {
-                            if (activeTab?.path) {
-                              setAttachedFiles((prev) =>
-                                prev.includes(activeTab.path)
-                                  ? prev
-                                  : [...prev, activeTab.path],
-                              );
-                            }
-                          }}
-                          onModeChange={(m) => void handleModeChange(m)}
-                          onModelChange={(m) => void handleModelChange(m)}
-                          onQueueModeChange={setQueueMode}
-                          onNewThread={() => void handleNewSession("local")}
-                          onOpenFilePath={(p) => void handleOpenFile(p)}
-                        />
-                      </Allotment.Pane>
-                    </Allotment>
-                  ) : layoutPreset === "review" && openTabs.length > 0 ? (
-                    <MonacoCodeEditor
-                      tabs={openTabs}
-                      activePath={activeTab?.path}
-                      onSelectTab={setActiveEditorPath}
-                      onCloseTab={(p) =>
-                        setOpenTabs((prev) => prev.filter((t) => t.path !== p))
-                      }
-                      onChangeContent={(p, content) =>
-                        setOpenTabs((prev) =>
-                          prev.map((t) =>
-                            t.path === p
-                              ? {
-                                  ...t,
-                                  content,
-                                  dirty: content !== t.savedContent,
-                                }
-                              : t,
-                          ),
-                        )
-                      }
-                      onSaveFile={(p) => void handleSaveEditorTab(p)}
-                      onAttachToAgent={(p) =>
-                        setAttachedFiles((prev) =>
-                          prev.includes(p) ? prev : [...prev, p],
-                        )
-                      }
-                      onCursorChange={setCursorPos}
-                    />
-                  ) : (
-                    <AgentChatPane
-                      session={activeSession}
-                      messages={messages}
-                      promptDraft={promptDraft}
-                      attachedFiles={attachedFiles}
-                      activeEditorPath={activeTab?.path}
-                      workspaceDir={workspaceDir}
-                      mode={mode}
-                      approvalModes={APPROVAL_MODES}
-                      modelId={modelId}
-                      availableModels={availableModels}
-                      queueMode={queueMode}
-                      statusNote={statusNote}
-                      onPromptDraftChange={setPromptDraft}
-                      onSendPrompt={(p) => void handleSendPrompt(p)}
-                      onRemoveAttachment={(p) =>
-                        setAttachedFiles((prev) => prev.filter((x) => x !== p))
-                      }
-                      onAttachActiveFile={() => {
-                        if (activeTab?.path) {
-                          setAttachedFiles((prev) =>
-                            prev.includes(activeTab.path)
-                              ? prev
-                              : [...prev, activeTab.path],
-                          );
-                        }
-                      }}
-                      onModeChange={(m) => void handleModeChange(m)}
-                      onModelChange={(m) => void handleModelChange(m)}
-                      onQueueModeChange={setQueueMode}
-                      onNewThread={() => void handleNewSession("local")}
-                      onOpenFilePath={(p) => void handleOpenFile(p)}
-                    />
-                  )}
+          {activityView === "settings" ? (
+            <SettingsView
+              settings={settings}
+              activeCategory={settingsCategory}
+              workspaceDir={workspaceDir}
+              daemonUrl={daemonUrl}
+              daemonManaged={daemonManaged}
+              mode={mode}
+              approvalModes={APPROVAL_MODES}
+              modelId={modelId}
+              availableModels={availableModels}
+              mcpServers={mcpServers}
+              skills={skills}
+              onCategoryChange={setSettingsCategory}
+              onUpdateSettings={updateSettings}
+              onResetSettings={resetSettings}
+              onPickWorkspace={() => void handlePickWorkspace()}
+              onSwitchDaemonTarget={(url, tok) => {
+                setDaemonUrl(url);
+                if (tok !== undefined) setDaemonToken(tok);
+                setDaemonManaged(false);
+              }}
+              onRestartManagedDaemon={() => {
+                const bridge = getElectronDesktopBridge();
+                if (!bridge?.restartDaemon) return;
+                void bridge
+                  .restartDaemon(workspaceDir ?? undefined)
+                  .then((conn) => {
+                    setDaemonUrl(conn.daemonUrl);
+                    setDaemonToken(conn.daemonToken);
+                    setDaemonManaged(conn.managed);
+                  });
+              }}
+              onModeChange={(m) => void handleModeChange(m)}
+              onModelChange={(m) => void handleModelChange(m)}
+              onOpenMarketplace={() => {
+                lastNonSettingsViewRef.current = "marketplace";
+                setActivityView("marketplace");
+                setSidebarVisible(true);
+              }}
+              onClose={() => setActivityView(lastNonSettingsViewRef.current)}
+            />
+          ) : (
+            <Allotment>
+              {sidebarVisible && (
+                <Allotment.Pane preferredSize={276} minSize={210} maxSize={460}>
+                  {renderLeftSidebar()}
                 </Allotment.Pane>
+              )}
 
-                {bottomVisible && (
-                  <Allotment.Pane preferredSize={210} minSize={110} maxSize={480}>
-                    <XtermTerminal
-                      activeTab={bottomTab}
-                      getPtyWsUrl={(cols, rows, cwd) =>
-                        clientRef.current!.getPtyWsUrl(cols, rows, cwd)
-                      }
-                      toolEntries={terminalEntries}
-                      daemonLogs={daemonLogs}
-                      workspaceDir={workspaceDir}
-                      onChangeTab={setBottomTab}
-                    />
-                  </Allotment.Pane>
-                )}
-              </Allotment>
-            </Allotment.Pane>
-
-            {inspectorVisible && (
-              <Allotment.Pane preferredSize={420} minSize={280}>
-                <aside className="aux-pane" aria-label="Workspace Inspector">
-                  <div className="aux-tabs" role="tablist">
-                    {(
-                      [
-                        { id: "diffs", label: `Diffs (${diffs.length})` },
-                        { id: "canvas", label: `Canvas (${canvases.length})` },
-                        {
-                          id: "checkpoints",
-                          label: `Checkpoints (${checkpoints.length})`,
-                        },
-                      ] as const
-                    ).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={inspectorTab === tab.id}
-                        className={`aux-tab ${inspectorTab === tab.id ? "active" : ""}`}
-                        onClick={() => setInspectorTab(tab.id)}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="aux-content">
-                    {inspectorTab === "diffs" && (
-                      <DiffViewer
-                        diffs={diffs}
-                        onResolveHunk={(p, h, r, c) =>
-                          void handleResolveHunk(p, h, r, c)
+              <Allotment.Pane>
+                <Allotment vertical>
+                  <Allotment.Pane>
+                    {layoutPreset === "ide" ? (
+                      <Allotment>
+                        <Allotment.Pane minSize={280}>
+                          <MonacoCodeEditor
+                            tabs={openTabs}
+                            activePath={activeTab?.path}
+                            preferences={{
+                              theme: settings.theme,
+                              fontSize: settings.editorFontSize,
+                              tabSize: settings.editorTabSize,
+                              wordWrap: settings.editorWordWrap,
+                              minimap: settings.editorMinimap,
+                              lineNumbers: settings.editorLineNumbers,
+                            }}
+                            onSelectTab={setActiveEditorPath}
+                            onCloseTab={(p) =>
+                              setOpenTabs((prev) =>
+                                prev.filter((t) => t.path !== p),
+                              )
+                            }
+                            onChangeContent={(p, content) =>
+                              setOpenTabs((prev) =>
+                                prev.map((t) =>
+                                  t.path === p
+                                    ? {
+                                        ...t,
+                                        content,
+                                        dirty: content !== t.savedContent,
+                                      }
+                                    : t,
+                                ),
+                              )
+                            }
+                            onSaveFile={(p) => void handleSaveEditorTab(p)}
+                            onAttachToAgent={(p) =>
+                              setAttachedFiles((prev) =>
+                                prev.includes(p) ? prev : [...prev, p],
+                              )
+                            }
+                            onCursorChange={setCursorPos}
+                          />
+                        </Allotment.Pane>
+                        <Allotment.Pane minSize={320} preferredSize="46%">
+                          <AgentChatPane
+                            session={activeSession}
+                            messages={messages}
+                            promptDraft={promptDraft}
+                            attachedFiles={attachedFiles}
+                            activeEditorPath={activeTab?.path}
+                            workspaceDir={workspaceDir}
+                            mode={mode}
+                            approvalModes={APPROVAL_MODES}
+                            modelId={modelId}
+                            availableModels={availableModels}
+                            queueMode={queueMode}
+                            showThinkingTraces={settings.showThinkingTraces}
+                            showTokenUsage={settings.showTokenUsage}
+                            showWelcomePrompts={settings.showWelcomePrompts}
+                            statusNote={statusNote}
+                            onPromptDraftChange={setPromptDraft}
+                            onSendPrompt={(p) => void handleSendPrompt(p)}
+                            onRemoveAttachment={(p) =>
+                              setAttachedFiles((prev) => prev.filter((x) => x !== p))
+                            }
+                            onAttachActiveFile={() => {
+                              if (activeTab?.path) {
+                                setAttachedFiles((prev) =>
+                                  prev.includes(activeTab.path)
+                                    ? prev
+                                    : [...prev, activeTab.path],
+                                );
+                              }
+                            }}
+                            onModeChange={(m) => void handleModeChange(m)}
+                            onModelChange={(m) => void handleModelChange(m)}
+                            onQueueModeChange={setQueueMode}
+                            onNewThread={() => void handleNewSession("local")}
+                            onOpenFilePath={(p) => void handleOpenFile(p)}
+                          />
+                        </Allotment.Pane>
+                      </Allotment>
+                    ) : layoutPreset === "review" && openTabs.length > 0 ? (
+                      <MonacoCodeEditor
+                        tabs={openTabs}
+                        activePath={activeTab?.path}
+                        preferences={{
+                          theme: settings.theme,
+                          fontSize: settings.editorFontSize,
+                          tabSize: settings.editorTabSize,
+                          wordWrap: settings.editorWordWrap,
+                          minimap: settings.editorMinimap,
+                          lineNumbers: settings.editorLineNumbers,
+                        }}
+                        onSelectTab={setActiveEditorPath}
+                        onCloseTab={(p) =>
+                          setOpenTabs((prev) => prev.filter((t) => t.path !== p))
                         }
-                        onSaveFileEdit={(filePath, content) => {
-                          setDiffs((prev) =>
-                            prev.map((d) =>
-                              d.path === filePath
-                                ? { ...d, after: content }
-                                : d,
+                        onChangeContent={(p, content) =>
+                          setOpenTabs((prev) =>
+                            prev.map((t) =>
+                              t.path === p
+                                ? {
+                                    ...t,
+                                    content,
+                                    dirty: content !== t.savedContent,
+                                  }
+                                : t,
                             ),
-                          );
-                        }}
-                      />
-                    )}
-
-                    {inspectorTab === "canvas" && (
-                      <CanvasHost
-                        surfaces={canvases}
-                        activeCanvasId={activeCanvasId}
-                        onSelectCanvas={setActiveCanvasId}
-                        onCanvasRpc={(canvasId: string, rpcFrame: Record<string, unknown>) =>
-                          clientRef.current!.sendCanvasRpc(canvasId, rpcFrame)
+                          )
                         }
+                        onSaveFile={(p) => void handleSaveEditorTab(p)}
+                        onAttachToAgent={(p) =>
+                          setAttachedFiles((prev) =>
+                            prev.includes(p) ? prev : [...prev, p],
+                          )
+                        }
+                        onCursorChange={setCursorPos}
                       />
-                    )}
-
-                    {inspectorTab === "checkpoints" && (
-                      <RewindDrawer
-                        checkpoints={checkpoints}
-                        scope={rewindScope}
-                        canRedo={canRedo}
-                        onScopeChange={setRewindScope}
-                        onRewind={(id) => void handleRewind(id)}
-                        onRedo={() => void handleRedo()}
-                        onFork={(checkpointId) => {
-                          setStatusNote(`Forked thread from checkpoint ${checkpointId.slice(0, 8)}`);
-                          void handleNewSession("local");
+                    ) : (
+                      <AgentChatPane
+                        session={activeSession}
+                        messages={messages}
+                        promptDraft={promptDraft}
+                        attachedFiles={attachedFiles}
+                        activeEditorPath={activeTab?.path}
+                        workspaceDir={workspaceDir}
+                        mode={mode}
+                        approvalModes={APPROVAL_MODES}
+                        modelId={modelId}
+                        availableModels={availableModels}
+                        queueMode={queueMode}
+                        showThinkingTraces={settings.showThinkingTraces}
+                        showTokenUsage={settings.showTokenUsage}
+                        showWelcomePrompts={settings.showWelcomePrompts}
+                        statusNote={statusNote}
+                        onPromptDraftChange={setPromptDraft}
+                        onSendPrompt={(p) => void handleSendPrompt(p)}
+                        onRemoveAttachment={(p) =>
+                          setAttachedFiles((prev) => prev.filter((x) => x !== p))
+                        }
+                        onAttachActiveFile={() => {
+                          if (activeTab?.path) {
+                            setAttachedFiles((prev) =>
+                              prev.includes(activeTab.path)
+                                ? prev
+                                : [...prev, activeTab.path],
+                            );
+                          }
                         }}
+                        onModeChange={(m) => void handleModeChange(m)}
+                        onModelChange={(m) => void handleModelChange(m)}
+                        onQueueModeChange={setQueueMode}
+                        onNewThread={() => void handleNewSession("local")}
+                        onOpenFilePath={(p) => void handleOpenFile(p)}
                       />
                     )}
-                  </div>
-                </aside>
+                  </Allotment.Pane>
+
+                  {bottomVisible && (
+                    <Allotment.Pane preferredSize={210} minSize={110} maxSize={480}>
+                      <XtermTerminal
+                        activeTab={bottomTab}
+                        getPtyWsUrl={(cols, rows, cwd) =>
+                          clientRef.current!.getPtyWsUrl(cols, rows, cwd)
+                        }
+                        toolEntries={terminalEntries}
+                        daemonLogs={daemonLogs}
+                        workspaceDir={workspaceDir}
+                        preferences={{
+                          theme: settings.theme,
+                          fontSize: settings.terminalFontSize,
+                          cursorBlink: settings.terminalCursorBlink,
+                          cursorStyle: settings.terminalCursorStyle,
+                          scrollback: settings.terminalScrollback,
+                        }}
+                        onChangeTab={setBottomTab}
+                      />
+                    </Allotment.Pane>
+                  )}
+                </Allotment>
               </Allotment.Pane>
-            )}
-          </Allotment>
+
+              {inspectorVisible && (
+                <Allotment.Pane preferredSize={420} minSize={280}>
+                  <aside className="aux-pane" aria-label="Workspace Inspector">
+                    <div className="aux-tabs" role="tablist">
+                      {(
+                        [
+                          { id: "diffs", label: `Diffs (${diffs.length})` },
+                          { id: "canvas", label: `Canvas (${canvases.length})` },
+                          {
+                            id: "checkpoints",
+                            label: `Checkpoints (${checkpoints.length})`,
+                          },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={inspectorTab === tab.id}
+                          className={`aux-tab ${inspectorTab === tab.id ? "active" : ""}`}
+                          onClick={() => setInspectorTab(tab.id)}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="aux-content">
+                      {inspectorTab === "diffs" && (
+                        <DiffViewer
+                          diffs={diffs}
+                          onResolveHunk={(p, h, r, c) =>
+                            void handleResolveHunk(p, h, r, c)
+                          }
+                          onSaveFileEdit={(filePath, content) => {
+                            setDiffs((prev) =>
+                              prev.map((d) =>
+                                d.path === filePath
+                                  ? { ...d, after: content }
+                                  : d,
+                              ),
+                            );
+                          }}
+                        />
+                      )}
+
+                      {inspectorTab === "canvas" && (
+                        <CanvasHost
+                          surfaces={canvases}
+                          activeCanvasId={activeCanvasId}
+                          onSelectCanvas={setActiveCanvasId}
+                          onCanvasRpc={(canvasId: string, rpcFrame: Record<string, unknown>) =>
+                            clientRef.current!.sendCanvasRpc(canvasId, rpcFrame)
+                          }
+                        />
+                      )}
+
+                      {inspectorTab === "checkpoints" && (
+                        <RewindDrawer
+                          checkpoints={checkpoints}
+                          scope={rewindScope}
+                          canRedo={canRedo}
+                          onScopeChange={setRewindScope}
+                          onRewind={(id) => void handleRewind(id)}
+                          onRedo={() => void handleRedo()}
+                          onFork={(checkpointId) => {
+                            setStatusNote(
+                              `Forked thread from checkpoint ${checkpointId.slice(0, 8)}`,
+                            );
+                            void handleNewSession("local");
+                          }}
+                        />
+                      )}
+                    </div>
+                  </aside>
+                </Allotment.Pane>
+              )}
+            </Allotment>
+          )}
         </div>
       </div>
 

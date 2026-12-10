@@ -42,6 +42,11 @@ import { AutomationsView } from "../src/components/AutomationsView";
 import { SettingsView } from "../src/components/SettingsView";
 import { CommandPalette } from "../src/components/CommandPalette";
 import { StatusBar } from "../src/components/StatusBar";
+import {
+  DEFAULT_WORKBENCH_SETTINGS,
+  loadWorkbenchSettings,
+  saveWorkbenchSettings,
+} from "../src/lib/settings-store";
 import { App } from "../src/App";
 
 describe("Desktop UI Components & DaemonClient", () => {
@@ -780,21 +785,111 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(autoHtml).toContain("Nightly");
 
-    const settingsHtml = renderToStaticMarkup(
+    const settingsAppearanceHtml = renderToStaticMarkup(
       React.createElement(SettingsView, {
+        settings: DEFAULT_WORKBENCH_SETTINGS,
+        activeCategory: "appearance",
+        workspaceDir: "/tmp/demo-ws",
+        daemonUrl: "http://127.0.0.1:18790",
+        daemonManaged: true,
+        mode: "manual",
+        approvalModes: ["manual", "agent_auto", "classifier_auto", "full_auto"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        mcpServers: [{ name: "github", tools: [{ name: "get_pr" }] }],
+        onUpdateSettings: () => {},
+        onResetSettings: () => {},
+        onSwitchDaemonTarget: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+      }),
+    );
+    expect(settingsAppearanceHtml).toContain("Midnight");
+    expect(settingsAppearanceHtml).toContain("Daylight");
+    expect(settingsAppearanceHtml).toContain("Interface Density");
+
+    const settingsGeneralHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        settings: DEFAULT_WORKBENCH_SETTINGS,
+        activeCategory: "general",
+        workspaceDir: "/tmp/demo-ws",
         daemonUrl: "http://127.0.0.1:18790",
         daemonManaged: true,
         mode: "manual",
         approvalModes: ["manual", "agent_auto"],
         modelId: "ollama/llama3.2:3b",
         availableModels: ["ollama/llama3.2:3b"],
-        mcpServers: [{ name: "github", tools: [{ name: "get_pr" }] }],
+        mcpServers: [],
+        onUpdateSettings: () => {},
+        onResetSettings: () => {},
         onSwitchDaemonTarget: () => {},
         onModeChange: () => {},
         onModelChange: () => {},
       }),
     );
-    expect(settingsHtml).toContain("Managed Local");
+    expect(settingsGeneralHtml).toContain("Active Workspace Folder");
+    expect(settingsGeneralHtml).toContain("Default Workbench Layout");
+
+    const settingsDaemonHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        settings: DEFAULT_WORKBENCH_SETTINGS,
+        activeCategory: "daemon",
+        workspaceDir: "/tmp/demo-ws",
+        daemonUrl: "http://127.0.0.1:18790",
+        daemonManaged: true,
+        mode: "manual",
+        approvalModes: ["manual", "agent_auto"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        mcpServers: [],
+        onUpdateSettings: () => {},
+        onResetSettings: () => {},
+        onSwitchDaemonTarget: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+      }),
+    );
+    expect(settingsDaemonHtml).toContain("Managed Local");
+
+    const appSettingsHtml = renderToStaticMarkup(
+      React.createElement(App, { initialView: "settings" }),
+    );
+    expect(appSettingsHtml).toContain("Workbench Settings Center");
+    expect(appSettingsHtml).toContain("Appearance");
+
+    // Persistence store clamping + safe fallback tests
+    const memStore = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => memStore.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        memStore.set(k, v);
+      },
+    };
+    saveWorkbenchSettings(
+      {
+        ...DEFAULT_WORKBENCH_SETTINGS,
+        theme: "daylight",
+        accent: "emerald",
+        density: "compact",
+        editorTabSize: 4,
+      },
+      fakeStorage,
+    );
+    const loaded = loadWorkbenchSettings(fakeStorage);
+    expect(loaded.theme).toBe("daylight");
+    expect(loaded.accent).toBe("emerald");
+    expect(loaded.density).toBe("compact");
+    expect(loaded.editorTabSize).toBe(4);
+
+    // Out-of-bounds values clamp cleanly and invalid JSON falls back
+    memStore.set(
+      "harness.desktop.settings.v1",
+      JSON.stringify({ editorFontSize: 99, uiFontSize: 2, theme: "bogus" }),
+    );
+    const clamped = loadWorkbenchSettings(fakeStorage);
+    expect(clamped.editorFontSize).toBe(18);
+    expect(clamped.uiFontSize).toBe(12);
+    expect(clamped.theme).toBe("midnight");
 
     const cmdHtml = renderToStaticMarkup(
       React.createElement(CommandPalette, {

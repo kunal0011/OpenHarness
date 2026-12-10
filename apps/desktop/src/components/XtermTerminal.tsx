@@ -1,6 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Plus, RotateCw, TerminalSquare, Trash2, Wrench, FileText } from "lucide-react";
+import type { WorkbenchThemeId } from "../lib/settings-store";
 import type { BottomTab, DaemonLogRecord, TerminalLogEntry } from "../lib/types";
+
+export interface TerminalPreferences {
+  theme?: WorkbenchThemeId;
+  fontSize?: number;
+  cursorBlink?: boolean;
+  cursorStyle?: "block" | "bar" | "underline";
+  scrollback?: number;
+}
 
 export interface XtermTerminalProps {
   activeTab: BottomTab;
@@ -8,6 +17,7 @@ export interface XtermTerminalProps {
   toolEntries: readonly TerminalLogEntry[];
   daemonLogs: readonly DaemonLogRecord[];
   workspaceDir?: string | null;
+  preferences?: TerminalPreferences;
   onChangeTab: (tab: BottomTab) => void;
 }
 
@@ -22,15 +32,18 @@ function SinglePtyInstance({
   getPtyWsUrl,
   workspaceDir,
   restartCounter,
+  preferences,
 }: {
   tabId: string;
   active: boolean;
   getPtyWsUrl: (cols: number, rows: number, cwd?: string) => string;
   workspaceDir?: string | null;
   restartCounter: number;
+  preferences?: TerminalPreferences;
 }): React.JSX.Element {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const fitAddonRef = useRef<{ fit: () => void } | null>(null);
+  const termRef = useRef<import("@xterm/xterm").Terminal | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined" || !hostRef.current) {
@@ -50,19 +63,30 @@ function SinglePtyInstance({
       if (disposed || !hostRef.current) return;
 
       term = new Terminal({
-        cursorBlink: true,
-        fontSize: 12.5,
+        cursorBlink: preferences?.cursorBlink ?? true,
+        cursorStyle: preferences?.cursorStyle ?? "block",
+        fontSize: preferences?.fontSize ?? 12.5,
+        scrollback: preferences?.scrollback ?? 5000,
         lineHeight: 1.35,
         fontFamily:
           '"JetBrains Mono", "SF Mono", Menlo, Consolas, monospace',
-        theme: {
-          background: "#090c10",
-          foreground: "#e2e8f0",
-          cursor: "#60a5fa",
-          selectionBackground: "#2563eb44",
-        },
+        theme:
+          preferences?.theme === "daylight"
+            ? {
+                background: "#f8fafc",
+                foreground: "#0f172a",
+                cursor: "#2563eb",
+                selectionBackground: "#bfdbfe",
+              }
+            : {
+                background: "#090c10",
+                foreground: "#e2e8f0",
+                cursor: "#60a5fa",
+                selectionBackground: "#2563eb44",
+              },
         allowProposedApi: true,
       });
+      termRef.current = term;
 
       const fitAddon = new FitAddon();
       fitAddonRef.current = fitAddon;
@@ -161,8 +185,43 @@ function SinglePtyInstance({
         }
       }
       term?.dispose();
+      termRef.current = null;
     };
   }, [tabId, workspaceDir, restartCounter]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || !preferences) return;
+    term.options.fontSize = preferences.fontSize ?? 12.5;
+    term.options.cursorBlink = preferences.cursorBlink ?? true;
+    term.options.cursorStyle = preferences.cursorStyle ?? "block";
+    term.options.scrollback = preferences.scrollback ?? 5000;
+    term.options.theme =
+      preferences.theme === "daylight"
+        ? {
+            background: "#f8fafc",
+            foreground: "#0f172a",
+            cursor: "#2563eb",
+            selectionBackground: "#bfdbfe",
+          }
+        : {
+            background: "#090c10",
+            foreground: "#e2e8f0",
+            cursor: "#60a5fa",
+            selectionBackground: "#2563eb44",
+          };
+    try {
+      fitAddonRef.current?.fit();
+    } catch {
+      // Ignore fit while collapsed
+    }
+  }, [
+    preferences?.theme,
+    preferences?.fontSize,
+    preferences?.cursorBlink,
+    preferences?.cursorStyle,
+    preferences?.scrollback,
+  ]);
 
   useEffect(() => {
     if (active) {
@@ -191,6 +250,7 @@ export function XtermTerminal({
   toolEntries,
   daemonLogs,
   workspaceDir,
+  preferences,
   onChangeTab,
 }: XtermTerminalProps): React.JSX.Element {
   const [ptyTabs, setPtyTabs] = useState<PtyTabSession[]>([
@@ -310,6 +370,7 @@ export function XtermTerminal({
                 getPtyWsUrl={getPtyWsUrl}
                 workspaceDir={workspaceDir}
                 restartCounter={restartCounter}
+                preferences={preferences}
               />
             ))}
           </div>

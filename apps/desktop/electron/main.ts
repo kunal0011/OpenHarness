@@ -359,11 +359,13 @@ async function createMainWindow(): Promise<void> {
   });
 
   const devRendererUrl = process.env.HARNESS_RENDERER_URL;
+  const smokeView = process.env.HARNESS_ELECTRON_SMOKE_VIEW;
   if (devRendererUrl) {
-    await win.loadURL(devRendererUrl);
+    const target = smokeView ? `${devRendererUrl}#${smokeView}` : devRendererUrl;
+    await win.loadURL(target);
   } else {
     const htmlPath = path.join(app.getAppPath(), "dist", "index.html");
-    await win.loadFile(htmlPath);
+    await win.loadFile(htmlPath, smokeView ? { hash: smokeView } : undefined);
   }
 }
 
