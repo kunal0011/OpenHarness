@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { MultiFileDiff } from "@pierre/diffs/react";
+import { FileDiff } from "lucide-react";
 import type { DiffHunk, ProposedDiffEntry } from "../lib/types";
 
 const NO_NEWLINE_MARKER = "\\ No newline at end of file";
@@ -163,9 +164,23 @@ export function DiffViewer({
 
   if (!activeDiff) {
     return (
-      <div className="pane-empty">
-        No proposed diffs in this session yet. File edits and writes appear here
-        with hunk-level review controls.
+      <div className="pane-empty-card">
+        <div className="pane-empty-icon" aria-hidden="true">
+          <FileDiff size={17} />
+        </div>
+        <h3 className="pane-empty-title">No proposed diffs yet</h3>
+        <p className="pane-empty-desc">
+          File edits and writes from agent runs appear here with split or unified hunk review.
+        </p>
+        {onOpenSource && (
+          <button
+            type="button"
+            className="btn btn-subtle btn-sm"
+            onClick={() => onOpenSource("package.json")}
+          >
+            Browse Source Code
+          </button>
+        )}
       </div>
     );
   }

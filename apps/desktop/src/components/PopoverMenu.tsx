@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Search } from "lucide-react";
 
 export interface PopoverMenuItem {
@@ -25,7 +25,7 @@ export interface PopoverMenuProps {
   ariaLabel?: string;
 }
 
-export function PopoverMenu({
+export const PopoverMenu = React.memo(function PopoverMenu({
   value,
   items,
   onSelect,
@@ -45,10 +45,11 @@ export function PopoverMenu({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  const deferredQuery = useDeferredValue(query);
   const selectedItem = items.find((i) => i.id === value);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     if (!q) return items;
     return items.filter(
       (i) =>
@@ -56,7 +57,7 @@ export function PopoverMenu({
         i.id.toLowerCase().includes(q) ||
         (i.description && i.description.toLowerCase().includes(q)),
     );
-  }, [items, query]);
+  }, [items, deferredQuery]);
 
   useEffect(() => {
     if (!open) {
@@ -192,4 +193,4 @@ export function PopoverMenu({
       )}
     </div>
   );
-}
+});

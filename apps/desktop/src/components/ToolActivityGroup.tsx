@@ -89,7 +89,7 @@ export interface ToolActivityGroupProps {
   onOpenFilePath?: (path: string) => void;
 }
 
-export function ToolActivityGroup({
+export const ToolActivityGroup = React.memo(function ToolActivityGroup({
   toolCalls,
   onOpenFilePath,
 }: ToolActivityGroupProps): React.JSX.Element {
@@ -210,9 +210,18 @@ export function ToolActivityGroup({
                 {targetPath && onOpenFilePath ? (
                   <span
                     className="tool-file-link"
+                    role="link"
+                    tabIndex={0}
                     onClick={(e) => {
                       e.stopPropagation();
                       onOpenFilePath(targetPath);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onOpenFilePath(targetPath);
+                      }
                     }}
                   >
                     <FileCode2 size={11} />
@@ -246,4 +255,4 @@ export function ToolActivityGroup({
       })}
     </div>
   );
-}
+});

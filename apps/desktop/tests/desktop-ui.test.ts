@@ -1470,4 +1470,72 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(inboxHtml).toContain("Merge");
     expect(inboxHtml).toContain("Auditor");
   });
+
+  test("Modern Web Guidance polish: accessibility semantics, empty-state card, container queries & safe color-mix in styles.css", async () => {
+    const emptyDiffHtml = renderToStaticMarkup(
+      React.createElement(DiffViewer, {
+        diffs: [],
+        onResolveHunk: () => {},
+        onOpenSource: () => {},
+      }),
+    );
+    expect(emptyDiffHtml).toContain("pane-empty-card");
+    expect(emptyDiffHtml).toContain("No proposed diffs yet");
+    expect(emptyDiffHtml).toContain("Browse Source Code");
+
+    const statusComposerHtml = renderToStaticMarkup(
+      React.createElement(SmartComposer, {
+        promptDraft: "",
+        attachedFiles: [],
+        statusNote: "Compacting context...",
+        modelId: "anthropic/claude-sonnet-4-6",
+        availableModels: ["anthropic/claude-sonnet-4-6"],
+        mode: "manual",
+        approvalModes: ["manual"],
+        queueMode: "followUp",
+        onPromptDraftChange: () => {},
+        onSendPrompt: () => {},
+        onRemoveAttachment: () => {},
+        onModelChange: () => {},
+        onModeChange: () => {},
+        onQueueModeChange: () => {},
+      }),
+    );
+    expect(statusComposerHtml).toContain('aria-live="polite"');
+    expect(statusComposerHtml).toContain("Compacting context...");
+
+    const accessibleStripHtml = renderToStaticMarkup(
+      React.createElement(ProjectThreadStrip, {
+        projectName: "proj-a",
+        sessions: [
+          {
+            id: "s-err",
+            title: "Broken",
+            channel: "web",
+            workspaceDir: "/tmp/proj-a",
+            headEntryId: null,
+            createdAt: 1,
+            updatedAt: 2,
+            metadata: { environment: "local" },
+          },
+        ],
+        activeSessionId: "s-err",
+        sessionStates: { "s-err": "error" },
+        onSelectSession: () => {},
+      }),
+    );
+    expect(accessibleStripHtml).toContain('class="sr-only">Failed');
+
+    const stylesPath = new URL("../src/styles.css", import.meta.url).pathname;
+    const css = await Bun.file(stylesPath).text();
+    expect(css).toContain(":focus-visible");
+    expect(css).toContain("@container chat-pane");
+    expect(css).toContain("@container code-pane");
+    expect(css).toContain("@starting-style");
+    expect(css).toContain("prefers-contrast: more");
+    expect(css).toContain("forced-colors: active");
+    expect(css).toContain("scrollbar-color:");
+    expect(css).toContain("color-mix(in oklab");
+    expect(css).not.toContain("color-mix(in oklch");
+  });
 });

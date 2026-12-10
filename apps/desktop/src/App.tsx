@@ -180,12 +180,9 @@ export function App({
     clientRef.current = new DaemonClient({ baseUrl: initialDaemonUrl });
   }
 
-  const [settings, setSettings] = useState<WorkbenchSettings>(() =>
-    loadWorkbenchSettings(),
-  );
   const hashState = (() => {
     if (typeof window === "undefined") {
-      return { view: undefined, cat: undefined, inspTab: undefined };
+      return { view: undefined, cat: undefined, inspTab: undefined, theme: undefined };
     }
     const raw = window.location.hash.replace(/^#/, "");
     if (raw === "settings-models") {
@@ -193,6 +190,7 @@ export function App({
         view: "settings" as ActivityView,
         cat: "models" as SettingsCategoryId,
         inspTab: undefined,
+        theme: undefined,
       };
     }
     if (raw === "preview") {
@@ -200,6 +198,7 @@ export function App({
         view: "agent" as ActivityView,
         cat: undefined,
         inspTab: "preview" as InspectorTab,
+        theme: undefined,
       };
     }
     if (raw === "code-right") {
@@ -207,6 +206,15 @@ export function App({
         view: "agent" as ActivityView,
         cat: undefined,
         inspTab: "code" as InspectorTab,
+        theme: "midnight" as const,
+      };
+    }
+    if (raw === "daylight") {
+      return {
+        view: "agent" as ActivityView,
+        cat: undefined,
+        inspTab: "diffs" as InspectorTab,
+        theme: "daylight" as const,
       };
     }
     if (raw === "flagship") {
@@ -214,6 +222,7 @@ export function App({
         view: "agent" as ActivityView,
         cat: undefined,
         inspTab: "diffs" as InspectorTab,
+        theme: "midnight" as const,
       };
     }
     if (
@@ -225,10 +234,15 @@ export function App({
       raw === "spaces" ||
       raw === "automations"
     ) {
-      return { view: raw as ActivityView, cat: undefined, inspTab: undefined };
+      return { view: raw as ActivityView, cat: undefined, inspTab: undefined, theme: undefined };
     }
-    return { view: undefined, cat: undefined, inspTab: undefined };
+    return { view: undefined, cat: undefined, inspTab: undefined, theme: undefined };
   })();
+
+  const [settings, setSettings] = useState<WorkbenchSettings>(() => {
+    const loaded = loadWorkbenchSettings();
+    return hashState.theme ? { ...loaded, theme: hashState.theme } : loaded;
+  });
 
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategoryId>(
     hashState.cat ?? "appearance",

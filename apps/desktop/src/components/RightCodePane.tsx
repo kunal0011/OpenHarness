@@ -94,9 +94,10 @@ export function RightCodePane({
       <div className="right-code-toolbar">
         <button
           type="button"
-          className={`btn btn-sm ${treeVisible ? "btn-primary" : "btn-ghost"}`}
+          className={`btn btn-sm ${treeVisible ? "btn-subtle is-active" : "btn-ghost"}`}
           onClick={() => setTreeVisible((v) => !v)}
           title="Toggle source file browser"
+          aria-pressed={treeVisible}
         >
           <PanelLeft size={12} />
           <span>{treeVisible ? "Hide Tree" : "Project Files"}</span>

@@ -114,6 +114,21 @@ const GROUP_LABELS: ReadonlyArray<{
   { key: "cloud", label: "Cloud Space" },
 ];
 
+function sessionStateLabel(state: ThreadProgressState): string {
+  switch (state) {
+    case "running":
+      return "Running";
+    case "approval":
+      return "Waiting approval";
+    case "unread_done":
+      return "Completed";
+    case "error":
+      return "Failed";
+    default:
+      return "Idle";
+  }
+}
+
 export function Sidebar({
   sessions,
   activeSessionId,
@@ -199,6 +214,7 @@ export function Sidebar({
         >
           <div className="session-item-row">
             <span className={`progress-dot state-${state}`} aria-hidden="true" />
+            <span className="sr-only">{sessionStateLabel(state)}: </span>
             <span className="session-title">
               {session.title || session.id}
             </span>
@@ -237,7 +253,6 @@ export function Sidebar({
       <div className="sidebar-section-header">
         <div>
           <div className="sidebar-panel-title">Projects</div>
-          <div className="sidebar-panel-sub">Workspaces &amp; Threads</div>
         </div>
         <div className="sidebar-head-actions">
           {onOpenInbox && (
@@ -246,6 +261,7 @@ export function Sidebar({
               className="btn btn-ghost btn-sm"
               onClick={onOpenInbox}
               title="Open Agent Inbox"
+              aria-label="Open Agent Inbox"
             >
               <Inbox size={12} />
               {inboxCount > 0 && <span className="badge">{inboxCount}</span>}
@@ -253,7 +269,7 @@ export function Sidebar({
           )}
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="btn btn-subtle btn-sm"
             onClick={() =>
               onAddProject ? onAddProject() : onNewSession("local")
             }

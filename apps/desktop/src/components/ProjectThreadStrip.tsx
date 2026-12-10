@@ -1,5 +1,5 @@
 import React from "react";
-import { GitBranch, Plus } from "lucide-react";
+import { AlertTriangle, Check, GitBranch, Plus, ShieldAlert } from "lucide-react";
 import type { DesktopSessionRecord, ThreadProgressState } from "../lib/types";
 
 export interface ProjectThreadStripProps {
@@ -31,7 +31,7 @@ function isWorktreeSession(session: DesktopSessionRecord): boolean {
   return meta.environment === "worktree" || meta.worktree === true;
 }
 
-export function ProjectThreadStrip({
+export const ProjectThreadStrip = React.memo(function ProjectThreadStrip({
   projectName,
   sessions,
   activeSessionId,
@@ -66,8 +66,18 @@ export function ProjectThreadStrip({
               title={`${title} · ${progressStateLabel(state)}`}
             >
               <span className={`progress-dot state-${state}`} aria-hidden="true" />
+              {state === "approval" && (
+                <ShieldAlert size={11} className="accent-icon" aria-hidden="true" />
+              )}
+              {state === "error" && (
+                <AlertTriangle size={11} className="tool-icon-fail" aria-hidden="true" />
+              )}
+              {state === "unread_done" && (
+                <Check size={10} className="tool-icon-ok" aria-hidden="true" />
+              )}
+              <span className="sr-only">{progressStateLabel(state)}: </span>
               <span className="thread-dot-title">{title}</span>
-              {wt && <GitBranch size={10} className="thread-dot-wt" />}
+              {wt && <GitBranch size={10} className="thread-dot-wt" aria-hidden="true" />}
             </button>
           );
         })}
@@ -97,4 +107,4 @@ export function ProjectThreadStrip({
       )}
     </div>
   );
-}
+});

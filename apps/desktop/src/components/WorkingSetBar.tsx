@@ -25,7 +25,7 @@ function summarizeHunkLines(diff: ProposedDiffEntry): {
   return { additions, deletions };
 }
 
-export function WorkingSetBar({
+export const WorkingSetBar = React.memo(function WorkingSetBar({
   diffs,
   onReviewDiff,
   onOpenCode,
@@ -118,4 +118,4 @@ export function WorkingSetBar({
       </div>
     </div>
   );
-}
+});

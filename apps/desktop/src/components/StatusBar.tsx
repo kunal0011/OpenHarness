@@ -15,7 +15,7 @@ export interface StatusBarProps {
   onOpenPalette: () => void;
 }
 
-export function StatusBar({
+export const StatusBar = React.memo(function StatusBar({
   connectionState,
   gitStatus,
   modelId,
@@ -80,4 +80,4 @@ export function StatusBar({
       </div>
     </footer>
   );
-}
+});

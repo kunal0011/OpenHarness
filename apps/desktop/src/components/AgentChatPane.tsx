@@ -5,11 +5,14 @@ import {
   Bot,
   Brain,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Compass,
   Copy,
   FileCode2,
   GitBranch,
+  GitCompare,
   GitMerge,
   Loader2,
   Plus,
@@ -90,24 +93,28 @@ const STARTER_PROMPTS: ReadonlyArray<{
   title: string;
   description: string;
   prompt: string;
+  Icon: React.ComponentType<{ size?: number }>;
 }> = [
   {
     title: "Architecture Audit",
     description: "Map entrypoints, packages, and data flow in this repo.",
     prompt:
       "Inspect this workspace structure and summarize the key packages, entrypoints, and architecture patterns.",
+    Icon: Compass,
   },
   {
     title: "Git Diff Review",
     description: "Inspect uncommitted changes and identify risks or regressions.",
     prompt:
       "Review the current uncommitted git changes in this repository and flag any bugs, edge cases, or missing tests.",
+    Icon: GitCompare,
   },
   {
     title: "Run & Fix Tests",
     description: "Execute tests inside the sandbox and summarize failures.",
     prompt:
       "Run the relevant unit tests for this workspace and report the exact pass/fail results.",
+    Icon: CheckCircle2,
   },
 ];
 
@@ -342,15 +349,20 @@ export function AgentChatPane({
 
             {showWelcomePrompts && (
               <div className="starter-grid">
-                {STARTER_PROMPTS.map((item) => (
+                {STARTER_PROMPTS.map(({ title, description, prompt, Icon }) => (
                   <button
-                    key={item.title}
+                    key={title}
                     type="button"
                     className="starter-card"
-                    onClick={() => onSendPrompt(item.prompt)}
+                    onClick={() => onSendPrompt(prompt)}
                   >
-                    <div className="starter-title">{item.title}</div>
-                    <div className="starter-desc">{item.description}</div>
+                    <div className="starter-card-head">
+                      <span className="starter-icon" aria-hidden="true">
+                        <Icon size={13} />
+                      </span>
+                      <div className="starter-title">{title}</div>
+                    </div>
+                    <div className="starter-desc">{description}</div>
                   </button>
                 ))}
               </div>
@@ -372,8 +384,11 @@ export function AgentChatPane({
             </div>
           </div>
         ) : (
-          messages.map((msg) => (
-            <article key={msg.id} className={`message-card role-${msg.role}`}>
+          messages.map((msg, idx) => (
+            <article
+              key={msg.id}
+              className={`message-card role-${msg.role}${idx < messages.length - 6 ? " is-deferred" : ""}`}
+            >
               <header className="message-head">
                 <span className="message-role">
                   {msg.role === "user"

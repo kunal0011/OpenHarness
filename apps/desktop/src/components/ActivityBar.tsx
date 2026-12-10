@@ -34,7 +34,7 @@ const PRIMARY_ITEMS: ReadonlyArray<{
   { id: "automations", label: "Automations & Cron", Icon: Clock },
 ];
 
-export function ActivityBar({
+export const ActivityBar = React.memo(function ActivityBar({
   activeView,
   inboxCount = 0,
   gitChangesCount,
@@ -86,4 +86,4 @@ export function ActivityBar({
       </div>
     </nav>
   );
-}
+});

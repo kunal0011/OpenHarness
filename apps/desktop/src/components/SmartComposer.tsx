@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useDeferredValue, useMemo, useState } from "react";
 import {
   Brain,
   ClipboardList,
@@ -32,6 +32,18 @@ export const SLASH_COMMANDS: ReadonlyArray<{
   { command: "/worktree", label: "/worktree", description: "Create isolated Git worktree thread" },
   { command: "/rewind", label: "/rewind", description: "Open ShadowGit Rewind Checkpoints" },
 ];
+
+const EFFORT_ITEMS = [
+  { id: "low", label: "Low Effort", badge: "fast" },
+  { id: "medium", label: "Medium Effort", badge: "balanced" },
+  { id: "high", label: "High Effort", badge: "deep" },
+  { id: "max", label: "Max Reasoning", badge: "opus" },
+] as const;
+
+const QUEUE_MODE_ITEMS = [
+  { id: "followUp", label: "Queue: followUp", description: "Wait for current turn to finish" },
+  { id: "steer", label: "Queue: steer", description: "Inject into next tool step mid-turn" },
+] as const;
 
 function flattenWorkspacePaths(
   nodes: readonly WorkspaceTreeNode[],
@@ -122,23 +134,26 @@ export function SmartComposer({
     return promptDraft.slice(1).toLowerCase();
   }, [promptDraft]);
 
+  const deferredMention = useDeferredValue(mentionMatch);
+  const deferredSlash = useDeferredValue(slashMatch);
+
   const fileSuggestions = useMemo(() => {
-    if (mentionMatch === null) return [];
-    const q = mentionMatch.toLowerCase();
+    if (deferredMention === null) return [];
+    const q = deferredMention.toLowerCase();
     return flatFiles
       .filter((p) => !q || p.toLowerCase().includes(q))
       .slice(0, 8);
-  }, [mentionMatch, flatFiles]);
+  }, [deferredMention, flatFiles]);
 
   const slashSuggestions = useMemo(() => {
-    if (slashMatch === null) return [];
+    if (deferredSlash === null) return [];
     return SLASH_COMMANDS.filter(
       (c) =>
-        !slashMatch ||
-        c.command.slice(1).startsWith(slashMatch) ||
-        c.description.toLowerCase().includes(slashMatch),
+        !deferredSlash ||
+        c.command.slice(1).startsWith(deferredSlash) ||
+        c.description.toLowerCase().includes(deferredSlash),
     );
-  }, [slashMatch]);
+  }, [deferredSlash]);
 
   const applyFileMention = (filePath: string) => {
     onAttachFile?.(filePath);
@@ -180,13 +195,6 @@ export function SmartComposer({
     [approvalModes],
   );
 
-  const effortItems = [
-    { id: "low", label: "Low Effort", badge: "fast" },
-    { id: "medium", label: "Medium Effort", badge: "balanced" },
-    { id: "high", label: "High Effort", badge: "deep" },
-    { id: "max", label: "Max Reasoning", badge: "opus" },
-  ];
-
   const utilPct = contextTelemetry?.utilizationPct ?? 0;
   const ringCircumference = 2 * Math.PI * 6;
   const ringOffset =
@@ -205,7 +213,9 @@ export function SmartComposer({
       }}
     >
       {statusNote && (
-        <div className="composer-status-banner">{statusNote}</div>
+        <div className="composer-status-banner" role="status" aria-live="polite">
+          {statusNote}
+        </div>
       )}
 
       {fileSuggestions.length > 0 && (
@@ -344,7 +354,7 @@ export function SmartComposer({
           {onEffortChange && (
             <PopoverMenu
               value={effort}
-              items={effortItems}
+              items={EFFORT_ITEMS}
               onSelect={(v) => onEffortChange(v as EffortLevel)}
               triggerIcon={<Brain size={11} />}
               triggerLabel={effort}
@@ -392,7 +402,7 @@ export function SmartComposer({
                   cy="8"
                   r="6"
                   fill="none"
-                  stroke="rgba(255,255,255,0.12)"
+                  stroke="var(--border-strong)"
                   strokeWidth="2"
                 />
                 <circle
@@ -413,10 +423,7 @@ export function SmartComposer({
 
           <PopoverMenu
             value={queueMode}
-            items={[
-              { id: "followUp", label: "Queue: followUp", description: "Wait for current turn to finish" },
-              { id: "steer", label: "Queue: steer", description: "Inject into next tool step mid-turn" },
-            ]}
+            items={QUEUE_MODE_ITEMS}
             onSelect={(v) => onQueueModeChange(v as "followUp" | "steer")}
             triggerLabel={queueMode === "steer" ? "Steer" : "FollowUp"}
             placement="top-right"

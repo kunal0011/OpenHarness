@@ -16,7 +16,7 @@ export interface PlanProgressCardProps {
   onApproveAndExecute?: () => void;
 }
 
-export function PlanProgressCard({
+export const PlanProgressCard = React.memo(function PlanProgressCard({
   steps,
   planMode,
   onApproveAndExecute,
@@ -74,4 +74,4 @@ export function PlanProgressCard({
       </ul>
     </div>
   );
-}
+});
