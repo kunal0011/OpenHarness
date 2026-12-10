@@ -8,10 +8,13 @@ import { z } from "zod";
 import {
   AgentEngine,
   CompactionPipeline,
+  CostTracker,
   EventBus,
   type HarnessEvent,
   LaneScheduler,
   MemoryManager,
+  ModelRegistry,
+  SpendCapExceededError,
 } from "../src/index";
 import { JsonlTree, SqliteStore } from "../../storage/src/index";
 import {
@@ -869,5 +872,329 @@ describe("AgentEngine", () => {
     // Tool result for mcp_weather is present in turn transcript
     const toolMessages = result.messages.filter((m) => m.role === "tool");
     expect(JSON.stringify(toolMessages)).toContain("sunny 22C");
+  });
+
+  test("supports mid-session setModel, setApprovalMode, and clamped setEffortLevel with EventBus events", async () => {
+    const eventBus = new EventBus();
+    const modelEvents: HarnessEvent[] = [];
+    const modeEvents: HarnessEvent[] = [];
+    eventBus.subscribe("model.changed", (e) => {
+      modelEvents.push(e);
+    });
+    eventBus.subscribe("mode.changed", (e) => {
+      modeEvents.push(e);
+    });
+
+    const seenModels: string[] = [];
+    const registry = new ModelRegistry({
+      providerFactories: {
+        anthropic: (modelName) =>
+          new MockLanguageModelV3({
+            modelId: modelName,
+            doStream: async () => {
+              seenModels.push(modelName);
+              return {
+                stream: makeTextStream([
+                  { type: "stream-start", warnings: [] },
+                  { type: "text-start", id: "t1" },
+                  { type: "text-delta", id: "t1", delta: `from:${modelName}` },
+                  { type: "text-end", id: "t1" },
+                  {
+                    type: "finish",
+                    finishReason: { unified: "stop", raw: "stop" },
+                    usage: usageV3(),
+                  },
+                ]),
+              };
+            },
+          }),
+      },
+    });
+
+    const initial = registry.resolve("anthropic/claude-opus-4-6");
+    const engine = new AgentEngine({
+      model: initial.model,
+      modelId: initial.modelId,
+      modelRegistry: registry,
+      eventBus,
+      effortLevel: "max",
+      approvalMode: "manual",
+    });
+
+    expect(engine.getModelId()).toBe("anthropic/claude-opus-4-6");
+    expect(engine.getEffortLevel()).toBe("max");
+    expect(engine.getApprovalMode()).toBe("manual");
+
+    const turn1 = await engine.runTurn("sess-dyn", "Turn 1");
+    expect(turn1.text).toBe("from:claude-opus-4-6");
+
+    engine.setModel("anthropic/claude-haiku-4-5", "sess-dyn");
+    engine.setApprovalMode("agent_auto", "sess-dyn");
+
+    expect(engine.getModelId()).toBe("anthropic/claude-haiku-4-5");
+    expect(engine.getEffortLevel()).toBe("high");
+    expect(engine.getApprovalMode()).toBe("agent_auto");
+
+    const turn2 = await engine.runTurn("sess-dyn", "Turn 2");
+    expect(turn2.text).toBe("from:claude-haiku-4-5-20251001");
+    expect(seenModels).toEqual([
+      "claude-opus-4-6",
+      "claude-haiku-4-5-20251001",
+    ]);
+
+    expect(modelEvents).toHaveLength(1);
+    expect(modelEvents[0]).toMatchObject({
+      type: "model.changed",
+      sessionId: "sess-dyn",
+      modelId: "anthropic/claude-haiku-4-5",
+      previousModelId: "anthropic/claude-opus-4-6",
+      effort: "high",
+    });
+
+    expect(modeEvents).toHaveLength(1);
+    expect(modeEvents[0]).toMatchObject({
+      type: "mode.changed",
+      sessionId: "sess-dyn",
+      mode: "agent_auto",
+      previousMode: "manual",
+    });
+  });
+
+  test("records step spend in CostTracker and throws SpendCapExceededError when sessionSpendCapUsd is exceeded", async () => {
+    const costTracker = new CostTracker({
+      customPricing: {
+        "test/expensive-model": {
+          inputCostPer1M: 1_000_000, // $1 per input token
+          outputCostPer1M: 0,
+        },
+      },
+    });
+
+    let step = 0;
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "noop",
+        description: "No-op",
+        inputSchema: z.object({}),
+        permission: "allow",
+        execute: async () => "ok",
+      }),
+    );
+
+    const model = new MockLanguageModelV3({
+      modelId: "test/expensive-model",
+      doStream: async () => {
+        step += 1;
+        if (step === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-budget",
+                toolName: "noop",
+                input: "{}",
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(2, 0), // $2.00
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "should-not-run" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(1, 0),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model,
+      modelId: "test/expensive-model",
+      toolRegistry: registry,
+      costTracker,
+      sessionSpendCapUsd: 1.5,
+    });
+
+    await expect(engine.runTurn("sess-cap", "Do work")).rejects.toThrow(
+      SpendCapExceededError,
+    );
+    // Step 1 ran and spent $2.00; Step 2 was blocked before calling the model
+    expect(step).toBe(1);
+    expect(costTracker.getSessionSpendUsd("sess-cap")).toBeCloseTo(2.0, 6);
+  });
+
+  test("aborts StreamingToolExecutor and strips provider thinking/reasoning parts before 529 fallback retry", async () => {
+    const registry = new ToolRegistry();
+    let abortedObserved = false;
+    let fallbackSawCleanToolExec = false;
+
+    registry.register(
+      defineTool({
+        name: "slow_probe",
+        description: "Checks abort signal",
+        inputSchema: z.object({ tag: z.string() }),
+        isConcurrencySafe: true,
+        permission: "allow",
+        execute: async ({ tag }, ctx) => {
+          if (tag === "primary-mid-stream") {
+            await new Promise<void>((resolve) => {
+              if (ctx.abortSignal.aborted) {
+                abortedObserved = true;
+                resolve();
+                return;
+              }
+              ctx.abortSignal.addEventListener(
+                "abort",
+                () => {
+                  abortedObserved = true;
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+            throw new Error("Aborted");
+          }
+          fallbackSawCleanToolExec = true;
+          return `ran:${tag}`;
+        },
+      }),
+    );
+
+    let executorAbortCount = 0;
+    const primaryModel = new MockLanguageModelV3({
+      modelId: "anthropic/claude-opus-4-6",
+      doStream: async () => ({
+        stream: makeTextStream([
+          { type: "stream-start", warnings: [] },
+          {
+            type: "tool-call",
+            toolCallId: "tc-orphan",
+            toolName: "slow_probe",
+            input: JSON.stringify({ tag: "primary-mid-stream" }),
+          },
+          {
+            type: "error",
+            error: new APICallError({
+              message: "Overloaded",
+              url: "https://api.anthropic.com/v1/messages",
+              requestBodyValues: {},
+              statusCode: 529,
+              responseHeaders: {},
+              isRetryable: true,
+            }),
+          },
+        ]),
+      }),
+    });
+
+    const fallbackPrompts: unknown[] = [];
+    let fallbackCall = 0;
+    const fallbackModel = new MockLanguageModelV3({
+      modelId: "openai/gpt-4o",
+      doStream: async (options) => {
+        fallbackCall += 1;
+        fallbackPrompts.push(options.prompt);
+        if (fallbackCall === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-fallback",
+                toolName: "slow_probe",
+                input: JSON.stringify({ tag: "fallback-step" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "fallback-complete" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model: primaryModel,
+      fallbackModels: [fallbackModel],
+      toolRegistry: registry,
+      createToolExecutor: (opts) => {
+        const exec = new StreamingToolExecutor({ ...opts, registry });
+        const origAbort = exec.abort.bind(exec);
+        exec.abort = (reason?: unknown) => {
+          executorAbortCount += 1;
+          origAbort(reason);
+        };
+        return exec;
+      },
+    });
+
+    const priorWithThinking = [
+      { role: "user", content: "Earlier question" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "reasoning",
+            text: "secret internal chain of thought",
+            providerOptions: {
+              anthropic: { signature: "sig-anthropic-123" },
+            },
+          },
+          {
+            type: "text",
+            text: "Earlier answer",
+            providerOptions: {
+              google: { thoughtSignature: "sig-google-456" },
+            },
+          },
+        ],
+      },
+    ] as unknown as ModelMessage[];
+
+    const result = await engine.runTurn("sess-529", "Continue safely", {
+      messages: priorWithThinking,
+    });
+
+    expect(result.text).toBe("fallback-complete");
+    // Step 1 and Step 2 each attempted primaryModel, failed with 529, and aborted their executor before falling back.
+    expect(executorAbortCount).toBe(2);
+    expect(abortedObserved).toBe(true);
+    expect(fallbackSawCleanToolExec).toBe(true);
+
+    const firstFallbackPromptStr = JSON.stringify(fallbackPrompts[0]);
+    expect(firstFallbackPromptStr).not.toContain("sig-anthropic-123");
+    expect(firstFallbackPromptStr).not.toContain("sig-google-456");
+    expect(firstFallbackPromptStr).not.toContain("secret internal chain of thought");
+    expect(firstFallbackPromptStr).toContain("Earlier answer");
+    // No orphaned tool result from tc-orphan in final messages
+    expect(JSON.stringify(result.messages)).not.toContain("tc-orphan");
   });
 });

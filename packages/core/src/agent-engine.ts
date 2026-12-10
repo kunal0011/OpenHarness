@@ -17,8 +17,15 @@ import {
 import type { EventBus } from "./event-bus";
 import type { LaneScheduler } from "./lane-scheduler";
 import { MemoryManager, type FrozenMemorySnapshot } from "./memory";
+import {
+  CostTracker,
+  FastModeStateMachine,
+  ModelRegistry,
+} from "./model-registry";
 import type {
+  ApprovalMode,
   ChannelSource,
+  EffortLevel,
   PermissionDecision,
   SessionId,
   TokenUsage,
@@ -117,6 +124,7 @@ export interface ToolExecutorLike {
     args: Record<string, unknown>;
   }): void;
   flushOrderedResults(): Promise<ToolExecutionResultLike[]>;
+  abort?(reason?: unknown): void;
 }
 
 /** Structural interface matching `@harness/tools` `ResultOffloader`. */
@@ -131,6 +139,7 @@ export type ToolExecutorFactory = (options: {
   workspaceDir: string;
   abortSignal?: AbortSignal;
   permissionCeiling?: PermissionDecision;
+  approvalMode?: ApprovalMode;
   agentDepth?: number;
   parentSessionId?: SessionId;
   eventBus?: EventBus;
@@ -138,8 +147,15 @@ export type ToolExecutorFactory = (options: {
 
 /** Configuration for {@link AgentEngine}. */
 export interface AgentEngineConfig {
-  model: LanguageModel;
-  fallbackModels?: LanguageModel[];
+  model?: LanguageModel;
+  modelId?: string;
+  fallbackModels?: Array<LanguageModel | string>;
+  modelRegistry?: ModelRegistry;
+  costTracker?: CostTracker;
+  sessionSpendCapUsd?: number;
+  effortLevel?: EffortLevel;
+  approvalMode?: ApprovalMode;
+  fastMode?: FastModeStateMachine;
   eventBus?: EventBus;
   laneScheduler?: LaneScheduler;
   store?: SessionStoreLike;
@@ -164,6 +180,11 @@ export interface RunTurnOptions {
   workspaceDir?: string;
   abortSignal?: AbortSignal;
   permissionCeiling?: PermissionDecision;
+  approvalMode?: ApprovalMode;
+  effortLevel?: EffortLevel;
+  modelRegistry?: ModelRegistry;
+  costTracker?: CostTracker;
+  sessionSpendCapUsd?: number;
   agentDepth?: number;
   parentSessionId?: SessionId;
   messages?: ModelMessage[];
@@ -200,14 +221,17 @@ function isRetryableStatus(statusCode: number | undefined): boolean {
   );
 }
 
-function isRetryableModelError(error: unknown): boolean {
+function isRetryableModelError(error: unknown, depth = 0): boolean {
+  if (depth > 4 || error == null) {
+    return false;
+  }
   if (APICallError.isInstance(error)) {
     return isRetryableStatus(error.statusCode);
   }
   if (RetryError.isInstance(error)) {
-    return isRetryableModelError(error.lastError);
+    return isRetryableModelError(error.lastError, depth + 1);
   }
-  if (typeof error === "object" && error !== null) {
+  if (typeof error === "object") {
     const record = error as Record<string, unknown>;
     const status =
       typeof record.statusCode === "number"
@@ -218,8 +242,100 @@ function isRetryableModelError(error: unknown): boolean {
     if (isRetryableStatus(status)) {
       return true;
     }
+    if (record.cause !== undefined) {
+      return isRetryableModelError(record.cause, depth + 1);
+    }
   }
   return false;
+}
+
+function extractRetryAfterMs(error: unknown): number | undefined {
+  if (APICallError.isInstance(error) && error.responseHeaders) {
+    const header =
+      error.responseHeaders["retry-after"] ??
+      error.responseHeaders["Retry-After"];
+    if (header !== undefined) {
+      const seconds = Number(header);
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        return seconds * 1000;
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractModelId(model: LanguageModel): string {
+  if (typeof model === "string") {
+    return model;
+  }
+  if (
+    typeof model === "object" &&
+    model !== null &&
+    "modelId" in model &&
+    typeof (model as { modelId?: unknown }).modelId === "string"
+  ) {
+    return (model as { modelId: string }).modelId;
+  }
+  return "unknown";
+}
+
+const THINKING_PART_TYPES = new Set([
+  "reasoning",
+  "reasoning-file",
+  "thinking",
+  "redacted_thinking",
+]);
+
+/**
+ * Strips provider-specific reasoning/thinking blocks and signature metadata
+ * from `messages` so a cross-provider or cross-model fallback retry cannot
+ * fail signature validation.
+ */
+export function sanitizeMessagesForFallback(
+  messages: readonly ModelMessage[],
+): ModelMessage[] {
+  return messages.map((message) => {
+    const record = message as unknown as Record<string, unknown>;
+    const { providerOptions: _msgOpts, ...baseMessage } = record;
+
+    if (!Array.isArray(message.content)) {
+      return baseMessage as unknown as ModelMessage;
+    }
+
+    const sanitizedParts: unknown[] = [];
+    for (const part of message.content as readonly unknown[]) {
+      if (typeof part !== "object" || part === null) {
+        continue;
+      }
+      const partObj = part as Record<string, unknown>;
+      const partType =
+        typeof partObj.type === "string" ? partObj.type : undefined;
+      if (partType && THINKING_PART_TYPES.has(partType)) {
+        continue;
+      }
+      const {
+        providerOptions: _pOpts,
+        providerMetadata: _pMeta,
+        signature: _sig,
+        thoughtSignature: _tSig,
+        ...cleanPart
+      } = partObj;
+      sanitizedParts.push(cleanPart);
+    }
+
+    if (message.role === "assistant" && sanitizedParts.length === 0) {
+      return {
+        ...baseMessage,
+        role: "assistant",
+        content: "",
+      } as ModelMessage;
+    }
+
+    return {
+      ...baseMessage,
+      content: sanitizedParts,
+    } as unknown as ModelMessage;
+  });
 }
 
 function formatErrorMessage(error: unknown): string {
@@ -321,14 +437,37 @@ function createInlineFallbackExecutor(options: {
     toolName: string;
     args: Record<string, unknown>;
   }> = [];
+  let aborted = false;
+  const internalAbortController = new AbortController();
+
+  const effectiveSignal = options.abortSignal
+    ? AbortSignal.any([options.abortSignal, internalAbortController.signal])
+    : internalAbortController.signal;
 
   return {
     push(toolCall) {
       queue.push(toolCall);
     },
+    abort(reason) {
+      aborted = true;
+      if (!internalAbortController.signal.aborted) {
+        internalAbortController.abort(reason ?? new Error("Executor aborted"));
+      }
+    },
     async flushOrderedResults() {
       const results: ToolExecutionResultLike[] = [];
       for (const call of queue) {
+        if (aborted || effectiveSignal.aborted) {
+          results.push({
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            ok: false,
+            error: "Tool execution aborted",
+            aborted: true,
+            durationMs: 0,
+          });
+          continue;
+        }
         const startedAt = Date.now();
         options.eventBus?.emit({
           type: "tool.call_started",
@@ -403,8 +542,7 @@ function createInlineFallbackExecutor(options: {
             turnId: options.turnId,
             toolCallId: call.toolCallId,
             workspaceDir: options.workspaceDir,
-            abortSignal:
-              options.abortSignal ?? new AbortController().signal,
+            abortSignal: effectiveSignal,
             permissionCeiling: options.permissionCeiling,
             agentDepth: options.agentDepth,
             parentSessionId: options.parentSessionId,
@@ -467,8 +605,16 @@ function createInlineFallbackExecutor(options: {
  * `CompactionPipeline`, `MemoryManager`, `JsonlTree`, and `SqliteStore`.
  */
 export class AgentEngine {
-  private readonly model: LanguageModel;
-  private readonly fallbackModels: readonly LanguageModel[];
+  private currentModel: LanguageModel;
+  private currentModelId: string;
+  private readonly fallbackModels: ReadonlyArray<LanguageModel | string>;
+  private readonly modelRegistry?: ModelRegistry;
+  private readonly costTracker?: CostTracker;
+  private readonly sessionSpendCapUsd?: number;
+  private effortLevel: EffortLevel;
+  private hasExplicitEffort: boolean;
+  private approvalMode: ApprovalMode;
+  private readonly fastMode?: FastModeStateMachine;
   private readonly eventBus?: EventBus;
   private readonly laneScheduler?: LaneScheduler;
   private readonly store?: SessionStoreLike;
@@ -484,9 +630,34 @@ export class AgentEngine {
   private readonly maxSteps: number;
   private readonly contextBudget?: CompactionBudget;
   private readonly maxRetries?: number;
+  private activeSessionId?: SessionId;
 
   constructor(config: AgentEngineConfig) {
-    this.model = config.model;
+    this.modelRegistry = config.modelRegistry;
+    this.costTracker = config.costTracker;
+    this.sessionSpendCapUsd = config.sessionSpendCapUsd;
+    this.effortLevel = config.effortLevel ?? "medium";
+    this.hasExplicitEffort = config.effortLevel !== undefined;
+    this.approvalMode = config.approvalMode ?? "manual";
+    this.fastMode = config.fastMode;
+
+    if (config.model) {
+      this.currentModel = config.model;
+      this.currentModelId = config.modelId ?? extractModelId(config.model);
+    } else if (config.modelRegistry) {
+      const targetId =
+        config.modelId ?? config.modelRegistry.resolveModelId({});
+      const resolved = config.modelRegistry.resolve(targetId, {
+        effort: this.effortLevel,
+      });
+      this.currentModel = resolved.model;
+      this.currentModelId = resolved.modelId;
+    } else {
+      throw new Error(
+        "AgentEngine requires either `model` or `modelRegistry` in config",
+      );
+    }
+
     this.fallbackModels = config.fallbackModels ?? [];
     this.eventBus = config.eventBus;
     this.laneScheduler = config.laneScheduler;
@@ -503,6 +674,71 @@ export class AgentEngine {
     this.maxSteps = config.maxSteps ?? DEFAULT_MAX_STEPS;
     this.contextBudget = config.contextBudget;
     this.maxRetries = config.maxRetries;
+  }
+
+  /** Switches the active model (by `LanguageModel` instance or registry ID) and emits `model.changed`. */
+  setModel(modelOrId: LanguageModel | string, sessionId?: SessionId): void {
+    const previousModelId = this.currentModelId;
+    if (typeof modelOrId === "string") {
+      const registry = this.modelRegistry ?? new ModelRegistry();
+      const resolved = registry.resolve(modelOrId, {
+        effort: this.effortLevel,
+      });
+      this.currentModel = resolved.model;
+      this.currentModelId = resolved.modelId;
+    } else {
+      this.currentModel = modelOrId;
+      this.currentModelId = extractModelId(modelOrId);
+    }
+
+    this.eventBus?.emit({
+      type: "model.changed",
+      sessionId: sessionId ?? this.activeSessionId ?? "default",
+      modelId: this.currentModelId,
+      previousModelId,
+      effort: this.getEffortLevel(),
+      timestamp: Date.now(),
+    });
+  }
+
+  /** Returns the active model identifier. */
+  getModelId(): string {
+    return this.currentModelId;
+  }
+
+  /** Sets the desired reasoning effort level for subsequent model steps. */
+  setEffortLevel(effort: EffortLevel): void {
+    this.effortLevel = effort;
+    this.hasExplicitEffort = true;
+  }
+
+  /** Returns the effective effort level, clamped to the active model's capabilities when a registry is configured. */
+  getEffortLevel(): EffortLevel {
+    if (this.modelRegistry) {
+      return this.modelRegistry.clampEffort(
+        this.currentModelId,
+        this.effortLevel,
+      );
+    }
+    return this.effortLevel;
+  }
+
+  /** Updates the session approval mode and emits `mode.changed`. */
+  setApprovalMode(mode: ApprovalMode, sessionId?: SessionId): void {
+    const previousMode = this.approvalMode;
+    this.approvalMode = mode;
+    this.eventBus?.emit({
+      type: "mode.changed",
+      sessionId: sessionId ?? this.activeSessionId ?? "default",
+      mode,
+      previousMode,
+      timestamp: Date.now(),
+    });
+  }
+
+  /** Returns the current approval mode. */
+  getApprovalMode(): ApprovalMode {
+    return this.approvalMode;
   }
 
   /**
@@ -642,6 +878,14 @@ export class AgentEngine {
     const channel = options.channel ?? "cli";
     const workspaceDir = options.workspaceDir ?? this.workspaceDir;
     const permissionCeiling = options.permissionCeiling ?? "ask";
+    const approvalMode = options.approvalMode ?? this.approvalMode;
+    const requestedEffort =
+      options.effortLevel ??
+      (this.hasExplicitEffort ? this.effortLevel : undefined);
+    const activeModelRegistry = options.modelRegistry ?? this.modelRegistry;
+    const activeCostTracker = options.costTracker ?? this.costTracker;
+    const activeSpendCapUsd =
+      options.sessionSpendCapUsd ?? this.sessionSpendCapUsd;
     const maxSteps = options.maxSteps ?? this.maxSteps;
     const budget = options.contextBudget ?? this.contextBudget;
     const tree = this.resolveTree(sessionId);
@@ -702,12 +946,15 @@ export class AgentEngine {
     let compactionTier: CompactionTier = "none";
     let handoffSummary: string | undefined;
 
+    this.activeSessionId = sessionId;
     try {
       while (true) {
         if (steps >= maxSteps) {
           throw new Error(`AgentEngine exceeded maxSteps (${maxSteps})`);
         }
         steps += 1;
+
+        activeCostTracker?.assertWithinBudget(sessionId, activeSpendCapUsd);
 
         if (budget) {
           const compactResult = await this.compaction.compactIfNeeded(
@@ -745,6 +992,9 @@ export class AgentEngine {
           turnId,
           workspaceDir,
           permissionCeiling,
+          approvalMode,
+          effortLevel: requestedEffort,
+          modelRegistry: activeModelRegistry,
           agentDepth: options.agentDepth,
           parentSessionId: options.parentSessionId,
           abortSignal: options.abortSignal,
@@ -752,6 +1002,12 @@ export class AgentEngine {
           messages,
           tools: aiTools,
         });
+
+        activeCostTracker?.recordUsage(
+          sessionId,
+          stepOutcome.modelId,
+          stepOutcome.usage,
+        );
 
         fullText += stepOutcome.text;
         totalUsage.inputTokens += stepOutcome.usage.inputTokens;
@@ -912,7 +1168,28 @@ export class AgentEngine {
         timestamp: Date.now(),
       });
       throw error;
+    } finally {
+      this.activeSessionId = undefined;
     }
+  }
+
+  private resolveStepCandidates(
+    registry: ModelRegistry | undefined,
+    effortLevel: EffortLevel | undefined,
+  ): Array<{ model: LanguageModel; modelId: string }> {
+    const candidates: Array<{ model: LanguageModel; modelId: string }> = [
+      { model: this.currentModel, modelId: this.currentModelId },
+    ];
+    for (const fb of this.fallbackModels) {
+      if (typeof fb === "string") {
+        const resolver = registry ?? new ModelRegistry();
+        const resolved = resolver.resolve(fb, { effort: effortLevel });
+        candidates.push({ model: resolved.model, modelId: resolved.modelId });
+      } else {
+        candidates.push({ model: fb, modelId: extractModelId(fb) });
+      }
+    }
+    return candidates;
   }
 
   private async runStepWithFallback(params: {
@@ -920,6 +1197,9 @@ export class AgentEngine {
     turnId: TurnId;
     workspaceDir: string;
     permissionCeiling: PermissionDecision;
+    approvalMode?: ApprovalMode;
+    effortLevel?: EffortLevel;
+    modelRegistry?: ModelRegistry;
     agentDepth?: number;
     parentSessionId?: SessionId;
     abortSignal?: AbortSignal;
@@ -927,26 +1207,53 @@ export class AgentEngine {
     messages: readonly ModelMessage[];
     tools?: ToolSet;
   }): Promise<{
+    modelId: string;
     text: string;
     toolCalls: PendingToolCall[];
     toolResults: ToolExecutionResultLike[];
     usage: TokenUsage;
   }> {
-    const models: LanguageModel[] = [this.model, ...this.fallbackModels];
+    const candidates = this.resolveStepCandidates(
+      params.modelRegistry,
+      params.effortLevel,
+    );
     const effectiveMaxRetries =
       this.maxRetries ?? (this.fallbackModels.length > 0 ? 0 : 2);
 
     let lastError: unknown;
-    for (let i = 0; i < models.length; i += 1) {
-      const candidate = models[i]!;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidate = candidates[i]!;
+      const isFallback = i > 0;
+      const candidateMessages = isFallback
+        ? sanitizeMessagesForFallback(params.messages)
+        : params.messages;
+      const candidateEffort =
+        params.effortLevel !== undefined
+          ? params.modelRegistry
+            ? params.modelRegistry.clampEffort(
+                candidate.modelId,
+                params.effortLevel,
+              )
+            : params.effortLevel
+          : undefined;
+
       try {
-        return await this.executeSingleStep(candidate, {
+        const outcome = await this.executeSingleStep(candidate.model, {
           ...params,
+          messages: candidateMessages,
+          effortLevel: candidateEffort,
           maxRetries: effectiveMaxRetries,
         });
+        return {
+          ...outcome,
+          modelId: candidate.modelId,
+        };
       } catch (error) {
         lastError = error;
-        const hasMoreFallbacks = i < models.length - 1;
+        if (isRetryableModelError(error)) {
+          this.fastMode?.recordRateLimit(extractRetryAfterMs(error));
+        }
+        const hasMoreFallbacks = i < candidates.length - 1;
         if (hasMoreFallbacks && isRetryableModelError(error)) {
           continue;
         }
@@ -964,6 +1271,8 @@ export class AgentEngine {
       turnId: TurnId;
       workspaceDir: string;
       permissionCeiling: PermissionDecision;
+      approvalMode?: ApprovalMode;
+      effortLevel?: EffortLevel;
       agentDepth?: number;
       parentSessionId?: SessionId;
       abortSignal?: AbortSignal;
@@ -985,6 +1294,7 @@ export class AgentEngine {
           workspaceDir: params.workspaceDir,
           abortSignal: params.abortSignal,
           permissionCeiling: params.permissionCeiling,
+          approvalMode: params.approvalMode,
           agentDepth: params.agentDepth,
           parentSessionId: params.parentSessionId,
           eventBus: this.eventBus,
@@ -1001,84 +1311,92 @@ export class AgentEngine {
           eventBus: this.eventBus,
         });
 
-    const result = streamText({
-      model,
-      system: params.systemPrompt,
-      messages: [...params.messages],
-      tools: params.tools,
-      abortSignal: params.abortSignal,
-      maxRetries: params.maxRetries,
-    });
+    try {
+      const result = streamText({
+        model,
+        system: params.systemPrompt,
+        messages: [...params.messages],
+        tools: params.tools,
+        abortSignal: params.abortSignal,
+        maxRetries: params.maxRetries,
+        ...(params.effortLevel !== undefined
+          ? { reasoning: params.effortLevel }
+          : {}),
+      });
 
-    let text = "";
-    const toolCalls: PendingToolCall[] = [];
-    const usage: TokenUsage = {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-    };
+      let text = "";
+      const toolCalls: PendingToolCall[] = [];
+      const usage: TokenUsage = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      };
 
-    for await (const part of result.fullStream) {
-      switch (part.type) {
-        case "text-delta": {
-          text += part.text;
-          this.eventBus?.emit({
-            type: "text.delta",
-            sessionId: params.sessionId,
-            turnId: params.turnId,
-            delta: part.text,
-            timestamp: Date.now(),
-          });
-          break;
-        }
-        case "reasoning-delta": {
-          this.eventBus?.emit({
-            type: "thinking.delta",
-            sessionId: params.sessionId,
-            turnId: params.turnId,
-            delta: part.text,
-            timestamp: Date.now(),
-          });
-          break;
-        }
-        case "tool-call": {
-          const args = normalizeInputRecord(part.input);
-          toolCalls.push({
-            toolCallId: part.toolCallId,
-            toolName: part.toolName,
-            input: args,
-          });
-          executor.push({
-            toolCallId: part.toolCallId,
-            toolName: part.toolName,
-            args,
-          });
-          break;
-        }
-        case "finish": {
-          usage.inputTokens = part.totalUsage.inputTokens ?? 0;
-          usage.outputTokens = part.totalUsage.outputTokens ?? 0;
-          usage.cacheReadTokens =
-            part.totalUsage.inputTokenDetails?.cacheReadTokens ?? 0;
-          usage.cacheWriteTokens =
-            part.totalUsage.inputTokenDetails?.cacheWriteTokens ?? 0;
-          break;
-        }
-        case "error": {
-          throw part.error;
+      for await (const part of result.fullStream) {
+        switch (part.type) {
+          case "text-delta": {
+            text += part.text;
+            this.eventBus?.emit({
+              type: "text.delta",
+              sessionId: params.sessionId,
+              turnId: params.turnId,
+              delta: part.text,
+              timestamp: Date.now(),
+            });
+            break;
+          }
+          case "reasoning-delta": {
+            this.eventBus?.emit({
+              type: "thinking.delta",
+              sessionId: params.sessionId,
+              turnId: params.turnId,
+              delta: part.text,
+              timestamp: Date.now(),
+            });
+            break;
+          }
+          case "tool-call": {
+            const args = normalizeInputRecord(part.input);
+            toolCalls.push({
+              toolCallId: part.toolCallId,
+              toolName: part.toolName,
+              input: args,
+            });
+            executor.push({
+              toolCallId: part.toolCallId,
+              toolName: part.toolName,
+              args,
+            });
+            break;
+          }
+          case "finish": {
+            usage.inputTokens = part.totalUsage.inputTokens ?? 0;
+            usage.outputTokens = part.totalUsage.outputTokens ?? 0;
+            usage.cacheReadTokens =
+              part.totalUsage.inputTokenDetails?.cacheReadTokens ?? 0;
+            usage.cacheWriteTokens =
+              part.totalUsage.inputTokenDetails?.cacheWriteTokens ?? 0;
+            break;
+          }
+          case "error": {
+            throw part.error;
+          }
         }
       }
+
+      const toolResults =
+        toolCalls.length > 0 ? await executor.flushOrderedResults() : [];
+
+      return {
+        text,
+        toolCalls,
+        toolResults,
+        usage,
+      };
+    } catch (error) {
+      executor.abort?.(error);
+      throw error;
     }
-
-    const toolResults =
-      toolCalls.length > 0 ? await executor.flushOrderedResults() : [];
-
-    return {
-      text,
-      toolCalls,
-      toolResults,
-      usage,
-    };
   }
 }
