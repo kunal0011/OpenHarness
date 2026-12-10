@@ -271,6 +271,13 @@ export interface ListAuditLogsInput {
   limit?: number;
 }
 
+export interface EventLogEntry {
+  eventId: number;
+  sessionId: SessionId;
+  event: Record<string, unknown>;
+  timestamp: number;
+}
+
 interface SessionRow {
   id: string;
   title: string | null;
@@ -376,6 +383,13 @@ interface AuditLogRow {
   input_hash: string | null;
   output_diff_hash: string | null;
   provenance_refs_json: string;
+}
+
+interface EventReplayLogRow {
+  event_id: number;
+  session_id: string;
+  event_json: string;
+  timestamp: number;
 }
 
 interface SearchRow {
@@ -764,6 +778,16 @@ export class SqliteStore {
 
       CREATE INDEX IF NOT EXISTS idx_audit_log_space_ts
         ON audit_log(space_id, timestamp);
+
+      CREATE TABLE IF NOT EXISTS event_replay_log (
+        event_id INTEGER PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        event_json TEXT NOT NULL,
+        timestamp INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_event_replay_log_session_event
+        ON event_replay_log(session_id, event_id);
     `);
   }
 
@@ -1815,6 +1839,67 @@ export class SqliteStore {
       )
       .all(input.spaceId, limit);
     return rows.map(mapAuditLogRow);
+  }
+
+  /** Appends an ordered runtime event into the durable `event_replay_log` table. */
+  appendEventLog(
+    sessionId: SessionId,
+    eventId: number,
+    event: Record<string, unknown>,
+    timestamp = Date.now(),
+  ): EventLogEntry {
+    const clonedEvent = { ...event };
+    this.db
+      .query(
+        `INSERT INTO event_replay_log (event_id, session_id, event_json, timestamp)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(event_id) DO UPDATE SET
+           session_id = excluded.session_id,
+           event_json = excluded.event_json,
+           timestamp = excluded.timestamp`,
+      )
+      .run(eventId, sessionId, JSON.stringify(clonedEvent), timestamp);
+
+    return {
+      eventId,
+      sessionId,
+      event: clonedEvent,
+      timestamp,
+    };
+  }
+
+  /** Lists persisted replay events strictly after `lastEventId` in ascending order. */
+  listEventsSince(
+    sessionId: SessionId | undefined,
+    lastEventId: number,
+    limit = 500,
+  ): EventLogEntry[] {
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 500;
+    const rows =
+      sessionId !== undefined && sessionId !== "*"
+        ? this.db
+            .query<EventReplayLogRow, [string, number, number]>(
+              `SELECT * FROM event_replay_log
+               WHERE session_id = ? AND event_id > ?
+               ORDER BY event_id ASC
+               LIMIT ?`,
+            )
+            .all(sessionId, lastEventId, safeLimit)
+        : this.db
+            .query<EventReplayLogRow, [number, number]>(
+              `SELECT * FROM event_replay_log
+               WHERE event_id > ?
+               ORDER BY event_id ASC
+               LIMIT ?`,
+            )
+            .all(lastEventId, safeLimit);
+
+    return rows.map((row) => ({
+      eventId: row.event_id,
+      sessionId: row.session_id,
+      event: parseMetadata(row.event_json) ?? {},
+      timestamp: row.timestamp,
+    }));
   }
 
   /** Closes the underlying SQLite connection. */

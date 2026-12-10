@@ -45,9 +45,11 @@ import type { ApprovalPolicyEngine } from "@harness/sandbox";
 import type {
   CheckpointManager,
   CreateSessionInput,
+  EventLogEntry,
   PairingStatus,
   SessionRecord,
   SqliteStore,
+  StorageAdapter,
 } from "@harness/storage";
 import type {
   ChannelAdapter,
@@ -73,7 +75,27 @@ import {
 
 export const DEFAULT_GATEWAY_HOST = "127.0.0.1";
 export const DEFAULT_GATEWAY_PORT = 18789;
+export const DEFAULT_CLOUD_GATEWAY_HOST = "0.0.0.0";
+export const DEFAULT_CLOUD_GATEWAY_PORT = 8080;
+export const DEFAULT_MAX_REPLAY_EVENTS = 500;
 const DEFAULT_PERMISSION_TIMEOUT_MS = 60_000;
+
+/** GCP Cloud Logging severity levels. */
+export type LogSeverity =
+  | "DEBUG"
+  | "INFO"
+  | "NOTICE"
+  | "WARNING"
+  | "ERROR"
+  | "CRITICAL"
+  | "ALERT"
+  | "EMERGENCY";
+
+/** Fixed-window per-client rate limiting configuration. */
+export interface RateLimitConfig {
+  maxRequests: number;
+  windowMs: number;
+}
 
 /** Request payload for submitting a turn through the Gateway. */
 export interface GatewayTurnRequest {
@@ -133,6 +155,20 @@ export interface GatewayServerOptions {
   spaceManager?: SpaceManager;
   roomManager?: RoomManager;
   authMiddleware?: AuthMiddleware;
+  /** Enables Cloud Run defaults (`0.0.0.0` + `PORT ?? 8080`) and cloud hardening features. */
+  cloudMode?: boolean;
+  /** Strict CORS allowlist; `Access-Control-Allow-Origin` is emitted ONLY for matching origins. */
+  corsAllowedOrigins?: string[];
+  /** Per-client fixed-window HTTP rate limiter (excludes `/health`). */
+  rateLimit?: RateLimitConfig;
+  /** Unified storage adapter for durable replay logs & session metadata (SQLite or Firestore+GCS). */
+  storageAdapter?: StorageAdapter;
+  /** Maximum number of events retained in the in-memory replay ring buffer. Defaults to 500. */
+  maxReplayEvents?: number;
+  /** When true, emits single-line GCP Cloud Logging JSON lifecycle logs. */
+  structuredLogging?: boolean;
+  /** Optional custom sink for `logStructured` output (defaults to `console.log`). */
+  logSink?: (line: string) => void;
   /** Default fail-closed timeout (ms) for interactive permission prompts. Defaults to 60000ms. */
   permissionTimeoutMs?: number;
   /** Optional custom turn handler used when `agentEngine` is not provided. */
@@ -152,7 +188,8 @@ export type GatewayServerConfig = GatewayServerOptions;
 interface WsClientData {
   clientId: string;
   sessionId?: SessionId;
-  unsubscribe?: Unsubscribe;
+  lastEventId?: number;
+  lastSentEventId?: number;
   roomSpaceId?: string;
   actor?: ActorIdentity;
 }
@@ -166,7 +203,9 @@ interface PendingPermission {
 }
 
 interface ActiveSseStream {
-  unsubscribe: Unsubscribe;
+  sessionId?: SessionId;
+  lastSentEventId: number;
+  sendEvent: (eventId: number, event: HarnessEvent) => void;
   close: () => void;
 }
 
@@ -342,6 +381,7 @@ function extractDispatchText(result: unknown): string | undefined {
 export class GatewayServer implements GatewayHandle {
   readonly hostname: string;
   readonly configuredPort: number;
+  readonly cloudMode: boolean;
   readonly eventBus: EventBus;
   readonly laneScheduler: LaneScheduler;
   readonly pairing: PairingManager;
@@ -349,6 +389,7 @@ export class GatewayServer implements GatewayHandle {
 
   private readonly agentEngine?: GatewayServerOptions["agentEngine"];
   private readonly store?: SqliteStore;
+  private readonly storageAdapterInstance?: StorageAdapter;
   private readonly cron?: CronScheduler;
   private readonly approvalPolicyEngine?: ApprovalPolicyEngine;
   private readonly checkpointMgr?: CheckpointManager;
@@ -361,6 +402,11 @@ export class GatewayServer implements GatewayHandle {
   private readonly spaceMgr?: SpaceManager;
   private readonly roomMgr?: RoomManager;
   private readonly authMiddlewareInstance?: AuthMiddleware;
+  private readonly corsAllowedOrigins: Set<string>;
+  private readonly rateLimitConfig?: RateLimitConfig;
+  private readonly maxReplayEvents: number;
+  private readonly structuredLogging: boolean;
+  private readonly logSink: (line: string) => void;
   private readonly permissionTimeoutMs: number;
   private readonly onTurn?: (
     request: GatewayTurnRequest,
@@ -377,18 +423,37 @@ export class GatewayServer implements GatewayHandle {
   private readonly wsClients = new Set<ServerWebSocket<WsClientData>>();
   private readonly sseStreams = new Set<ActiveSseStream>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  private readonly rateLimitBuckets = new Map<
+    string,
+    { count: number; resetAt: number }
+  >();
+  private readonly replayBuffer: EventLogEntry[] = [];
 
+  private nextEventId = 1;
+  private eventBusReplayUnsub: Unsubscribe | null = null;
   private server: Server<WsClientData> | null = null;
   private started = false;
 
   constructor(options: GatewayServerOptions = {}) {
-    this.hostname = options.hostname ?? DEFAULT_GATEWAY_HOST;
-    this.configuredPort = options.port ?? DEFAULT_GATEWAY_PORT;
+    this.cloudMode = options.cloudMode ?? false;
+    const envPort =
+      process.env.PORT !== undefined ? Number(process.env.PORT) : Number.NaN;
+    const defaultCloudPort =
+      Number.isFinite(envPort) && envPort >= 0
+        ? envPort
+        : DEFAULT_CLOUD_GATEWAY_PORT;
+    this.hostname =
+      options.hostname ??
+      (this.cloudMode ? DEFAULT_CLOUD_GATEWAY_HOST : DEFAULT_GATEWAY_HOST);
+    this.configuredPort =
+      options.port ??
+      (this.cloudMode ? defaultCloudPort : DEFAULT_GATEWAY_PORT);
     this.eventBus = options.eventBus ?? new EventBus();
     this.laneScheduler =
       options.laneScheduler ?? new LaneScheduler({ eventBus: this.eventBus });
     this.agentEngine = options.agentEngine;
     this.store = options.store;
+    this.storageAdapterInstance = options.storageAdapter;
     this.pairing =
       options.pairing ?? new PairingManager({ store: options.store });
     this.cron = options.cronScheduler ?? options.cron;
@@ -403,11 +468,20 @@ export class GatewayServer implements GatewayHandle {
     this.spaceMgr = options.spaceManager;
     this.roomMgr = options.roomManager;
     this.authMiddlewareInstance = options.authMiddleware;
+    this.corsAllowedOrigins = new Set(options.corsAllowedOrigins ?? []);
+    this.rateLimitConfig = options.rateLimit;
+    this.maxReplayEvents =
+      options.maxReplayEvents !== undefined && options.maxReplayEvents >= 0
+        ? Math.floor(options.maxReplayEvents)
+        : DEFAULT_MAX_REPLAY_EVENTS;
+    this.structuredLogging = options.structuredLogging ?? false;
+    this.logSink = options.logSink ?? ((line) => console.log(line));
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
     this.onTurn = options.onTurn;
     this.onWebhook = options.onWebhook;
 
+    this.attachEventBusReplayListener();
     this.app = this.buildApp();
   }
 
@@ -463,6 +537,29 @@ export class GatewayServer implements GatewayHandle {
     return this.authMiddlewareInstance;
   }
 
+  get storageAdapter(): StorageAdapter | undefined {
+    return this.storageAdapterInstance;
+  }
+
+  /**
+   * Outputs a single-line GCP Cloud Logging structured JSON entry
+   * (`{ severity, message, timestamp, ...fields }`).
+   */
+  logStructured(
+    severity: LogSeverity | string,
+    message: string,
+    fields: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    const entry: Record<string, unknown> = {
+      ...fields,
+      severity,
+      message,
+      timestamp: new Date().toISOString(),
+    };
+    this.logSink(JSON.stringify(entry));
+    return entry;
+  }
+
   /** Active bound port (available after `start()`). */
   get port(): number {
     return this.server?.port ?? this.configuredPort;
@@ -483,6 +580,9 @@ export class GatewayServer implements GatewayHandle {
       };
     }
 
+    this.attachEventBusReplayListener();
+    await this.hydrateReplayBufferFromStorage();
+
     const self = this;
     this.server = Bun.serve<WsClientData>({
       hostname: this.hostname,
@@ -491,10 +591,22 @@ export class GatewayServer implements GatewayHandle {
         const url = new URL(req.url);
         if (url.pathname === "/ws") {
           const sessionId = url.searchParams.get("sessionId") ?? undefined;
+          const rawLastEventId = url.searchParams.get("lastEventId");
+          const parsedLastEventId =
+            rawLastEventId !== null && rawLastEventId.trim() !== ""
+              ? Number.parseInt(rawLastEventId, 10)
+              : undefined;
+          const lastEventId =
+            parsedLastEventId !== undefined &&
+            Number.isFinite(parsedLastEventId) &&
+            parsedLastEventId >= 0
+              ? parsedLastEventId
+              : undefined;
           const upgraded = server.upgrade(req, {
             data: {
               clientId: crypto.randomUUID(),
               sessionId,
+              lastEventId,
             },
           });
           if (upgraded) {
@@ -525,6 +637,14 @@ export class GatewayServer implements GatewayHandle {
 
     this.cron?.start();
 
+    if (this.structuredLogging) {
+      this.logStructured("INFO", "GatewayServer started", {
+        hostname: this.hostname,
+        port: this.port,
+        cloudMode: this.cloudMode,
+      });
+    }
+
     return {
       hostname: this.hostname,
       port: this.port,
@@ -532,9 +652,51 @@ export class GatewayServer implements GatewayHandle {
     };
   }
 
+  /**
+   * Performs a SIGTERM-ready graceful shutdown: notifies active WS clients with
+   * `{ type: "server.draining" }`, sends WebSocket close frames (`1001`),
+   * closes SSE streams, stops `CronScheduler`, and shuts down the HTTP server.
+   */
+  async gracefulShutdown(reason = "Gateway draining for shutdown"): Promise<void> {
+    if (this.structuredLogging) {
+      this.logStructured("INFO", "Gateway graceful shutdown initiated", {
+        reason,
+        wsClients: this.wsClients.size,
+        sseStreams: this.sseStreams.size,
+      });
+    }
+    const notice = JSON.stringify({
+      type: "server.draining",
+      reason,
+      timestamp: Date.now(),
+    });
+    for (const stream of Array.from(this.sseStreams)) {
+      stream.close();
+    }
+    this.sseStreams.clear();
+
+    for (const ws of Array.from(this.wsClients)) {
+      this.safeWsSend(ws, notice);
+      try {
+        ws.close(1001, reason);
+      } catch {
+        // Ignore already-closed sockets
+      }
+    }
+    // Allow queued draining + 1001 close frames and SSE EOF to flush before forced server teardown.
+    const deadline = Date.now() + 100;
+    while (this.wsClients.size > 0 && Date.now() < deadline) {
+      await Bun.sleep(5);
+    }
+    await Bun.sleep(5);
+    await this.stop(reason);
+  }
+
   /** Stops the HTTP/WS server, closes SSE streams, denies pending permissions, and stops adapters. */
-  async stop(): Promise<void> {
+  async stop(closeReason = "Gateway shutting down"): Promise<void> {
     if (!this.started) {
+      this.eventBusReplayUnsub?.();
+      this.eventBusReplayUnsub = null;
       return;
     }
     this.started = false;
@@ -556,15 +718,16 @@ export class GatewayServer implements GatewayHandle {
 
     // Close active WS clients
     for (const ws of Array.from(this.wsClients)) {
-      ws.data.unsubscribe?.();
-      ws.data.unsubscribe = undefined;
       try {
-        ws.close(1001, "Gateway shutting down");
+        ws.close(1001, closeReason);
       } catch {
         // Ignore already-closed sockets
       }
     }
     this.wsClients.clear();
+
+    this.eventBusReplayUnsub?.();
+    this.eventBusReplayUnsub = null;
 
     // Stop registered adapters
     for (const [id, unsub] of this.adapterUnsubs.entries()) {
@@ -656,7 +819,7 @@ export class GatewayServer implements GatewayHandle {
 
     const sessionId =
       message.sessionId ?? `${message.channel}:${message.peerId}`;
-    this.ensureSessionRecord(sessionId, message.channel);
+    await this.ensureSessionRecord(sessionId, message.channel);
 
     try {
       const result = await this.dispatchTurn({
@@ -773,7 +936,7 @@ export class GatewayServer implements GatewayHandle {
     const mode: QueueMode = request.mode ?? "followUp";
     const channel: ChannelSource = request.channel ?? "web";
 
-    this.ensureSessionRecord(request.sessionId, channel, request.workspaceDir);
+    await this.ensureSessionRecord(request.sessionId, channel, request.workspaceDir);
 
     if (mode === "steer" && this.laneScheduler.isActive(request.sessionId)) {
       return this.laneScheduler.enqueue(
@@ -949,6 +1112,87 @@ export class GatewayServer implements GatewayHandle {
   private buildApp(): Hono {
     const app = new Hono();
 
+    if (this.corsAllowedOrigins.size > 0) {
+      app.use("*", async (c, next) => {
+        const origin = c.req.header("origin");
+        const isAllowed =
+          origin !== undefined &&
+          (this.corsAllowedOrigins.has(origin) ||
+            this.corsAllowedOrigins.has("*"));
+
+        if (c.req.method === "OPTIONS") {
+          const headers = new Headers();
+          headers.set("Vary", "Origin");
+          if (origin && !isAllowed) {
+            return new Response(null, { status: 403, headers });
+          }
+          if (isAllowed && origin) {
+            headers.set("Access-Control-Allow-Origin", origin);
+            headers.set(
+              "Access-Control-Allow-Methods",
+              "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+            );
+            headers.set(
+              "Access-Control-Allow-Headers",
+              "Content-Type, Authorization, Last-Event-ID, X-Harness-Tool-Subprocess",
+            );
+          }
+          return new Response(null, { status: 204, headers });
+        }
+
+        await next();
+
+        const existingVary = c.res.headers.get("vary");
+        if (!existingVary) {
+          c.res.headers.set("Vary", "Origin");
+        } else if (!existingVary.toLowerCase().includes("origin")) {
+          c.res.headers.set("Vary", `${existingVary}, Origin`);
+        }
+
+        if (isAllowed && origin) {
+          c.res.headers.set("Access-Control-Allow-Origin", origin);
+        } else {
+          c.res.headers.delete("Access-Control-Allow-Origin");
+        }
+      });
+    }
+
+    if (this.rateLimitConfig) {
+      const { maxRequests, windowMs } = this.rateLimitConfig;
+      app.use("*", async (c, next) => {
+        if (c.req.path === "/health") {
+          return next();
+        }
+        const clientKey = this.resolveRateLimitKey(c.req.raw.headers);
+        const now = Date.now();
+        let bucket = this.rateLimitBuckets.get(clientKey);
+        if (!bucket || now >= bucket.resetAt) {
+          bucket = { count: 1, resetAt: now + windowMs };
+          this.rateLimitBuckets.set(clientKey, bucket);
+        } else if (bucket.count >= maxRequests) {
+          const retryAfterSeconds = Math.max(
+            1,
+            Math.ceil((bucket.resetAt - now) / 1000),
+          );
+          if (this.structuredLogging) {
+            this.logStructured("WARNING", "Rate limit exceeded", {
+              clientKey,
+              path: c.req.path,
+              retryAfterSeconds,
+            });
+          }
+          return c.json(
+            { ok: false, error: "Too Many Requests" },
+            429,
+            { "Retry-After": String(retryAfterSeconds) },
+          );
+        } else {
+          bucket.count += 1;
+        }
+        return next();
+      });
+    }
+
     app.get("/health", (c) => {
       return c.json({
         ok: true,
@@ -957,8 +1201,23 @@ export class GatewayServer implements GatewayHandle {
       });
     });
 
-    app.get("/event", (c) => {
+    app.get("/event", async (c) => {
       const sessionId = c.req.query("sessionId") ?? undefined;
+      const rawLastEventId =
+        c.req.header("last-event-id") ?? c.req.query("lastEventId");
+      let lastEventId: number | undefined;
+      if (rawLastEventId !== undefined && rawLastEventId.trim() !== "") {
+        const parsed = Number.parseInt(rawLastEventId, 10);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          lastEventId = parsed;
+        }
+      }
+
+      const missedEvents =
+        lastEventId !== undefined
+          ? await this.getEventsSince(sessionId, lastEventId)
+          : [];
+
       const encoder = new TextEncoder();
       let streamHandle: ActiveSseStream | null = null;
 
@@ -970,7 +1229,6 @@ export class GatewayServer implements GatewayHandle {
             if (closed) return;
             closed = true;
             if (streamHandle) {
-              streamHandle.unsubscribe();
               this.sseStreams.delete(streamHandle);
             }
             try {
@@ -980,22 +1238,57 @@ export class GatewayServer implements GatewayHandle {
             }
           };
 
-          const filter = sessionId ? { type: "*" as const, sessionId } : { type: "*" as const };
-          const unsubscribe = this.eventBus.subscribe(filter, (event) => {
+          const sendSseFrame = (
+            eventId: number,
+            eventObj: Record<string, unknown>,
+          ) => {
             if (closed) return;
             try {
-              const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+              const type =
+                typeof eventObj.type === "string" ? eventObj.type : "message";
+              const payload = `id: ${eventId}\nevent: ${type}\ndata: ${JSON.stringify(eventObj)}\n\n`;
               controller.enqueue(encoder.encode(payload));
             } catch {
               closeStream();
             }
-          });
+          };
 
-          streamHandle = { unsubscribe, close: closeStream };
+          let initialLastSentId = this.nextEventId - 1;
+          for (const entry of missedEvents) {
+            if (entry.eventId > initialLastSentId) {
+              initialLastSentId = entry.eventId;
+            }
+          }
+          if (lastEventId !== undefined) {
+            initialLastSentId = Math.max(lastEventId, 0);
+          }
+
+          streamHandle = {
+            sessionId,
+            lastSentEventId: initialLastSentId,
+            sendEvent: (eventId, event) => {
+              if (!streamHandle || eventId <= streamHandle.lastSentEventId) {
+                return;
+              }
+              streamHandle.lastSentEventId = eventId;
+              sendSseFrame(
+                eventId,
+                event as unknown as Record<string, unknown>,
+              );
+            },
+            close: closeStream,
+          };
           this.sseStreams.add(streamHandle);
 
           // Flush headers immediately with an SSE comment heartbeat
           controller.enqueue(encoder.encode(": connected\n\n"));
+
+          for (const entry of missedEvents) {
+            if (entry.eventId > streamHandle.lastSentEventId) {
+              streamHandle.lastSentEventId = entry.eventId;
+            }
+            sendSseFrame(entry.eventId, entry.event);
+          }
 
           c.req.raw.signal.addEventListener("abort", () => {
             closeStream();
@@ -1016,11 +1309,11 @@ export class GatewayServer implements GatewayHandle {
       });
     });
 
-    app.get("/api/sessions", (c) => {
+    app.get("/api/sessions", async (c) => {
       const limitParam = c.req.query("limit");
       const limit = limitParam ? Number.parseInt(limitParam, 10) : 50;
       const safeLimit = Number.isFinite(limit) && limit > 0 ? limit : 50;
-      const sessions = this.listSessionRecords(safeLimit);
+      const sessions = await this.listSessionRecords(safeLimit);
       return c.json({ sessions });
     });
 
@@ -1049,13 +1342,13 @@ export class GatewayServer implements GatewayHandle {
             : null,
       };
 
-      const session = this.createSessionRecord(input);
+      const session = await this.createSessionRecord(input);
       return c.json({ session }, 201);
     });
 
-    app.get("/api/sessions/:id", (c) => {
+    app.get("/api/sessions/:id", async (c) => {
       const id = c.req.param("id");
-      const session = this.getSessionRecord(id);
+      const session = await this.getSessionRecord(id);
       if (!session) {
         return c.json({ error: "Session not found" }, 404);
       }
@@ -1143,7 +1436,7 @@ export class GatewayServer implements GatewayHandle {
           ? bodyObj.sessionId
           : `webhook:${source}`;
 
-      this.ensureSessionRecord(sessionId, "rpc");
+      await this.ensureSessionRecord(sessionId, "rpc");
 
       void this.laneScheduler
         .enqueue(
@@ -2241,6 +2534,197 @@ export class GatewayServer implements GatewayHandle {
     });
   }
 
+  private resolveRateLimitKey(headers: Headers): string {
+    const xff = headers.get("x-forwarded-for");
+    if (xff) {
+      const first = xff.split(",")[0]?.trim();
+      if (first) return `ip:${first}`;
+    }
+    const realIp = headers.get("x-real-ip")?.trim();
+    if (realIp) {
+      return `ip:${realIp}`;
+    }
+    const auth = headers.get("authorization")?.trim();
+    if (auth) {
+      return `auth:${auth.slice(0, 64)}`;
+    }
+    return "ip:127.0.0.1";
+  }
+
+  private attachEventBusReplayListener(): void {
+    if (this.eventBusReplayUnsub) {
+      return;
+    }
+    this.eventBusReplayUnsub = this.eventBus.subscribe("*", (event) => {
+      const eventId = this.nextEventId++;
+      const entry: EventLogEntry = {
+        eventId,
+        sessionId: event.sessionId,
+        event: event as unknown as Record<string, unknown>,
+        timestamp: event.timestamp,
+      };
+      if (this.maxReplayEvents > 0) {
+        this.replayBuffer.push(entry);
+        if (this.replayBuffer.length > this.maxReplayEvents) {
+          this.replayBuffer.splice(
+            0,
+            this.replayBuffer.length - this.maxReplayEvents,
+          );
+        }
+      }
+      if (this.storageAdapterInstance) {
+        void Promise.resolve(
+          this.storageAdapterInstance.appendEventLog(
+            entry.sessionId,
+            entry.eventId,
+            entry.event,
+            entry.timestamp,
+          ),
+        ).catch((err) => {
+          if (this.structuredLogging) {
+            this.logStructured("WARNING", "Failed to persist event replay log", {
+              eventId: entry.eventId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        });
+      }
+      this.dispatchLiveEventToStreams(eventId, event);
+    });
+  }
+
+  private async hydrateReplayBufferFromStorage(): Promise<void> {
+    if (!this.storageAdapterInstance) {
+      return;
+    }
+    let cursor = 0;
+    const batchSize = 500;
+    const collected: EventLogEntry[] = [];
+    for (let page = 0; page < 20; page++) {
+      const batch = await this.storageAdapterInstance.listEventsSince(
+        undefined,
+        cursor,
+        batchSize,
+      );
+      if (batch.length === 0) {
+        break;
+      }
+      collected.push(...batch);
+      const last = batch[batch.length - 1]!;
+      cursor = last.eventId;
+      if (last.eventId >= this.nextEventId) {
+        this.nextEventId = last.eventId + 1;
+      }
+      if (batch.length < batchSize) {
+        break;
+      }
+    }
+    if (this.maxReplayEvents > 0 && collected.length > 0) {
+      const merged = new Map<number, EventLogEntry>();
+      for (const item of collected) {
+        merged.set(item.eventId, item);
+      }
+      for (const item of this.replayBuffer) {
+        merged.set(item.eventId, item);
+      }
+      const sorted = Array.from(merged.values()).sort(
+        (a, b) => a.eventId - b.eventId,
+      );
+      const tail = sorted.slice(-this.maxReplayEvents);
+      this.replayBuffer.splice(0, this.replayBuffer.length, ...tail);
+    }
+  }
+
+  private async getEventsSince(
+    sessionId: SessionId | undefined,
+    lastEventId: number,
+  ): Promise<EventLogEntry[]> {
+    const merged = new Map<number, EventLogEntry>();
+    for (const entry of this.replayBuffer) {
+      if (
+        entry.eventId > lastEventId &&
+        (sessionId === undefined || entry.sessionId === sessionId)
+      ) {
+        merged.set(entry.eventId, entry);
+      }
+    }
+    if (this.storageAdapterInstance) {
+      const persisted = await this.storageAdapterInstance.listEventsSince(
+        sessionId,
+        lastEventId,
+        this.maxReplayEvents > 0 ? this.maxReplayEvents : 500,
+      );
+      for (const entry of persisted) {
+        if (
+          entry.eventId > lastEventId &&
+          (sessionId === undefined || entry.sessionId === sessionId)
+        ) {
+          merged.set(entry.eventId, entry);
+        }
+      }
+    }
+    return Array.from(merged.values()).sort((a, b) => a.eventId - b.eventId);
+  }
+
+  private dispatchLiveEventToStreams(
+    eventId: number,
+    event: HarnessEvent,
+  ): void {
+    for (const stream of Array.from(this.sseStreams)) {
+      if (
+        stream.sessionId === undefined ||
+        stream.sessionId === event.sessionId
+      ) {
+        stream.sendEvent(eventId, event);
+      }
+    }
+
+    for (const ws of Array.from(this.wsClients)) {
+      if (
+        ws.data.sessionId !== undefined &&
+        ws.data.sessionId !== event.sessionId
+      ) {
+        continue;
+      }
+      if (
+        ws.data.lastSentEventId !== undefined &&
+        eventId <= ws.data.lastSentEventId
+      ) {
+        continue;
+      }
+      ws.data.lastSentEventId = eventId;
+      this.safeWsSend(ws, { type: "event", eventId, event });
+    }
+  }
+
+  private async replayWsEvents(
+    ws: ServerWebSocket<WsClientData>,
+    sessionId: SessionId | undefined,
+    lastEventId: number,
+  ): Promise<number> {
+    const missed = await this.getEventsSince(sessionId, lastEventId);
+    let sentCount = 0;
+    for (const entry of missed) {
+      if (
+        ws.data.lastSentEventId !== undefined &&
+        entry.eventId <= ws.data.lastSentEventId
+      ) {
+        continue;
+      }
+      ws.data.lastSentEventId = entry.eventId;
+      if (
+        this.safeWsSend(ws, {
+          type: "event",
+          eventId: entry.eventId,
+          event: entry.event,
+        })
+      ) {
+        sentCount += 1;
+      }
+    }
+    return sentCount;
+  }
+
   private safeWsSend(
     ws: ServerWebSocket<WsClientData>,
     payload: string | Record<string, unknown>,
@@ -2259,22 +2743,39 @@ export class GatewayServer implements GatewayHandle {
 
   private handleWsOpen(ws: ServerWebSocket<WsClientData>): void {
     this.wsClients.add(ws);
-    this.subscribeWsClient(ws);
+    if (ws.data.lastEventId === undefined) {
+      ws.data.lastSentEventId = this.nextEventId - 1;
+    } else {
+      ws.data.lastSentEventId = ws.data.lastEventId;
+    }
     this.safeWsSend(ws, {
       type: "connected",
       clientId: ws.data.clientId,
       sessionId: ws.data.sessionId ?? null,
     });
-  }
-
-  private subscribeWsClient(ws: ServerWebSocket<WsClientData>): void {
-    ws.data.unsubscribe?.();
-    const filter = ws.data.sessionId
-      ? { type: "*" as const, sessionId: ws.data.sessionId }
-      : { type: "*" as const };
-    ws.data.unsubscribe = this.eventBus.subscribe(filter, (event) => {
-      this.safeWsSend(ws, { type: "event", event });
-    });
+    if (ws.data.lastEventId !== undefined) {
+      if (this.storageAdapterInstance) {
+        void this.replayWsEvents(ws, ws.data.sessionId, ws.data.lastEventId);
+      } else {
+        for (const entry of this.replayBuffer) {
+          if (
+            entry.eventId > ws.data.lastEventId &&
+            (ws.data.sessionId === undefined ||
+              entry.sessionId === ws.data.sessionId)
+          ) {
+            ws.data.lastSentEventId = Math.max(
+              ws.data.lastSentEventId ?? 0,
+              entry.eventId,
+            );
+            this.safeWsSend(ws, {
+              type: "event",
+              eventId: entry.eventId,
+              event: entry.event,
+            });
+          }
+        }
+      }
+    }
   }
 
   private async handleWsMessage(
@@ -2306,10 +2807,43 @@ export class GatewayServer implements GatewayHandle {
           typeof frame.sessionId === "string" && frame.sessionId.length > 0
             ? frame.sessionId
             : undefined;
-        this.subscribeWsClient(ws);
         this.safeWsSend(ws, {
           type: "subscribed",
           sessionId: ws.data.sessionId ?? null,
+        });
+        return;
+      }
+
+      case "room.resume": {
+        if (
+          typeof frame.lastEventId !== "number" ||
+          !Number.isFinite(frame.lastEventId) ||
+          frame.lastEventId < 0
+        ) {
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "room.resume requires non-negative numeric lastEventId",
+          });
+          return;
+        }
+        const effectiveSessionId =
+          typeof frame.sessionId === "string" && frame.sessionId.length > 0
+            ? frame.sessionId
+            : ws.data.sessionId;
+        if (typeof frame.sessionId === "string" && frame.sessionId.length > 0) {
+          ws.data.sessionId = frame.sessionId;
+        }
+        ws.data.lastSentEventId = frame.lastEventId;
+        const replayedCount = await this.replayWsEvents(
+          ws,
+          effectiveSessionId,
+          frame.lastEventId,
+        );
+        this.safeWsSend(ws, {
+          type: "room.resumed",
+          lastEventId: frame.lastEventId,
+          replayedCount,
+          sessionId: effectiveSessionId ?? null,
         });
         return;
       }
@@ -2897,14 +3431,17 @@ export class GatewayServer implements GatewayHandle {
   }
 
   private handleWsClose(ws: ServerWebSocket<WsClientData>): void {
-    ws.data.unsubscribe?.();
-    ws.data.unsubscribe = undefined;
     this.wsClients.delete(ws);
   }
 
-  private createSessionRecord(input: CreateSessionInput): SessionRecord {
+  private async createSessionRecord(
+    input: CreateSessionInput,
+  ): Promise<SessionRecord> {
     if (this.store) {
       return this.store.createSession(input);
+    }
+    if (this.storageAdapterInstance) {
+      return this.storageAdapterInstance.createSession(input);
     }
     const now = Date.now();
     const record: SessionRecord = {
@@ -2921,17 +3458,23 @@ export class GatewayServer implements GatewayHandle {
     return { ...record };
   }
 
-  private getSessionRecord(id: SessionId): SessionRecord | null {
+  private async getSessionRecord(id: SessionId): Promise<SessionRecord | null> {
     if (this.store) {
       return this.store.getSession(id);
+    }
+    if (this.storageAdapterInstance) {
+      return this.storageAdapterInstance.getSession(id);
     }
     const rec = this.memorySessions.get(id);
     return rec ? { ...rec } : null;
   }
 
-  private listSessionRecords(limit: number): SessionRecord[] {
+  private async listSessionRecords(limit: number): Promise<SessionRecord[]> {
     if (this.store) {
       return this.store.listSessions(limit);
+    }
+    if (this.storageAdapterInstance) {
+      return this.storageAdapterInstance.listSessions(limit);
     }
     return Array.from(this.memorySessions.values())
       .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -2939,15 +3482,15 @@ export class GatewayServer implements GatewayHandle {
       .map((r) => ({ ...r }));
   }
 
-  private ensureSessionRecord(
+  private async ensureSessionRecord(
     sessionId: SessionId,
     channel: ChannelSource,
     workspaceDir?: string,
-  ): void {
-    if (this.getSessionRecord(sessionId)) {
+  ): Promise<void> {
+    if (await this.getSessionRecord(sessionId)) {
       return;
     }
-    this.createSessionRecord({
+    await this.createSessionRecord({
       id: sessionId,
       channel,
       workspaceDir: workspaceDir ?? null,

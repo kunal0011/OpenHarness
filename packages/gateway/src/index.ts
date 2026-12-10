@@ -2,10 +2,15 @@ export {
   GatewayServer,
   DEFAULT_GATEWAY_HOST,
   DEFAULT_GATEWAY_PORT,
+  DEFAULT_CLOUD_GATEWAY_HOST,
+  DEFAULT_CLOUD_GATEWAY_PORT,
+  DEFAULT_MAX_REPLAY_EVENTS,
   type GatewayServerConfig,
   type GatewayServerOptions,
   type GatewayTurnRequest,
+  type LogSeverity,
   type PermissionPromptRequest,
+  type RateLimitConfig,
   type SubagentOrchestratorLike,
 } from "./server";
 
