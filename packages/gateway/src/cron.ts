@@ -24,6 +24,8 @@ export interface CronJobDefinition {
   noAgent?: boolean;
   /** Deterministic pre-check predicate evaluated before waking the LLM. */
   preCheck?: () => boolean | Promise<boolean>;
+  /** Optional deterministic callback executed instead of waking an LLM agent. */
+  onTrigger?: (context: CronWakeupContext) => unknown | Promise<unknown>;
   /** Whether the job is active. Defaults to `true`. */
   enabled?: boolean;
   metadata?: Record<string, unknown>;
@@ -334,6 +336,9 @@ export class CronScheduler {
       };
 
       const executeWakeup = async (): Promise<unknown> => {
+        if (job.onTrigger) {
+          return job.onTrigger(context);
+        }
         if (this.onWakeup) {
           return this.onWakeup(context);
         }

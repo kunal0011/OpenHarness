@@ -6,3 +6,5 @@ export * from "./compaction";
 export * from "./model-registry";
 export * from "./agent-engine";
 export * from "./spaces";
+export * from "./shared-artifacts";
+export * from "./auto-dream";

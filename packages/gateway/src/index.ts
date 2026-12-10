@@ -46,6 +46,8 @@ export {
   type VerifiedJwtClaims,
 } from "./auth-middleware";
 
+export * as Y from "yjs";
+
 export {
   DEFAULT_AWARENESS_TTL_MS,
   DEFAULT_LEASE_TTL_MS,

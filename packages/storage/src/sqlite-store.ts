@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
@@ -173,6 +174,103 @@ export interface UpsertCustomRegistryInput {
   updatedAt?: number;
 }
 
+/** Error thrown when an optimistic ETag precondition fails on a shared artifact write. */
+export class EtagConflictError extends Error {
+  readonly status = 409;
+  readonly spaceId: string;
+  readonly path: string;
+  readonly expectedEtag: string | null;
+  readonly actualEtag: string | null;
+
+  constructor(
+    spaceId: string,
+    path: string,
+    expectedEtag: string | null,
+    actualEtag: string | null,
+    message?: string,
+  ) {
+    super(
+      message ??
+        `ETag conflict for '${spaceId}:${path}': expected ${expectedEtag ?? "null"}, got ${actualEtag ?? "null"}`,
+    );
+    this.name = "EtagConflictError";
+    this.spaceId = spaceId;
+    this.path = path;
+    this.expectedEtag = expectedEtag;
+    this.actualEtag = actualEtag;
+  }
+}
+
+export interface SharedArtifactRecord {
+  id: string;
+  spaceId: string;
+  path: string;
+  content: string;
+  contentHash: string;
+  etag: string;
+  aclTag: string;
+  updatedByActorId: string;
+  onBehalfOfUserId: string;
+  approvedByUserId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UpsertSharedArtifactInput {
+  id?: string;
+  spaceId: string;
+  path: string;
+  content: string;
+  aclTag?: string;
+  expectedEtag?: string | null;
+  updatedByActorId: string;
+  onBehalfOfUserId: string;
+  approvedByUserId?: string | null;
+  now?: number;
+}
+
+export interface QuerySharedArtifactsInput {
+  spaceId: string;
+  allowedAclTags: readonly string[];
+  query?: string;
+  limit?: number;
+}
+
+export interface AuditLogRecord {
+  eventId: string;
+  timestamp: number;
+  spaceId: string;
+  roomEpoch: number | null;
+  actorAgentId: string | null;
+  onBehalfOfUserId: string;
+  approvedByUserId: string | null;
+  actionType: string;
+  targetResource: string;
+  inputHash: string | null;
+  outputDiffHash: string | null;
+  provenanceRefs: string[];
+}
+
+export interface AppendAuditLogInput {
+  eventId?: string;
+  timestamp?: number;
+  spaceId: string;
+  roomEpoch?: number | null;
+  actorAgentId?: string | null;
+  onBehalfOfUserId: string;
+  approvedByUserId?: string | null;
+  actionType: string;
+  targetResource: string;
+  inputHash?: string | null;
+  outputDiffHash?: string | null;
+  provenanceRefs?: readonly string[];
+}
+
+export interface ListAuditLogsInput {
+  spaceId: string;
+  limit?: number;
+}
+
 interface SessionRow {
   id: string;
   title: string | null;
@@ -248,6 +346,36 @@ interface SpaceMemberRow {
   user_id: string;
   role: SpaceRole;
   added_at: number;
+}
+
+interface SharedArtifactRow {
+  id: string;
+  space_id: string;
+  path: string;
+  content: string;
+  content_hash: string;
+  etag: string;
+  acl_tag: string;
+  updated_by_actor_id: string;
+  on_behalf_of_user_id: string;
+  approved_by_user_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface AuditLogRow {
+  event_id: string;
+  timestamp: number;
+  space_id: string;
+  room_epoch: number | null;
+  actor_agent_id: string | null;
+  on_behalf_of_user_id: string;
+  approved_by_user_id: string | null;
+  action_type: string;
+  target_resource: string;
+  input_hash: string | null;
+  output_diff_hash: string | null;
+  provenance_refs_json: string;
 }
 
 interface SearchRow {
@@ -418,6 +546,44 @@ function mapSpaceMemberRow(row: SpaceMemberRow): SpaceMember {
   };
 }
 
+function mapSharedArtifactRow(row: SharedArtifactRow): SharedArtifactRecord {
+  return {
+    id: row.id,
+    spaceId: row.space_id,
+    path: row.path,
+    content: row.content,
+    contentHash: row.content_hash,
+    etag: row.etag,
+    aclTag: row.acl_tag,
+    updatedByActorId: row.updated_by_actor_id,
+    onBehalfOfUserId: row.on_behalf_of_user_id,
+    approvedByUserId: row.approved_by_user_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapAuditLogRow(row: AuditLogRow): AuditLogRecord {
+  return {
+    eventId: row.event_id,
+    timestamp: row.timestamp,
+    spaceId: row.space_id,
+    roomEpoch: row.room_epoch,
+    actorAgentId: row.actor_agent_id,
+    onBehalfOfUserId: row.on_behalf_of_user_id,
+    approvedByUserId: row.approved_by_user_id,
+    actionType: row.action_type,
+    targetResource: row.target_resource,
+    inputHash: row.input_hash,
+    outputDiffHash: row.output_diff_hash,
+    provenanceRefs: parseFilesChanged(row.provenance_refs_json),
+  };
+}
+
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 /**
  * Escapes arbitrary user search text into a safe FTS5 query string
  * when raw FTS5 syntax fails to parse.
@@ -561,6 +727,43 @@ export class SqliteStore {
 
       CREATE INDEX IF NOT EXISTS idx_space_members_space
         ON space_members(space_id);
+
+      CREATE TABLE IF NOT EXISTS shared_artifacts (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        content TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        etag TEXT NOT NULL,
+        acl_tag TEXT NOT NULL DEFAULT 'space:member',
+        updated_by_actor_id TEXT NOT NULL,
+        on_behalf_of_user_id TEXT NOT NULL,
+        approved_by_user_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(space_id, path)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_shared_artifacts_space_acl
+        ON shared_artifacts(space_id, acl_tag);
+
+      CREATE TABLE IF NOT EXISTS audit_log (
+        event_id TEXT PRIMARY KEY,
+        timestamp INTEGER NOT NULL,
+        space_id TEXT NOT NULL,
+        room_epoch INTEGER,
+        actor_agent_id TEXT,
+        on_behalf_of_user_id TEXT NOT NULL,
+        approved_by_user_id TEXT,
+        action_type TEXT NOT NULL,
+        target_resource TEXT NOT NULL,
+        input_hash TEXT,
+        output_diff_hash TEXT,
+        provenance_refs_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_log_space_ts
+        ON audit_log(space_id, timestamp);
     `);
   }
 
@@ -1359,6 +1562,259 @@ export class SqliteStore {
       )
       .get(spaceId, userId);
     return row ? row.role : null;
+  }
+
+  /**
+   * Optimistically upserts a shared memory artifact inside an `IMMEDIATE`
+   * SQLite transaction, enforcing `expectedEtag` preconditions.
+   */
+  upsertSharedArtifact(input: UpsertSharedArtifactInput): SharedArtifactRecord {
+    const run = this.db.transaction((): SharedArtifactRecord => {
+      const existing = this.db
+        .query<SharedArtifactRow, [string, string]>(
+          "SELECT * FROM shared_artifacts WHERE space_id = ? AND path = ?",
+        )
+        .get(input.spaceId, input.path);
+
+      if (input.expectedEtag !== undefined) {
+        if (input.expectedEtag === null) {
+          if (existing) {
+            throw new EtagConflictError(
+              input.spaceId,
+              input.path,
+              null,
+              existing.etag,
+            );
+          }
+        } else if (!existing || existing.etag !== input.expectedEtag) {
+          throw new EtagConflictError(
+            input.spaceId,
+            input.path,
+            input.expectedEtag,
+            existing ? existing.etag : null,
+          );
+        }
+      }
+
+      const now = input.now ?? Date.now();
+      const id = existing?.id ?? input.id ?? crypto.randomUUID();
+      const createdAt = existing?.created_at ?? now;
+      const contentHash = createHash("sha256")
+        .update(input.content, "utf8")
+        .digest("hex");
+      const etag = `${contentHash.slice(0, 16)}-${crypto.randomUUID().slice(0, 8)}`;
+      const aclTag = input.aclTag ?? existing?.acl_tag ?? "space:member";
+      const approvedByUserId = input.approvedByUserId ?? null;
+
+      const row = this.db
+        .query<
+          SharedArtifactRow,
+          [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string | null,
+            number,
+            number,
+          ]
+        >(
+          `INSERT INTO shared_artifacts (
+             id, space_id, path, content, content_hash, etag, acl_tag,
+             updated_by_actor_id, on_behalf_of_user_id, approved_by_user_id,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(space_id, path) DO UPDATE SET
+             content = excluded.content,
+             content_hash = excluded.content_hash,
+             etag = excluded.etag,
+             acl_tag = excluded.acl_tag,
+             updated_by_actor_id = excluded.updated_by_actor_id,
+             on_behalf_of_user_id = excluded.on_behalf_of_user_id,
+             approved_by_user_id = excluded.approved_by_user_id,
+             updated_at = excluded.updated_at
+           RETURNING *`,
+        )
+        .get(
+          id,
+          input.spaceId,
+          input.path,
+          input.content,
+          contentHash,
+          etag,
+          aclTag,
+          input.updatedByActorId,
+          input.onBehalfOfUserId,
+          approvedByUserId,
+          createdAt,
+          now,
+        );
+
+      if (!row) {
+        throw new Error(
+          `Failed to persist shared artifact '${input.spaceId}:${input.path}'`,
+        );
+      }
+      return mapSharedArtifactRow(row);
+    });
+
+    return run.immediate();
+  }
+
+  /**
+   * Fetches a shared artifact by `(spaceId, path)`. When `allowedAclTags` is
+   * provided, pre-filters via SQL `AND acl_tag IN (...)` and never returns unauthorized rows.
+   */
+  getSharedArtifact(
+    spaceId: string,
+    path: string,
+    allowedAclTags?: readonly string[],
+  ): SharedArtifactRecord | null {
+    if (allowedAclTags !== undefined) {
+      if (allowedAclTags.length === 0) {
+        return null;
+      }
+      const placeholders = allowedAclTags.map(() => "?").join(", ");
+      const row = this.db
+        .query<SharedArtifactRow, string[]>(
+          `SELECT * FROM shared_artifacts
+           WHERE space_id = ? AND path = ? AND acl_tag IN (${placeholders})`,
+        )
+        .get(spaceId, path, ...allowedAclTags);
+      return row ? mapSharedArtifactRow(row) : null;
+    }
+
+    const row = this.db
+      .query<SharedArtifactRow, [string, string]>(
+        "SELECT * FROM shared_artifacts WHERE space_id = ? AND path = ?",
+      )
+      .get(spaceId, path);
+    return row ? mapSharedArtifactRow(row) : null;
+  }
+
+  /**
+   * Searches shared artifacts with strict pre-retrieval SQL ACL filtering
+   * (`WHERE space_id = ? AND acl_tag IN (...)`) before any keyword matching.
+   */
+  querySharedArtifacts(
+    input: QuerySharedArtifactsInput,
+  ): SharedArtifactRecord[] {
+    if (input.allowedAclTags.length === 0) {
+      return [];
+    }
+
+    const limit = input.limit ?? 50;
+    const placeholders = input.allowedAclTags.map(() => "?").join(", ");
+    const trimmedQuery = input.query?.trim() ?? "";
+
+    if (!trimmedQuery) {
+      const rows = this.db
+        .query<SharedArtifactRow, (string | number)[]>(
+          `SELECT * FROM shared_artifacts
+           WHERE space_id = ? AND acl_tag IN (${placeholders})
+           ORDER BY updated_at DESC, rowid DESC
+           LIMIT ?`,
+        )
+        .all(input.spaceId, ...input.allowedAclTags, limit);
+      return rows.map(mapSharedArtifactRow);
+    }
+
+    const likePattern = `%${escapeSqlLikePattern(trimmedQuery.toLowerCase())}%`;
+    const rows = this.db
+      .query<SharedArtifactRow, (string | number)[]>(
+        `WITH allowed_artifacts AS (
+           SELECT * FROM shared_artifacts
+           WHERE space_id = ? AND acl_tag IN (${placeholders})
+         )
+         SELECT * FROM allowed_artifacts
+         WHERE LOWER(path) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\'
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(
+        input.spaceId,
+        ...input.allowedAclTags,
+        likePattern,
+        likePattern,
+        limit,
+      );
+    return rows.map(mapSharedArtifactRow);
+  }
+
+  /** Appends an immutable dual-identity audit event for a Space action. */
+  appendAuditLog(entry: AppendAuditLogInput): AuditLogRecord {
+    const eventId = entry.eventId ?? crypto.randomUUID();
+    const timestamp = entry.timestamp ?? Date.now();
+    const roomEpoch = entry.roomEpoch ?? null;
+    const actorAgentId = entry.actorAgentId ?? null;
+    const approvedByUserId = entry.approvedByUserId ?? null;
+    const inputHash = entry.inputHash ?? null;
+    const outputDiffHash = entry.outputDiffHash ?? null;
+    const provenanceRefs = entry.provenanceRefs ? [...entry.provenanceRefs] : [];
+
+    const row = this.db
+      .query<
+        AuditLogRow,
+        [
+          string,
+          number,
+          string,
+          number | null,
+          string | null,
+          string,
+          string | null,
+          string,
+          string,
+          string | null,
+          string | null,
+          string,
+        ]
+      >(
+        `INSERT INTO audit_log (
+           event_id, timestamp, space_id, room_epoch, actor_agent_id,
+           on_behalf_of_user_id, approved_by_user_id, action_type,
+           target_resource, input_hash, output_diff_hash, provenance_refs_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING *`,
+      )
+      .get(
+        eventId,
+        timestamp,
+        entry.spaceId,
+        roomEpoch,
+        actorAgentId,
+        entry.onBehalfOfUserId,
+        approvedByUserId,
+        entry.actionType,
+        entry.targetResource,
+        inputHash,
+        outputDiffHash,
+        JSON.stringify(provenanceRefs),
+      );
+
+    if (!row) {
+      throw new Error(`Failed to append audit log for space '${entry.spaceId}'`);
+    }
+    return mapAuditLogRow(row);
+  }
+
+  /** Lists audit log entries for a Space ordered most recent first. */
+  listAuditLogs(input: ListAuditLogsInput): AuditLogRecord[] {
+    const limit = input.limit ?? 100;
+    const rows = this.db
+      .query<AuditLogRow, [string, number]>(
+        `SELECT * FROM audit_log
+         WHERE space_id = ?
+         ORDER BY timestamp DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(input.spaceId, limit);
+    return rows.map(mapAuditLogRow);
   }
 
   /** Closes the underlying SQLite connection. */
