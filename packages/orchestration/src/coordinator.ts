@@ -258,6 +258,8 @@ export class CoordinatorMode {
           spec.permissionCeiling ?? parentCeiling,
           parentCeiling,
         );
+        const workerPermissionHandler =
+          spec.onPermissionRequest ?? activePermissionHandler;
         const workerCtx = this.createWorkerContext(
           workerId,
           spec.role,
@@ -266,8 +268,7 @@ export class CoordinatorMode {
             mailbox: activeMailbox,
             taskGraph: activeTaskGraph,
             permissionCeiling: effectiveCeiling,
-            onWorkerPermissionRequest:
-              spec.onPermissionRequest ?? activePermissionHandler,
+            onWorkerPermissionRequest: workerPermissionHandler,
           },
         );
         if (spec.taskId && activeTaskGraph) {
@@ -289,13 +290,15 @@ export class CoordinatorMode {
           maxSteps: spec.maxSteps,
           abortSignal: options.abortSignal,
           eventBus: this.eventBus,
-          onPermissionRequest: (req) =>
-            workerCtx.requestPermission({
-              toolName: req.toolName,
-              args: req.args,
-              reason: req.reason,
-              childSessionId: req.childSessionId,
-            }),
+          onPermissionRequest: workerPermissionHandler
+            ? (req) =>
+                workerCtx.requestPermission({
+                  toolName: req.toolName,
+                  args: req.args,
+                  reason: req.reason,
+                  childSessionId: req.childSessionId,
+                })
+            : undefined,
         });
         spawnedHandles.push({ idx, workerId, spec, handle, wt });
       }
