@@ -86,9 +86,11 @@ export function App(props: AppProps): React.JSX.Element {
   const [activeTools, setActiveTools] = useState<ToolActivity[]>([]);
   const activeToolsRef = useRef<ToolActivity[]>([]);
 
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeControllersRef = useRef<Set<AbortController>>(new Set());
+  const pendingTurnsRef = useRef<number>(0);
+  const turnDispatchedPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const turnQueueRef = useRef<Promise<void>>(Promise.resolve());
   const initialRanRef = useRef<boolean>(false);
-  const snapshotInFlightRef = useRef<Promise<void>>(Promise.resolve());
 
   const appendItem = useCallback((item: Omit<TranscriptItem, "id">) => {
     setItems((prev) => [...prev, { ...item, id: crypto.randomUUID() }]);
@@ -222,10 +224,6 @@ export function App(props: AppProps): React.JSX.Element {
       if (!trimmed) return;
 
       if (trimmed.startsWith("/")) {
-        const cmdName = trimmed.split(/\s+/)[0]?.toLowerCase();
-        if (cmdName === "/undo" || cmdName === "/redo") {
-          await snapshotInFlightRef.current;
-        }
         const res = await executeSlashCommand(trimmed, {
           sessionId: activeSessionRef.current,
           workspaceDir,
@@ -256,59 +254,90 @@ export function App(props: AppProps): React.JSX.Element {
         return;
       }
 
-      if (statusRef.current === "running" && laneScheduler) {
-        appendItem({ role: "user", text: `[steer] ${trimmed}` });
-        void laneScheduler
-          .enqueue(activeSessionRef.current, () => trimmed, "steer", {
-            payload: trimmed,
-          })
-          .catch((err: unknown) => {
-            appendItem({
-              role: "error",
-              text: err instanceof Error ? err.message : String(err),
+      const targetSessionId = activeSessionRef.current;
+      const isTurnInProgress =
+        statusRef.current === "running" || pendingTurnsRef.current > 0;
+
+      if (isTurnInProgress && laneScheduler) {
+        await turnDispatchedPromiseRef.current;
+        if (laneScheduler.isActive(targetSessionId)) {
+          appendItem({ role: "user", text: `[steer] ${trimmed}` });
+          void laneScheduler
+            .enqueue(targetSessionId, () => trimmed, "steer", {
+              payload: trimmed,
+            })
+            .catch((err: unknown) => {
+              appendItem({
+                role: "error",
+                text: err instanceof Error ? err.message : String(err),
+              });
             });
-          });
-        return;
+          return;
+        }
       }
 
-      appendItem({ role: "user", text: trimmed });
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
+      const runTurnTask = async () => {
+        pendingTurnsRef.current += 1;
+        const controller = new AbortController();
+        activeControllersRef.current.add(controller);
 
-      try {
-        await snapshotInFlightRef.current;
-        await ensureBaselineSnapshot(shadowGit, workspaceDir);
-        const turnResult = await engine.runTurn(
-          activeSessionRef.current,
-          trimmed,
-          {
+        let resolveDispatch!: () => void;
+        const dispatchGate = new Promise<void>((resolve) => {
+          resolveDispatch = resolve;
+        });
+        turnDispatchedPromiseRef.current = dispatchGate;
+
+        appendItem({ role: "user", text: trimmed });
+
+        try {
+          await ensureBaselineSnapshot(shadowGit, workspaceDir);
+          if (controller.signal.aborted) {
+            resolveDispatch();
+            return;
+          }
+          const turnPromise = engine.runTurn(targetSessionId, trimmed, {
             channel: "tui",
             workspaceDir,
             abortSignal: controller.signal,
             contextBudget,
-          },
-        );
-        const snapPromise = capturePostTurnSnapshot(
-          shadowGit,
-          workspaceDir,
-          turnResult.turnId,
-        );
-        snapshotInFlightRef.current = snapPromise.catch(() => {});
-        await snapPromise;
-      } catch (err) {
-        // turn.failed event already appends error item when emitted by AgentEngine;
-        // surface pre-turn errors (e.g. snapshot failures) if status didn't transition.
-        if (statusRef.current !== "error") {
-          appendItem({
-            role: "error",
-            text: err instanceof Error ? err.message : String(err),
           });
-          setStatus("error");
+          resolveDispatch();
+          const turnResult = await turnPromise;
+          if (controller.signal.aborted) {
+            return;
+          }
+          await capturePostTurnSnapshot(
+            shadowGit,
+            workspaceDir,
+            turnResult.turnId,
+          );
+        } catch (err) {
+          resolveDispatch();
+          // turn.failed event already appends error item when emitted by AgentEngine;
+          // surface pre-turn errors (e.g. snapshot failures) if status didn't transition.
+          if (statusRef.current !== "error") {
+            appendItem({
+              role: "error",
+              text: err instanceof Error ? err.message : String(err),
+            });
+            setStatus("error");
+          }
+        } finally {
+          resolveDispatch();
+          activeControllersRef.current.delete(controller);
+          pendingTurnsRef.current = Math.max(0, pendingTurnsRef.current - 1);
         }
-      } finally {
-        if (abortControllerRef.current === controller) {
-          abortControllerRef.current = null;
-        }
+      };
+
+      if (laneScheduler) {
+        await runTurnTask();
+      } else {
+        const queued = turnQueueRef.current.then(runTurnTask, runTurnTask);
+        turnQueueRef.current = queued.then(
+          () => undefined,
+          () => undefined,
+        );
+        await queued;
       }
     },
     [
@@ -337,8 +366,10 @@ export function App(props: AppProps): React.JSX.Element {
 
   useInput((input, key) => {
     if (key.ctrl && input.toLowerCase() === "c") {
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
+      if (activeControllersRef.current.size > 0) {
+        for (const controller of activeControllersRef.current) {
+          controller.abort();
+        }
         appendItem({ role: "system", text: "Aborted active turn." });
         return;
       }

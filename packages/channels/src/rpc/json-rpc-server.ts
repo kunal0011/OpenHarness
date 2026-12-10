@@ -16,6 +16,7 @@ import {
   capturePostTurnSnapshot,
   ensureBaselineSnapshot,
   executeSlashCommand,
+  runWithShadowLock,
 } from "../cli/commands";
 
 export type JsonRpcId = string | number | null;
@@ -100,9 +101,9 @@ export class JsonRpcServer {
   private closed = false;
   private buffer = "";
   private unsubscribeBus: Unsubscribe | null = null;
-  private readonly activeTurns = new Map<SessionId, AbortController>();
+  private readonly activeTurns = new Map<SessionId, Set<AbortController>>();
+  private readonly pendingDispatches = new Map<SessionId, Set<Promise<void>>>();
   private readonly pending = new Set<Promise<void>>();
-  private snapshotQueue: Promise<void> = Promise.resolve();
   private closeResolvers: Array<() => void> = [];
   private onDataHandler: ((chunk: Buffer | string) => void) | null = null;
   private onEndHandler: (() => void) | null = null;
@@ -182,10 +183,13 @@ export class JsonRpcServer {
       this.onEndHandler = null;
     }
 
-    for (const controller of this.activeTurns.values()) {
-      controller.abort();
+    for (const controllers of this.activeTurns.values()) {
+      for (const controller of controllers) {
+        controller.abort();
+      }
     }
     this.activeTurns.clear();
+    this.pendingDispatches.clear();
 
     this.onShutdown?.();
 
@@ -375,28 +379,55 @@ export class JsonRpcServer {
           typeof params.maxSteps === "number" ? params.maxSteps : undefined;
 
         const controller = new AbortController();
-        this.activeTurns.set(sessionId, controller);
+        let controllers = this.activeTurns.get(sessionId);
+        if (!controllers) {
+          controllers = new Set();
+          this.activeTurns.set(sessionId, controllers);
+        }
+        controllers.add(controller);
+
+        let releaseDispatch!: () => void;
+        const dispatchGate = new Promise<void>((resolve) => {
+          releaseDispatch = resolve;
+        });
+        let gates = this.pendingDispatches.get(sessionId);
+        if (!gates) {
+          gates = new Set();
+          this.pendingDispatches.set(sessionId, gates);
+        }
+        gates.add(dispatchGate);
 
         try {
-          await this.snapshotQueue;
           await ensureBaselineSnapshot(this.shadowGit, workspaceDir);
-          const result = await this.engine.runTurn(sessionId, input, {
+          if (controller.signal.aborted) {
+            throw new Error("Turn cancelled");
+          }
+          const turnPromise = this.engine.runTurn(sessionId, input, {
             channel,
             workspaceDir,
             abortSignal: controller.signal,
             maxSteps,
             contextBudget: this.contextBudget,
           });
-          const snap = capturePostTurnSnapshot(
+          releaseDispatch();
+          const result = await turnPromise;
+          if (controller.signal.aborted) {
+            throw new Error("Turn cancelled");
+          }
+          await capturePostTurnSnapshot(
             this.shadowGit,
             workspaceDir,
             result.turnId,
           );
-          this.snapshotQueue = snap.catch(() => {});
-          await snap;
           return result;
         } finally {
-          if (this.activeTurns.get(sessionId) === controller) {
+          releaseDispatch();
+          gates.delete(dispatchGate);
+          if (gates.size === 0) {
+            this.pendingDispatches.delete(sessionId);
+          }
+          controllers.delete(controller);
+          if (controllers.size === 0) {
             this.activeTurns.delete(sessionId);
           }
         }
@@ -421,6 +452,15 @@ export class JsonRpcServer {
             ? params.sessionId
             : this.activeSessionId;
 
+        const gates = this.pendingDispatches.get(sessionId);
+        if (gates && gates.size > 0) {
+          await Promise.allSettled([...gates]);
+        }
+
+        if (!this.laneScheduler.isActive(sessionId)) {
+          return { queued: false, sessionId, reason: "no_active_turn" };
+        }
+
         const steerPromise = this.laneScheduler.enqueue(
           sessionId,
           () => input,
@@ -442,11 +482,13 @@ export class JsonRpcServer {
           typeof params.sessionId === "string" && params.sessionId.length > 0
             ? params.sessionId
             : this.activeSessionId;
-        const controller = this.activeTurns.get(sessionId);
-        if (!controller) {
+        const controllers = this.activeTurns.get(sessionId);
+        if (!controllers || controllers.size === 0) {
           return { cancelled: false, sessionId };
         }
-        controller.abort();
+        for (const controller of controllers) {
+          controller.abort();
+        }
         return { cancelled: true, sessionId };
       }
 
@@ -462,11 +504,6 @@ export class JsonRpcServer {
           typeof params.sessionId === "string" && params.sessionId.length > 0
             ? params.sessionId
             : this.activeSessionId;
-
-        const cmdName = command.trim().split(/\s+/)[0]?.toLowerCase();
-        if (cmdName === "/undo" || cmdName === "/redo") {
-          await this.snapshotQueue;
-        }
 
         return executeSlashCommand(command, {
           sessionId,
@@ -487,7 +524,6 @@ export class JsonRpcServer {
       }
 
       case "workspace.undo": {
-        await this.snapshotQueue;
         return executeSlashCommand("/undo", {
           sessionId: this.activeSessionId,
           workspaceDir: this.workspaceDir,
@@ -497,7 +533,6 @@ export class JsonRpcServer {
       }
 
       case "workspace.redo": {
-        await this.snapshotQueue;
         return executeSlashCommand("/redo", {
           sessionId: this.activeSessionId,
           workspaceDir: this.workspaceDir,
@@ -550,8 +585,9 @@ export class JsonRpcServer {
           typeof params.sessionId === "string" && params.sessionId.length > 0
             ? params.sessionId
             : this.activeSessionId;
-        const shadowHistory = this.shadowGit
-          ? await this.shadowGit.getHistory()
+        const shadowGit = this.shadowGit;
+        const shadowHistory = shadowGit
+          ? await runWithShadowLock(shadowGit, () => shadowGit.getHistory())
           : null;
         const tree = this.getTree ? this.getTree(sessionId) : this.tree;
         const headEntryId = this.store?.getSession(sessionId)?.headEntryId ?? null;

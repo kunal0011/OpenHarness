@@ -61,6 +61,46 @@ const KNOWN_COMMANDS = new Set<string>([
   "/quit",
 ]);
 
+/**
+ * FIFO async lock serializing git mutations against a single `ShadowGit`
+ * repository to avoid concurrent `index.lock` errors and timeline races.
+ */
+export class SnapshotQueue {
+  private tail: Promise<void> = Promise.resolve();
+
+  enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(task, task);
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
+
+const shadowQueues = new WeakMap<ShadowGit, SnapshotQueue>();
+
+/** Returns the shared FIFO {@link SnapshotQueue} associated with `shadowGit`. */
+export function getSnapshotQueue(shadowGit: ShadowGit): SnapshotQueue {
+  let queue = shadowQueues.get(shadowGit);
+  if (!queue) {
+    queue = new SnapshotQueue();
+    shadowQueues.set(shadowGit, queue);
+  }
+  return queue;
+}
+
+/** Runs `task` serialized against `shadowGit` (or directly if `shadowGit` is undefined). */
+export function runWithShadowLock<T>(
+  shadowGit: ShadowGit | undefined,
+  task: () => Promise<T>,
+): Promise<T> {
+  if (!shadowGit) {
+    return task();
+  }
+  return getSnapshotQueue(shadowGit).enqueue(task);
+}
+
 /** Returns true when `input` starts with a recognized slash command. */
 export function isSlashCommand(input: string): boolean {
   const token = input.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -172,10 +212,12 @@ export async function ensureBaselineSnapshot(
   workspaceDir: string,
 ): Promise<void> {
   if (!shadowGit) return;
-  const history = await shadowGit.getHistory();
-  if (history.commits.length === 0) {
-    await shadowGit.captureSnapshot(workspaceDir, "baseline");
-  }
+  await runWithShadowLock(shadowGit, async () => {
+    const history = await shadowGit.getHistory();
+    if (history.commits.length === 0) {
+      await shadowGit.captureSnapshot(workspaceDir, "baseline");
+    }
+  });
 }
 
 /**
@@ -187,7 +229,9 @@ export async function capturePostTurnSnapshot(
   turnId: string,
 ): Promise<void> {
   if (!shadowGit) return;
-  await shadowGit.captureSnapshot(workspaceDir, `turn:${turnId}`);
+  await runWithShadowLock(shadowGit, async () => {
+    await shadowGit.captureSnapshot(workspaceDir, `turn:${turnId}`);
+  });
 }
 
 /**
@@ -257,7 +301,8 @@ export async function executeSlashCommand(
           message: "ShadowGit is not configured for this session.",
         };
       }
-      const res = await ctx.shadowGit.undo();
+      const shadowGit = ctx.shadowGit;
+      const res = await runWithShadowLock(shadowGit, () => shadowGit.undo());
       if (!res.ok) {
         return {
           handled: true,
@@ -286,7 +331,8 @@ export async function executeSlashCommand(
           message: "ShadowGit is not configured for this session.",
         };
       }
-      const res = await ctx.shadowGit.redo();
+      const shadowGit = ctx.shadowGit;
+      const res = await runWithShadowLock(shadowGit, () => shadowGit.redo());
       if (!res.ok) {
         return {
           handled: true,

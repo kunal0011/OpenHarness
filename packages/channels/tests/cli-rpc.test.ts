@@ -29,6 +29,8 @@ import { runCli } from "../../cli/src/index";
 import {
   App,
   JsonRpcServer,
+  capturePostTurnSnapshot,
+  ensureBaselineSnapshot,
   executeSlashCommand,
 } from "../src/index";
 
@@ -902,6 +904,353 @@ describe("CLI & Headless JSON-RPC", () => {
 
       const secondPromptJson = JSON.stringify(seenMessages[1]);
       expect(secondPromptJson).toContain("Focus on summary only");
+
+      server.stop();
+      await server.waitUntilClosed();
+    } finally {
+      laneScheduler.dispose();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("serializes concurrent ShadowGit snapshot/undo/redo ops without index.lock failure", async () => {
+    const dir = createTempDir("harness-shadow-lock-");
+    const workspace = join(dir, "ws");
+    const stateDir = join(dir, "state");
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, "count.txt"), "0", "utf8");
+
+    const shadowGit = new ShadowGit({
+      baseSnapshotsDir: join(stateDir, "snapshots"),
+      workspaceDir: workspace,
+    });
+
+    try {
+      const ops = [
+        ensureBaselineSnapshot(shadowGit, workspace),
+        ensureBaselineSnapshot(shadowGit, workspace),
+        capturePostTurnSnapshot(shadowGit, workspace, "t-1"),
+        executeSlashCommand("/undo", {
+          sessionId: "s-lock",
+          workspaceDir: workspace,
+          shadowGit,
+        }),
+        executeSlashCommand("/redo", {
+          sessionId: "s-lock",
+          workspaceDir: workspace,
+          shadowGit,
+        }),
+      ];
+
+      const results = await Promise.all(ops);
+      const undoRes = results[3] as { ok: boolean };
+      const redoRes = results[4] as { ok: boolean };
+      expect(undoRes.ok).toBe(true);
+      expect(redoRes.ok).toBe(true);
+
+      const history = await shadowGit.getHistory();
+      expect(history.commits).toHaveLength(2);
+      expect(history.cursor).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("App.tsx routes pasted multi-line input sequentially into steer without launching concurrent turns", async () => {
+    const dir = createTempDir("harness-tui-multiline-");
+    const workspace = join(dir, "ws");
+    const stateDir = join(dir, "state");
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, "a.txt"), "init", "utf8");
+
+    const store = new SqliteStore(join(stateDir, "state.db"));
+    const tree = new JsonlTree(join(stateDir, "tui-ml.jsonl"));
+    const shadowGit = new ShadowGit({
+      baseSnapshotsDir: join(stateDir, "snapshots"),
+      workspaceDir: workspace,
+    });
+    const eventBus = new EventBus();
+    const laneScheduler = new LaneScheduler({ eventBus });
+
+    let toolStartedResolve!: () => void;
+    const toolStarted = new Promise<void>((r) => {
+      toolStartedResolve = r;
+    });
+    let allowToolFinishResolve!: () => void;
+    const allowToolFinish = new Promise<void>((r) => {
+      allowToolFinishResolve = r;
+    });
+
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "pause_tool",
+        description: "Pauses until released",
+        inputSchema: z.object({}),
+        permission: "allow",
+        execute: async () => {
+          toolStartedResolve();
+          await allowToolFinish;
+          return "resumed";
+        },
+      }),
+    );
+
+    let turnStartedCount = 0;
+    eventBus.subscribe("turn.started", () => {
+      turnStartedCount += 1;
+    });
+
+    const seenPrompts: unknown[] = [];
+    let step = 0;
+    const model = new MockLanguageModelV3({
+      doStream: async (opts) => {
+        step += 1;
+        seenPrompts.push(opts.prompt);
+        if (step === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-pause",
+                toolName: "pause_tool",
+                input: JSON.stringify({}),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool-calls" },
+                usage: usageV3(10, 4),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t2" },
+            { type: "text-delta", id: "t2", delta: "Multiline steered!" },
+            { type: "text-end", id: "t2" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(12, 4),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model,
+      eventBus,
+      laneScheduler,
+      store,
+      tree,
+      toolRegistry: registry,
+      workspaceDir: workspace,
+      createToolExecutor: (opts) =>
+        new StreamingToolExecutor({
+          sessionId: opts.sessionId,
+          turnId: opts.turnId,
+          workspaceDir: opts.workspaceDir,
+          registry,
+          abortSignal: opts.abortSignal,
+          permissionCeiling: opts.permissionCeiling,
+          eventBus: opts.eventBus,
+        }),
+    });
+
+    const stdout = new MemoryWritable() as unknown as NodeJS.WriteStream &
+      MemoryWritable;
+    const stderr = new MemoryWritable() as unknown as NodeJS.WriteStream &
+      MemoryWritable;
+    const stdin = new PassThrough() as unknown as NodeJS.ReadStream &
+      PassThrough;
+    Object.assign(stdout, { columns: 100, rows: 30, isTTY: true });
+    Object.assign(stdin, { isTTY: true, setRawMode: () => {} });
+
+    const instance = render(
+      React.createElement(App, {
+        engine,
+        eventBus,
+        laneScheduler,
+        shadowGit,
+        store,
+        tree,
+        sessionId: "sess-tui-ml",
+        workspaceDir: workspace,
+      }),
+      {
+        stdout,
+        stderr,
+        stdin,
+        patchConsole: false,
+        debug: true,
+      },
+    );
+
+    try {
+      // Paste two lines in one chunk while idle
+      stdin.write("First line\nSecond steer line\r");
+
+      await toolStarted;
+      await waitFor(() => stdout.getText().includes("[steer] Second steer line"));
+      expect(turnStartedCount).toBe(1);
+
+      allowToolFinishResolve();
+      await waitFor(() => stdout.getText().includes("Multiline steered!"));
+
+      expect(turnStartedCount).toBe(1);
+      expect(JSON.stringify(seenPrompts[1])).toContain("Second steer line");
+      instance.unmount();
+    } finally {
+      laneScheduler.dispose();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("harness rpc rejects idle turn.steer and cancels all pipelined same-session turns on turn.cancel", async () => {
+    const dir = createTempDir("harness-rpc-cancel-");
+    const workspace = join(dir, "ws");
+    const stateDir = join(dir, "state");
+    mkdirSync(workspace, { recursive: true });
+
+    const store = new SqliteStore(join(stateDir, "state.db"));
+    const tree = new JsonlTree(join(stateDir, "cancel.jsonl"));
+    const eventBus = new EventBus();
+    const laneScheduler = new LaneScheduler({ eventBus });
+
+    let stepEnteredResolve!: () => void;
+    const stepEntered = new Promise<void>((r) => {
+      stepEnteredResolve = r;
+    });
+
+    const model = new MockLanguageModelV3({
+      doStream: async (opts) => {
+        stepEnteredResolve();
+        await new Promise<void>((resolve, reject) => {
+          const signal = opts.abortSignal;
+          if (!signal) {
+            resolve();
+            return;
+          }
+          if (signal.aborted) {
+            reject(new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          signal.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(1, 1),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model,
+      eventBus,
+      laneScheduler,
+      store,
+      tree,
+      workspaceDir: workspace,
+      maxRetries: 0,
+    });
+
+    const input = new PassThrough();
+    const output = new MemoryWritable();
+    const server = new JsonRpcServer({
+      engine,
+      eventBus,
+      laneScheduler,
+      store,
+      tree,
+      workspaceDir: workspace,
+      defaultSessionId: "sess-cancel",
+      input,
+      output,
+    });
+
+    try {
+      server.start();
+
+      // 1. Idle turn.steer must not silently drop input or claim queued: true
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "turn.steer",
+          params: { input: "Should not drop" },
+        })}\n`,
+      );
+      await waitFor(() =>
+        output.getLines().some((l) => (JSON.parse(l) as { id?: number }).id === 1),
+      );
+      const idleSteerRes = JSON.parse(
+        output.getLines().find((l) => (JSON.parse(l) as { id?: number }).id === 1)!,
+      ) as { result: { queued: boolean; reason?: string } };
+      expect(idleSteerRes.result.queued).toBe(false);
+      expect(idleSteerRes.result.reason).toBe("no_active_turn");
+
+      // 2. Pipeline two turn.run calls on the same sessionId, then cancel
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "turn.run",
+          params: { input: "First turn" },
+        })}\n`,
+      );
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "turn.run",
+          params: { input: "Second pipelined turn" },
+        })}\n`,
+      );
+
+      await stepEntered;
+
+      input.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "turn.cancel",
+        })}\n`,
+      );
+
+      await waitFor(() => {
+        const ids = new Set(
+          output
+            .getLines()
+            .map((l) => (JSON.parse(l) as { id?: number }).id)
+            .filter((v): v is number => v !== undefined),
+        );
+        return ids.has(2) && ids.has(3) && ids.has(4);
+      });
+
+      const msgs = output.getLines().map((l) => JSON.parse(l) as Record<string, unknown>);
+      const res2 = msgs.find((m) => m.id === 2) as { error?: { code: number } };
+      const res3 = msgs.find((m) => m.id === 3) as { error?: { code: number } };
+      const res4 = msgs.find((m) => m.id === 4) as { result?: { cancelled: boolean } };
+
+      expect(res4.result?.cancelled).toBe(true);
+      expect(res2.error).toBeDefined();
+      expect(res3.error).toBeDefined();
 
       server.stop();
       await server.waitUntilClosed();
