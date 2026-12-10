@@ -587,7 +587,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("theme:set", (_event, source: "dark" | "light" | "system") => {
     nativeTheme.themeSource = source;
-    const bg = source === "light" ? "#f8fafc" : "#0b0e14";
+    const bg = source === "light" ? "#f8fafc" : "#0a0a0d";
     for (const win of windows) {
       if (!win.isDestroyed()) {
         win.setBackgroundColor(bg);
@@ -730,7 +730,7 @@ async function createMainWindow(
     ...(clamped.y !== undefined ? { y: clamped.y + cascade } : {}),
     minWidth: 1024,
     minHeight: 680,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0b0e14" : "#f8fafc",
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0a0a0d" : "#f8fafc",
     title: "Harness Workbench",
     show: false,
     ...(existsSync(iconPath) ? { icon: iconPath } : {}),
@@ -738,6 +738,8 @@ async function createMainWindow(
       ? {
           titleBarStyle: "hiddenInset" as const,
           trafficLightPosition: { x: 14, y: 12 },
+          vibrancy: "under-window" as const,
+          visualEffectState: "active" as const,
         }
       : {
           titleBarStyle: "default" as const,

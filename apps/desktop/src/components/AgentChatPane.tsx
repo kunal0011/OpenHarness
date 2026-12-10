@@ -5,53 +5,85 @@ import {
   Bot,
   Brain,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   FileCode2,
-  FolderGit2,
+  GitBranch,
+  GitMerge,
   Loader2,
-  Paperclip,
   Plus,
-  Send,
   Sparkles,
-  Wrench,
-  X,
-  XCircle,
+  Trash2,
 } from "lucide-react";
 import type {
   ApprovalMode,
   ChatMessageItem,
+  ContextTelemetry,
   DesktopSessionRecord,
-  ToolCallCardItem,
+  EffortLevel,
+  PlanMode,
+  PlanStepItem,
+  ProposedDiffEntry,
+  ThreadProgressState,
+  WorkspaceTreeNode,
 } from "../lib/types";
+import { PlanProgressCard } from "./PlanProgressCard";
+import { ProjectThreadStrip } from "./ProjectThreadStrip";
+import { SmartComposer } from "./SmartComposer";
+import { ToolActivityGroup } from "./ToolActivityGroup";
+import { WorkingSetBar } from "./WorkingSetBar";
 
 export interface AgentChatPaneProps {
   session?: DesktopSessionRecord;
+  projectName?: string;
+  projectSessions?: readonly DesktopSessionRecord[];
+  sessionStates?: Record<string, ThreadProgressState>;
   messages: readonly ChatMessageItem[];
   promptDraft: string;
   attachedFiles: readonly string[];
   activeEditorPath?: string;
   workspaceDir: string | null;
+  files?: readonly WorkspaceTreeNode[];
+  diffs?: readonly ProposedDiffEntry[];
+  planSteps?: readonly PlanStepItem[];
   mode: ApprovalMode;
   approvalModes: readonly ApprovalMode[];
   modelId: string;
   availableModels: readonly string[];
+  effort?: EffortLevel;
+  planMode?: PlanMode;
   queueMode: "followUp" | "steer";
+  isRunning?: boolean;
+  contextTelemetry?: ContextTelemetry | null;
   showThinkingTraces?: boolean;
   showTokenUsage?: boolean;
   showWelcomePrompts?: boolean;
   statusNote?: string;
+  onSelectSession?: (sessionId: string) => void;
+  onNewConversation?: (environment: "local" | "worktree" | "cloud") => void;
   onPromptDraftChange: (value: string) => void;
   onSendPrompt: (overridePrompt?: string) => void;
+  onCancelTurn?: () => void;
+  onAttachFile?: (path: string) => void;
   onRemoveAttachment: (path: string) => void;
   onAttachActiveFile?: () => void;
   onModeChange: (mode: ApprovalMode) => void;
   onModelChange: (modelId: string) => void;
+  onEffortChange?: (effort: EffortLevel) => void;
+  onPlanModeChange?: (mode: PlanMode) => void;
   onQueueModeChange: (queueMode: "followUp" | "steer") => void;
+  onCompactContext?: () => void;
+  onSlashCommand?: (command: string) => void;
   onNewThread: () => void;
   onOpenFilePath?: (path: string) => void;
+  onReviewDiff?: (path?: string) => void;
+  onOpenCodeRight?: (path: string) => void;
+  onKeepAllDiffs?: () => void;
+  onUndoAllDiffs?: () => void;
+  onReviewWorktree?: () => void;
+  onMergeWorktree?: () => void;
+  onDiscardWorktree?: () => void;
 }
 
 const STARTER_PROMPTS: ReadonlyArray<{
@@ -117,50 +149,6 @@ function CodeBlockWithCopy({
   );
 }
 
-function ToolCallCard({ card }: { card: ToolCallCardItem }): React.JSX.Element {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className={`tool-card is-${card.status}`}>
-      <button
-        type="button"
-        className="tool-card-head"
-        onClick={() => setOpen((o) => !o)}
-      >
-        <span className="tool-card-left">
-          {card.status === "running" ? (
-            <Loader2 size={13} className="spin tool-icon-running" />
-          ) : card.status === "completed" ? (
-            <CheckCircle2 size={13} className="tool-icon-ok" />
-          ) : (
-            <XCircle size={13} className="tool-icon-fail" />
-          )}
-          <Wrench size={12} className="muted-icon" />
-          <span className="tool-card-name">{card.toolName}</span>
-          <span className="tool-card-args">{card.argsPreview}</span>
-        </span>
-        <span className="tool-card-right">
-          {card.durationMs !== undefined && (
-            <span className="tool-card-duration">{card.durationMs}ms</span>
-          )}
-          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        </span>
-      </button>
-      {open && (
-        <div className="tool-card-body">
-          <div className="tool-card-label">Arguments</div>
-          <pre className="tool-card-pre">{card.argsPreview}</pre>
-          {card.output && (
-            <>
-              <div className="tool-card-label">Output</div>
-              <pre className="tool-card-pre">{card.output}</pre>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function ThinkingBlock({ text }: { text: string }): React.JSX.Element {
   const [open, setOpen] = useState(false);
   return (
@@ -181,29 +169,54 @@ function ThinkingBlock({ text }: { text: string }): React.JSX.Element {
 
 export function AgentChatPane({
   session,
+  projectName = "Workspace",
+  projectSessions = [],
+  sessionStates = {},
   messages,
   promptDraft,
   attachedFiles,
   activeEditorPath,
   workspaceDir,
+  files = [],
+  diffs = [],
+  planSteps = [],
   mode,
   approvalModes,
   modelId,
   availableModels,
+  effort = "medium",
+  planMode = "act",
   queueMode,
+  isRunning = false,
+  contextTelemetry,
   showThinkingTraces = true,
   showTokenUsage = true,
   showWelcomePrompts = true,
   statusNote,
+  onSelectSession,
+  onNewConversation,
   onPromptDraftChange,
   onSendPrompt,
+  onCancelTurn,
+  onAttachFile,
   onRemoveAttachment,
   onAttachActiveFile,
   onModeChange,
   onModelChange,
+  onEffortChange,
+  onPlanModeChange,
   onQueueModeChange,
+  onCompactContext,
+  onSlashCommand,
   onNewThread,
   onOpenFilePath,
+  onReviewDiff,
+  onOpenCodeRight,
+  onKeepAllDiffs,
+  onUndoAllDiffs,
+  onReviewWorktree,
+  onMergeWorktree,
+  onDiscardWorktree,
 }: AgentChatPaneProps): React.JSX.Element {
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -211,84 +224,120 @@ export function AgentChatPane({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, messages[messages.length - 1]?.text]);
 
+  const branchName =
+    typeof session?.metadata?.branchName === "string"
+      ? session.metadata.branchName
+      : null;
+  const isWorktree =
+    session?.metadata?.environment === "worktree" ||
+    session?.metadata?.worktree === true;
+
   return (
     <section className="chat-pane" aria-label="Agent HQ Thread">
+      {projectSessions.length > 0 && onSelectSession && (
+        <ProjectThreadStrip
+          projectName={projectName}
+          sessions={projectSessions}
+          activeSessionId={session?.id ?? ""}
+          sessionStates={sessionStates}
+          onSelectSession={onSelectSession}
+          onNewConversation={onNewConversation}
+        />
+      )}
+
       <header className="chat-topbar">
         <div className="chat-thread-meta">
-          <Bot size={15} className="accent-icon" />
+          <Bot size={14} className="accent-icon" />
           <div>
             <div className="chat-thread-title">
-              {session?.title || session?.id || "Agent HQ"}
+              {session?.title || session?.id || "New Conversation"}
+              {isWorktree && branchName && (
+                <span className="worktree-badge">
+                  <GitBranch size={10} />
+                  <span>{branchName}</span>
+                </span>
+              )}
             </div>
             <div className="chat-thread-sub">
-              {workspaceDir ?? "No workspace mounted"}
+              {session?.workspaceDir || workspaceDir || "No workspace mounted"}
             </div>
           </div>
         </div>
 
         <div className="chat-controls">
-          <div className="control-pill-group">
-            <label className="control-label" htmlFor="mode-select">
-              Approval
-            </label>
-            <select
-              id="mode-select"
-              className="select-input select-input-sm"
-              value={mode}
-              onChange={(e) => onModeChange(e.target.value as ApprovalMode)}
-            >
-              {approvalModes.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          </div>
+          {isWorktree && (
+            <div className="worktree-action-bar">
+              {onReviewWorktree && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={onReviewWorktree}
+                >
+                  Review Worktree
+                </button>
+              )}
+              {onMergeWorktree && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onMergeWorktree}
+                >
+                  <GitMerge size={11} />
+                  <span>Merge</span>
+                </button>
+              )}
+              {onDiscardWorktree && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={onDiscardWorktree}
+                  title="Discard worktree & branch"
+                >
+                  <Trash2 size={11} />
+                </button>
+              )}
+            </div>
+          )}
 
-          <div className="control-pill-group">
-            <label className="control-label" htmlFor="model-select">
-              Model
-            </label>
-            <select
-              id="model-select"
-              className="select-input select-input-sm"
-              value={modelId}
-              onChange={(e) => onModelChange(e.target.value)}
+          {projectSessions.length === 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={onNewThread}
+              title="New Conversation (⌘N)"
             >
-              {availableModels.map((id) => (
-                <option key={id} value={id}>
-                  {id}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={onNewThread}
-            title="New Agent Thread (⌘N)"
-          >
-            <Plus size={13} />
-            <span>New Thread</span>
-          </button>
+              <Plus size={12} />
+              <span>New</span>
+            </button>
+          )}
         </div>
       </header>
 
       <div className="messages-scroll">
+        {planSteps.length > 0 && (
+          <div className="pinned-plan-host">
+            <PlanProgressCard
+              steps={planSteps}
+              planMode={planMode}
+              onApproveAndExecute={
+                onPlanModeChange ? () => onPlanModeChange("act") : undefined
+              }
+            />
+          </div>
+        )}
+
         {messages.length === 0 ? (
           <div className="welcome-stage">
             <div className="welcome-badge">
-              <Sparkles size={14} />
-              <span>Harness Mission Control</span>
+              <Sparkles size={13} />
+              <span>Harness Studio</span>
             </div>
             <h1 className="welcome-title">
-              Autonomous coding, diffs, and tools in one workspace.
+              What should we build next?
             </h1>
             <p className="welcome-subtitle">
-              Switch models seamlessly between local Ollama, Anthropic, OpenAI,
-              and Gemini. Every tool execution writes ShadowGit checkpoints you
-              can inspect or rewind at any step.
+              Run parallel conversations across projects and isolated Git worktrees,
+              inspect diffs &amp; source code side by side, and steer execution in real time.
             </p>
 
             {showWelcomePrompts && (
@@ -312,10 +361,13 @@ export function AgentChatPane({
                 <kbd className="kbd-chip">⌘K</kbd> Command Palette
               </span>
               <span>
-                <kbd className="kbd-chip">⌘J</kbd> PTY Terminal
+                <kbd className="kbd-chip">@</kbd> Attach Files
               </span>
               <span>
-                <kbd className="kbd-chip">⌘2</kbd> IDE Split View
+                <kbd className="kbd-chip">/</kbd> Slash Commands
+              </span>
+              <span>
+                <kbd className="kbd-chip">⌘J</kbd> Terminal
               </span>
             </div>
           </div>
@@ -353,14 +405,15 @@ export function AgentChatPane({
                 </div>
               )}
 
-              {showThinkingTraces && msg.thinking && <ThinkingBlock text={msg.thinking} />}
+              {showThinkingTraces && msg.thinking && (
+                <ThinkingBlock text={msg.thinking} />
+              )}
 
               {msg.toolCalls && msg.toolCalls.length > 0 && (
-                <div className="tool-cards-stack">
-                  {msg.toolCalls.map((card) => (
-                    <ToolCallCard key={card.id} card={card} />
-                  ))}
-                </div>
+                <ToolActivityGroup
+                  toolCalls={msg.toolCalls}
+                  onOpenFilePath={onOpenFilePath}
+                />
               )}
 
               <div className="message-markdown">
@@ -391,7 +444,7 @@ export function AgentChatPane({
                   </ReactMarkdown>
                 ) : (
                   <span className="streaming-placeholder">
-                    <Loader2 size={13} className="spin" /> Thinking…
+                    <Loader2 size={13} className="spin" /> Working…
                   </span>
                 )}
               </div>
@@ -401,93 +454,47 @@ export function AgentChatPane({
         <div ref={bottomRef} />
       </div>
 
-      <form
-        className="composer-dock"
-        onSubmit={(e) => {
-          e.preventDefault();
-          onSendPrompt();
-        }}
-      >
-        {statusNote && (
-          <div className="composer-status-banner">{statusNote}</div>
+      <div className="composer-region">
+        {onReviewDiff && (
+          <WorkingSetBar
+            diffs={diffs}
+            onReviewDiff={onReviewDiff}
+            onOpenCode={onOpenCodeRight}
+            onKeepAll={onKeepAllDiffs}
+            onUndoAll={onUndoAllDiffs}
+          />
         )}
 
-        {attachedFiles.length > 0 && (
-          <div className="composer-attachments">
-            {attachedFiles.map((filePath) => (
-              <span key={filePath} className="attachment-chip">
-                <FileCode2 size={11} />
-                <span>{filePath}</span>
-                <button
-                  type="button"
-                  className="chip-remove"
-                  onClick={() => onRemoveAttachment(filePath)}
-                  aria-label={`Remove ${filePath}`}
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-
-        <textarea
-          className="composer-textarea"
-          value={promptDraft}
-          onChange={(e) => onPromptDraftChange(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              onSendPrompt();
-            }
-          }}
-          placeholder="Ask Harness to edit code, review diffs, run tests, or inspect services… (Enter to send, Shift+Enter newline)"
-          rows={3}
+        <SmartComposer
+          promptDraft={promptDraft}
+          attachedFiles={attachedFiles}
+          activeEditorPath={activeEditorPath}
+          files={files}
+          isRunning={isRunning}
+          statusNote={statusNote}
+          modelId={modelId}
+          availableModels={availableModels}
+          mode={mode}
+          approvalModes={approvalModes}
+          effort={effort}
+          planMode={planMode}
+          queueMode={queueMode}
+          contextTelemetry={contextTelemetry}
+          onPromptDraftChange={onPromptDraftChange}
+          onSendPrompt={onSendPrompt}
+          onCancelTurn={onCancelTurn}
+          onAttachFile={onAttachFile}
+          onAttachActiveFile={onAttachActiveFile}
+          onRemoveAttachment={onRemoveAttachment}
+          onModelChange={onModelChange}
+          onModeChange={onModeChange}
+          onEffortChange={onEffortChange}
+          onPlanModeChange={onPlanModeChange}
+          onQueueModeChange={onQueueModeChange}
+          onCompactContext={onCompactContext}
+          onSlashCommand={onSlashCommand}
         />
-
-        <div className="composer-footer">
-          <div className="composer-footer-left">
-            {activeEditorPath && onAttachActiveFile && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={onAttachActiveFile}
-                title={`Attach ${activeEditorPath}`}
-              >
-                <Paperclip size={12} />
-                <span>Attach {activeEditorPath.split("/").pop()}</span>
-              </button>
-            )}
-            <span className="composer-meta-pill">
-              <FolderGit2 size={11} />
-              <span>{modelId}</span>
-            </span>
-          </div>
-
-          <div className="composer-footer-right">
-            <select
-              aria-label="Turn Queue Mode"
-              className="select-input select-input-sm"
-              value={queueMode}
-              onChange={(e) =>
-                onQueueModeChange(e.target.value as "followUp" | "steer")
-              }
-            >
-              <option value="followUp">Queue: followUp</option>
-              <option value="steer">Queue: steer</option>
-            </select>
-
-            <button
-              type="submit"
-              className="btn btn-primary btn-send"
-              disabled={!promptDraft.trim()}
-            >
-              <Send size={13} />
-              <span>Send</span>
-            </button>
-          </div>
-        </div>
-      </form>
+      </div>
     </section>
   );
 }

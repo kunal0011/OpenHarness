@@ -12,15 +12,20 @@ import {
   type AgentEngine,
   type ApprovalMode,
   type ChannelSource,
+  type CostTracker,
   type CreateSpaceInput,
+  type DiffHunk,
+  type EffortLevel,
   type HarnessEvent,
   type ModelRegistry,
   type PermissionDecision,
+  type PlanMode,
   type QueueMode,
   type RewindScope,
   type SessionId,
   type SpaceEgressPolicy,
   type SpacePinnedDoc,
+  type TranscriptTreeLike,
   type TurnId,
   type Unsubscribe,
   type UpdateSpaceInput,
@@ -139,6 +144,45 @@ export interface SubagentOrchestratorLike {
   cancel?(taskId: string, reason?: string): boolean;
 }
 
+/** Structural worktree handle matching `@harness/orchestration` `WorktreeHandle`. */
+export interface WorktreeHandleLike {
+  readonly id: string;
+  readonly repoDir: string;
+  readonly path: string;
+  readonly branchName: string;
+  readonly baseRef: string;
+  readonly createdAt: number;
+}
+
+/** Structural interface matching `@harness/orchestration` `WorktreeManager`. */
+export interface WorktreeManagerLike {
+  create(options?: {
+    name?: string;
+    branchName?: string;
+    baseRef?: string;
+  }): Promise<WorktreeHandleLike>;
+  merge(
+    worktreeOrId: WorktreeHandleLike | string,
+    options?: {
+      autoCommit?: boolean;
+      commitMessage?: string;
+      mergeMessage?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    merged: boolean;
+    conflict: boolean;
+    branchName: string;
+    commitHash?: string;
+    conflictedFiles?: string[];
+    error?: string;
+  }>;
+  remove(
+    worktreeOrId: WorktreeHandleLike | string,
+    options?: { force?: boolean; deleteBranch?: boolean },
+  ): Promise<void>;
+}
+
 /** Configuration options for {@link GatewayServer}. */
 export interface GatewayServerOptions {
   /** Bind address. Defaults to `"127.0.0.1"` (loopback-only, fail-closed). */
@@ -151,10 +195,21 @@ export interface GatewayServerOptions {
     Partial<
       Pick<
         AgentEngine,
-        "setApprovalMode" | "getApprovalMode" | "setModel" | "getModelId"
+        | "setApprovalMode"
+        | "getApprovalMode"
+        | "setModel"
+        | "getModelId"
+        | "setEffortLevel"
+        | "getEffortLevel"
+        | "setPlanMode"
+        | "getPlanMode"
+        | "compactNow"
       >
     >;
   store?: SqliteStore;
+  getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  costTracker?: CostTracker;
+  worktreeManagerFactory?: (repoDir: string) => WorktreeManagerLike;
   pairing?: PairingManager;
   cron?: CronScheduler;
   cronScheduler?: CronScheduler;
@@ -414,6 +469,9 @@ export class GatewayServer implements GatewayHandle {
 
   private readonly agentEngine?: GatewayServerOptions["agentEngine"];
   private readonly store?: SqliteStore;
+  private readonly getTreeFn?: (sessionId: SessionId) => TranscriptTreeLike;
+  private readonly costTrackerInstance?: CostTracker;
+  private readonly worktreeManagerFactory?: (repoDir: string) => WorktreeManagerLike;
   private readonly storageAdapterInstance?: StorageAdapter;
   private readonly cron?: CronScheduler;
   private readonly approvalPolicyEngine?: ApprovalPolicyEngine;
@@ -453,6 +511,14 @@ export class GatewayServer implements GatewayHandle {
   private readonly wsClients = new Set<ServerWebSocket<WsClientData>>();
   private readonly sseStreams = new Set<ActiveSseStream>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  private readonly activeTurnControllers = new Map<
+    SessionId,
+    { turnId: TurnId; controller: AbortController }
+  >();
+  private readonly sessionWorktrees = new Map<
+    SessionId,
+    { manager: WorktreeManagerLike; handle: WorktreeHandleLike }
+  >();
   private readonly rateLimitBuckets = new Map<
     string,
     { count: number; resetAt: number }
@@ -484,6 +550,9 @@ export class GatewayServer implements GatewayHandle {
       options.laneScheduler ?? new LaneScheduler({ eventBus: this.eventBus });
     this.agentEngine = options.agentEngine;
     this.store = options.store;
+    this.getTreeFn = options.getTree;
+    this.costTrackerInstance = options.costTracker;
+    this.worktreeManagerFactory = options.worktreeManagerFactory;
     this.storageAdapterInstance = options.storageAdapter;
     this.pairing =
       options.pairing ?? new PairingManager({ store: options.store });
@@ -1072,16 +1141,18 @@ export class GatewayServer implements GatewayHandle {
             }
           }
 
-          const result = await this.agentEngine.runTurn(
+          const result = await this.runWithActiveController(
             request.sessionId,
-            effectiveInput,
-            {
-              turnId: request.turnId,
-              channel,
-              workspaceDir: effectiveWorkspace,
-              permissionCeiling: request.permissionCeiling,
-              bypassLane: true,
-            },
+            request.turnId,
+            (signal) =>
+              this.agentEngine!.runTurn(request.sessionId, effectiveInput, {
+                turnId: request.turnId,
+                channel,
+                workspaceDir: effectiveWorkspace,
+                permissionCeiling: request.permissionCeiling,
+                abortSignal: signal,
+                bypassLane: true,
+              }),
           );
 
           if (this.checkpointMgr) {
@@ -1554,24 +1625,68 @@ export class GatewayServer implements GatewayHandle {
         // Empty JSON body is allowed for creating a default session
       }
 
+      const rawMetadata =
+        body.metadata &&
+        typeof body.metadata === "object" &&
+        !Array.isArray(body.metadata)
+          ? { ...(body.metadata as Record<string, unknown>) }
+          : null;
+
+      let effectiveWorkspaceDir =
+        typeof body.workspaceDir === "string" ? body.workspaceDir : null;
+      let resolvedMetadata = rawMetadata;
+      const requestedId = typeof body.id === "string" ? body.id : undefined;
+      const sessionId = requestedId ?? crypto.randomUUID();
+      let createdWorktree: {
+        manager: WorktreeManagerLike;
+        handle: WorktreeHandleLike;
+      } | null = null;
+
+      if (
+        rawMetadata?.environment === "worktree" &&
+        this.worktreeManagerFactory
+      ) {
+        const baseRepoDir =
+          effectiveWorkspaceDir ?? this.workspaceDir ?? process.cwd();
+        if (existsSync(join(baseRepoDir, ".git"))) {
+          try {
+            const manager = this.worktreeManagerFactory(baseRepoDir);
+            const wtName =
+              typeof body.title === "string" && body.title.trim().length > 0
+                ? body.title.trim()
+                : sessionId.slice(0, 12);
+            const handle = await manager.create({ name: wtName });
+            createdWorktree = { manager, handle };
+            effectiveWorkspaceDir = handle.path;
+            resolvedMetadata = {
+              ...rawMetadata,
+              worktree: true,
+              worktreeId: handle.id,
+              worktreePath: handle.path,
+              branchName: handle.branchName,
+              baseRepoDir,
+            };
+          } catch {
+            // Fall back cleanly to base workspace if worktree creation fails
+          }
+        }
+      }
+
       const input: CreateSessionInput = {
-        id: typeof body.id === "string" ? body.id : undefined,
+        id: sessionId,
         title: typeof body.title === "string" ? body.title : null,
         channel:
           typeof body.channel === "string"
             ? (body.channel as ChannelSource)
             : "web",
-        workspaceDir:
-          typeof body.workspaceDir === "string" ? body.workspaceDir : null,
-        metadata:
-          body.metadata &&
-          typeof body.metadata === "object" &&
-          !Array.isArray(body.metadata)
-            ? (body.metadata as Record<string, unknown>)
-            : null,
+        workspaceDir: effectiveWorkspaceDir,
+        metadata: resolvedMetadata,
       };
 
       const session = await this.createSessionRecord(input);
+      if (createdWorktree) {
+        this.sessionWorktrees.set(session.id, createdWorktree);
+      }
       return c.json({ session }, 201);
     });
 
@@ -1582,6 +1697,156 @@ export class GatewayServer implements GatewayHandle {
         return c.json({ error: "Session not found" }, 404);
       }
       return c.json({ session });
+    });
+
+    app.get("/api/sessions/:id/messages", async (c) => {
+      const id = c.req.param("id");
+      const session = await this.getSessionRecord(id);
+      if (!session) {
+        return c.json({ ok: false, error: "Session not found", messages: [] }, 404);
+      }
+      const messages = this.extractTranscriptMessages(id, session.headEntryId);
+      return c.json({ ok: true, sessionId: id, messages });
+    });
+
+    app.post("/api/sessions/:id/cancel", async (c) => {
+      const sessionId = c.req.param("id");
+      let reason: string | undefined;
+      try {
+        const body = (await c.req.json()) as Record<string, unknown>;
+        if (typeof body.reason === "string" && body.reason.trim()) {
+          reason = body.reason.trim();
+        }
+      } catch {
+        // Empty JSON body allowed
+      }
+      const cancelled = this.cancelSessionTurn(sessionId, reason);
+      return c.json({ ok: true, sessionId, cancelled });
+    });
+
+    app.post("/api/sessions/:id/compact", async (c) => {
+      const sessionId = c.req.param("id");
+      if (typeof this.agentEngine?.compactNow !== "function") {
+        return c.json(
+          { ok: false, error: "AgentEngine compaction is not configured" },
+          501,
+        );
+      }
+      try {
+        const result = await this.agentEngine.compactNow(sessionId);
+        return c.json({
+          ok: true,
+          sessionId,
+          compacted: result.compacted,
+          tier: result.tier,
+          tokensBefore: result.tokensBefore,
+          tokensAfter: result.tokensAfter,
+        });
+      } catch (err) {
+        return c.json(
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          500,
+        );
+      }
+    });
+
+    app.get("/api/sessions/:id/worktree/diff", async (c) => {
+      const sessionId = c.req.param("id");
+      const session = await this.getSessionRecord(sessionId);
+      if (!session) {
+        return c.json({ ok: false, error: "Session not found" }, 404);
+      }
+      const resolved = this.resolveSessionWorktree(session);
+      if (!resolved) {
+        return c.json(
+          { ok: false, error: "Session is not backed by an active worktree" },
+          404,
+        );
+      }
+      try {
+        const [status, diff] = await Promise.all([
+          getWorkspaceGitStatus(resolved.handle.path),
+          getWorkspaceGitDiff(resolved.handle.path),
+        ]);
+        return c.json({
+          ok: true,
+          sessionId,
+          branchName: resolved.handle.branchName,
+          worktreePath: resolved.handle.path,
+          baseRepoDir: resolved.handle.repoDir,
+          status,
+          ...diff,
+        });
+      } catch (err) {
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
+    });
+
+    app.post("/api/sessions/:id/worktree/merge", async (c) => {
+      const sessionId = c.req.param("id");
+      const session = await this.getSessionRecord(sessionId);
+      if (!session) {
+        return c.json({ ok: false, error: "Session not found" }, 404);
+      }
+      const resolved = this.resolveSessionWorktree(session);
+      if (!resolved) {
+        return c.json(
+          { ok: false, error: "Session is not backed by an active worktree" },
+          404,
+        );
+      }
+      let mergeMessage: string | undefined;
+      try {
+        const body = (await c.req.json()) as Record<string, unknown>;
+        if (typeof body.mergeMessage === "string" && body.mergeMessage.trim()) {
+          mergeMessage = body.mergeMessage.trim();
+        }
+      } catch {
+        // Optional body
+      }
+      try {
+        const result = await resolved.manager.merge(resolved.handle, {
+          autoCommit: true,
+          mergeMessage,
+        });
+        return c.json(result, result.ok ? 200 : 409);
+      } catch (err) {
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
+    });
+
+    app.delete("/api/sessions/:id/worktree", async (c) => {
+      const sessionId = c.req.param("id");
+      const session = await this.getSessionRecord(sessionId);
+      if (!session) {
+        return c.json({ ok: false, error: "Session not found" }, 404);
+      }
+      const resolved = this.resolveSessionWorktree(session);
+      if (!resolved) {
+        return c.json({ ok: true, removed: false });
+      }
+      try {
+        await resolved.manager.remove(resolved.handle, {
+          force: true,
+          deleteBranch: true,
+        });
+        this.sessionWorktrees.delete(sessionId);
+        return c.json({ ok: true, removed: true });
+      } catch (err) {
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
     });
 
     app.post("/api/sessions/:id/turns", async (c) => {
@@ -1805,7 +2070,124 @@ export class GatewayServer implements GatewayHandle {
         ok: true,
         modelId: this.agentEngine?.getModelId?.() ?? null,
         models: this.modelReg?.listModels() ?? [],
+        effort: this.agentEngine?.getEffortLevel?.() ?? "medium",
+        planMode: this.agentEngine?.getPlanMode?.() ?? "act",
       });
+    });
+
+    app.get("/api/effort", (c) => {
+      return c.json({
+        ok: true,
+        effort: this.agentEngine?.getEffortLevel?.() ?? "medium",
+      });
+    });
+
+    app.post("/api/effort", async (c) => {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const effort = body.effort;
+      if (
+        effort !== "low" &&
+        effort !== "medium" &&
+        effort !== "high" &&
+        effort !== "max"
+      ) {
+        return c.json(
+          {
+            ok: false,
+            error: "Field 'effort' must be one of: low, medium, high, max",
+          },
+          400,
+        );
+      }
+      this.agentEngine?.setEffortLevel?.(effort);
+      const effective = this.agentEngine?.getEffortLevel?.() ?? effort;
+      return c.json({ ok: true, effort: effective });
+    });
+
+    app.get("/api/plan-mode", (c) => {
+      return c.json({
+        ok: true,
+        mode: this.agentEngine?.getPlanMode?.() ?? "act",
+      });
+    });
+
+    app.post("/api/plan-mode", async (c) => {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const mode = body.mode;
+      if (mode !== "act" && mode !== "plan") {
+        return c.json(
+          { ok: false, error: "Field 'mode' must be one of: act, plan" },
+          400,
+        );
+      }
+      const sessionId =
+        typeof body.sessionId === "string" ? body.sessionId : undefined;
+      if (typeof this.agentEngine?.setPlanMode === "function") {
+        this.agentEngine.setPlanMode(mode, sessionId);
+      } else {
+        this.eventBus.emit({
+          type: "plan_mode.changed",
+          sessionId: sessionId ?? "default",
+          mode,
+          timestamp: Date.now(),
+        });
+      }
+      return c.json({ ok: true, mode });
+    });
+
+    app.post("/api/diff/apply-resolution", async (c) => {
+      const activeRoot = this.workspaceDir ?? process.cwd();
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const relPath = typeof body.path === "string" ? body.path : "";
+      const before = typeof body.before === "string" ? body.before : "";
+      const hunks = Array.isArray(body.hunks) ? (body.hunks as DiffHunk[]) : [];
+      if (!relPath.trim()) {
+        return c.json({ ok: false, error: "Field 'path' is required" }, 400);
+      }
+      const sessionId =
+        typeof body.sessionId === "string" ? body.sessionId : "default";
+      try {
+        const resolvedContent = applyDiffHunkResolutions(before, hunks);
+        const saved = writeWorkspaceFile(activeRoot, relPath, resolvedContent);
+        if (typeof body.hunkId === "string" && (body.resolution === "accepted" || body.resolution === "rejected")) {
+          this.eventBus.emit({
+            type: "diff.hunk_resolved",
+            sessionId,
+            path: relPath,
+            hunkId: body.hunkId,
+            resolution: body.resolution,
+            comment: typeof body.comment === "string" ? body.comment : undefined,
+            timestamp: Date.now(),
+          });
+        }
+        return c.json({ ok: true, content: resolvedContent, file: saved });
+      } catch (err) {
+        if (err instanceof WorkspaceAccessError) {
+          return c.json(
+            { ok: false, error: err.message },
+            err.status as 400 | 403 | 404,
+          );
+        }
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
     });
 
     app.post("/api/model", async (c) => {
@@ -4084,6 +4466,217 @@ export class GatewayServer implements GatewayHandle {
       .map((r) => ({ ...r }));
   }
 
+  private async runWithActiveController<T>(
+    sessionId: SessionId,
+    turnId: TurnId | undefined,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const resolvedTurnId = turnId ?? crypto.randomUUID();
+    this.activeTurnControllers.set(sessionId, {
+      turnId: resolvedTurnId,
+      controller,
+    });
+    try {
+      return await fn(controller.signal);
+    } finally {
+      const current = this.activeTurnControllers.get(sessionId);
+      if (current?.controller === controller) {
+        this.activeTurnControllers.delete(sessionId);
+      }
+    }
+  }
+
+  /** Cancels the active in-flight turn for `sessionId` if present. */
+  cancelSessionTurn(sessionId: SessionId, reason?: string): boolean {
+    const entry = this.activeTurnControllers.get(sessionId);
+    if (!entry) {
+      return false;
+    }
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort(new Error(reason ?? "Cancelled by user"));
+    }
+    return true;
+  }
+
+  private resolveSessionWorktree(session: SessionRecord): {
+    manager: WorktreeManagerLike;
+    handle: WorktreeHandleLike;
+  } | null {
+    const cached = this.sessionWorktrees.get(session.id);
+    if (cached) {
+      return cached;
+    }
+    const meta = session.metadata;
+    if (
+      !meta ||
+      !this.worktreeManagerFactory ||
+      typeof meta.worktreePath !== "string" ||
+      typeof meta.branchName !== "string" ||
+      typeof meta.baseRepoDir !== "string"
+    ) {
+      return null;
+    }
+    const handle: WorktreeHandleLike = {
+      id: typeof meta.worktreeId === "string" ? meta.worktreeId : session.id,
+      repoDir: meta.baseRepoDir,
+      path: meta.worktreePath,
+      branchName: meta.branchName,
+      baseRef: "HEAD",
+      createdAt: session.createdAt,
+    };
+    const manager = this.worktreeManagerFactory(meta.baseRepoDir);
+    const entry = { manager, handle };
+    this.sessionWorktrees.set(session.id, entry);
+    return entry;
+  }
+
+  private extractTranscriptMessages(
+    sessionId: SessionId,
+    headEntryId: string | null,
+  ): Array<{
+    id: string;
+    role: "user" | "assistant" | "system";
+    text: string;
+    thinking?: string;
+    toolCalls?: Array<{
+      id: string;
+      toolName: string;
+      argsPreview: string;
+      status: "completed" | "failed";
+      output?: string;
+    }>;
+    timestamp: number;
+  }> {
+    if (!this.getTreeFn || !headEntryId) {
+      return [];
+    }
+    let branch;
+    try {
+      branch = this.getTreeFn(sessionId).getBranch(headEntryId);
+    } catch {
+      return [];
+    }
+
+    const items: Array<{
+      id: string;
+      role: "user" | "assistant" | "system";
+      text: string;
+      thinking?: string;
+      toolCalls?: Array<{
+        id: string;
+        toolName: string;
+        argsPreview: string;
+        status: "completed" | "failed";
+        output?: string;
+      }>;
+      timestamp: number;
+    }> = [];
+    const pendingToolCards = new Map<
+      string,
+      {
+        id: string;
+        toolName: string;
+        argsPreview: string;
+        status: "completed" | "failed";
+        output?: string;
+      }
+    >();
+
+    for (const entry of branch) {
+      if (entry.data.type !== "message" || !entry.data.message || typeof entry.data.message !== "object") {
+        continue;
+      }
+      const msg = entry.data.message as { role?: string; content?: unknown };
+      if (msg.role === "user") {
+        const text =
+          typeof msg.content === "string"
+            ? msg.content
+            : Array.isArray(msg.content)
+              ? msg.content
+                  .map((p: unknown) =>
+                    p && typeof p === "object" && "text" in p && typeof (p as { text?: unknown }).text === "string"
+                      ? (p as { text: string }).text
+                      : "",
+                  )
+                  .join("")
+              : "";
+        if (text.trim().length > 0) {
+          items.push({
+            id: entry.id,
+            role: "user",
+            text,
+            timestamp: entry.timestamp,
+          });
+        }
+      } else if (msg.role === "assistant") {
+        if (typeof msg.content === "string") {
+          items.push({
+            id: entry.id,
+            role: "assistant",
+            text: msg.content,
+            timestamp: entry.timestamp,
+          });
+        } else if (Array.isArray(msg.content)) {
+          let text = "";
+          let thinking = "";
+          const toolCalls: Array<{
+            id: string;
+            toolName: string;
+            argsPreview: string;
+            status: "completed" | "failed";
+            output?: string;
+          }> = [];
+          for (const part of msg.content as Array<Record<string, unknown>>) {
+            if (part.type === "text" && typeof part.text === "string") {
+              text += part.text;
+            } else if (part.type === "reasoning" && typeof part.text === "string") {
+              thinking += part.text;
+            } else if (part.type === "tool-call" && typeof part.toolCallId === "string") {
+              const card = {
+                id: part.toolCallId,
+                toolName: String(part.toolName ?? "tool"),
+                argsPreview: JSON.stringify(part.input ?? {}),
+                status: "completed" as const,
+              };
+              toolCalls.push(card);
+              pendingToolCards.set(part.toolCallId, card);
+            }
+          }
+          items.push({
+            id: entry.id,
+            role: "assistant",
+            text,
+            thinking: thinking || undefined,
+            toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+            timestamp: entry.timestamp,
+          });
+        }
+      } else if (msg.role === "tool" && Array.isArray(msg.content)) {
+        for (const part of msg.content as Array<Record<string, unknown>>) {
+          const idKey = typeof part.toolCallId === "string" ? part.toolCallId : "";
+          const card = pendingToolCards.get(idKey);
+          if (!card) continue;
+          const outObj =
+            part.output && typeof part.output === "object"
+              ? (part.output as { type?: string; value?: unknown })
+              : null;
+          if (outObj?.type === "error-text") {
+            card.status = "failed";
+          }
+          if (outObj && outObj.value !== undefined) {
+            card.output =
+              typeof outObj.value === "string"
+                ? outObj.value
+                : JSON.stringify(outObj.value);
+          }
+        }
+      }
+    }
+
+    return items;
+  }
+
   private async ensureSessionRecord(
     sessionId: SessionId,
     channel: ChannelSource,
@@ -4098,4 +4691,64 @@ export class GatewayServer implements GatewayHandle {
       workspaceDir: workspaceDir ?? null,
     });
   }
+}
+
+function splitDiffRawLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const raw: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "\n") {
+      raw.push(text.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < text.length) {
+    raw.push(text.slice(start));
+  }
+  return raw;
+}
+
+function applyDiffHunkResolutions(
+  before: string,
+  hunks: readonly DiffHunk[],
+): string {
+  if (hunks.length === 0) {
+    return before;
+  }
+  const NO_NEWLINE_MARKER = "\\ No newline at end of file";
+  const beforeLines = splitDiffRawLines(before);
+  const sortedHunks = [...hunks].sort((a, b) =>
+    a.oldStart !== b.oldStart
+      ? a.oldStart - b.oldStart
+      : a.oldLines - b.oldLines,
+  );
+  const output: string[] = [];
+  let cursor = 0;
+  for (const hunk of sortedHunks) {
+    if (hunk.status === "rejected") continue;
+    const rawStartIdx = hunk.oldLines === 0 ? hunk.oldStart : hunk.oldStart - 1;
+    const startIdx = Math.max(cursor, Math.min(beforeLines.length, rawStartIdx));
+    const endIdx = Math.max(
+      startIdx,
+      Math.min(beforeLines.length, startIdx + hunk.oldLines),
+    );
+    for (let k = cursor; k < startIdx; k += 1) {
+      output.push(beforeLines[k]!);
+    }
+    for (let i = 0; i < hunk.lines.length; i += 1) {
+      const line = hunk.lines[i]!;
+      if (line === NO_NEWLINE_MARKER || line.startsWith("-")) continue;
+      if (line.startsWith("+") || line.startsWith(" ")) {
+        const hasNewline = hunk.lines[i + 1] !== NO_NEWLINE_MARKER;
+        const text = line.slice(1);
+        output.push(hasNewline ? `${text}\n` : text);
+      }
+    }
+    cursor = endIdx;
+  }
+  for (let k = cursor; k < beforeLines.length; k += 1) {
+    output.push(beforeLines[k]!);
+  }
+  return output.join("");
 }

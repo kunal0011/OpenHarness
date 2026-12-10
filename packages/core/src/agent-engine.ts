@@ -27,6 +27,7 @@ import type {
   ChannelSource,
   EffortLevel,
   PermissionDecision,
+  PlanMode,
   SessionId,
   TokenUsage,
   ToolCallId,
@@ -95,6 +96,7 @@ export interface ToolLike {
   readonly description: string;
   readonly inputSchema: unknown;
   readonly permission?: PermissionDecision;
+  readonly isReadOnly?: boolean;
   execute(input: unknown, context: ToolContext): Promise<unknown> | unknown;
 }
 
@@ -171,6 +173,7 @@ export interface AgentEngineConfig {
   costTracker?: CostTracker;
   sessionSpendCapUsd?: number;
   effortLevel?: EffortLevel;
+  planMode?: PlanMode;
   approvalMode?: ApprovalMode;
   permissionCeiling?: PermissionDecision;
   fastMode?: FastModeStateMachine;
@@ -200,6 +203,7 @@ export interface RunTurnOptions {
   permissionCeiling?: PermissionDecision;
   approvalMode?: ApprovalMode;
   effortLevel?: EffortLevel;
+  planMode?: PlanMode;
   modelRegistry?: ModelRegistry;
   costTracker?: CostTracker;
   sessionSpendCapUsd?: number;
@@ -432,14 +436,39 @@ function extractIndexableText(message: ModelMessage): string {
   return chunks.join("\n");
 }
 
+const READ_ONLY_TOOL_NAMES = new Set([
+  "read",
+  "glob",
+  "grep",
+  "web_search",
+  "read_tool_result",
+  "ToolSearch",
+  "update_plan",
+]);
+
+function isToolAllowedInPlanMode(t: ToolLike): boolean {
+  return t.isReadOnly === true || READ_ONLY_TOOL_NAMES.has(t.name);
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  if (name === "AbortError") return true;
+  const msg = error instanceof Error ? error.message.toLowerCase() : "";
+  return msg.includes("aborted") || msg.includes("cancelled");
+}
+
 function buildAiToolSet(
   registry: ToolRegistryLike | undefined,
   sessionId: SessionId,
+  planMode: PlanMode = "act",
 ): ToolSet | undefined {
   if (!registry) {
     return undefined;
   }
-  const activeTools = registry.list({ includeDeferred: false, sessionId });
+  const activeTools = registry
+    .list({ includeDeferred: false, sessionId })
+    .filter((t) => (planMode === "plan" ? isToolAllowedInPlanMode(t) : true));
   if (activeTools.length === 0) {
     return undefined;
   }
@@ -457,11 +486,14 @@ function syncActivatedTools(
   current: ToolSet | undefined,
   registry: ToolRegistryLike | undefined,
   sessionId: SessionId,
+  planMode: PlanMode = "act",
 ): ToolSet | undefined {
   if (!registry) {
     return current;
   }
-  const activeTools = registry.list({ includeDeferred: false, sessionId });
+  const activeTools = registry
+    .list({ includeDeferred: false, sessionId })
+    .filter((t) => (planMode === "plan" ? isToolAllowedInPlanMode(t) : true));
   if (activeTools.length === 0) {
     return current;
   }
@@ -752,6 +784,7 @@ export class AgentEngine {
   private readonly sessionSpendCapUsd?: number;
   private effortLevel: EffortLevel;
   private hasExplicitEffort: boolean;
+  private planMode: PlanMode;
   private approvalMode: ApprovalMode;
   private readonly defaultPermissionCeiling: PermissionDecision;
   private readonly fastMode?: FastModeStateMachine;
@@ -778,6 +811,7 @@ export class AgentEngine {
     this.sessionSpendCapUsd = config.sessionSpendCapUsd;
     this.effortLevel = config.effortLevel ?? "medium";
     this.hasExplicitEffort = config.effortLevel !== undefined;
+    this.planMode = config.planMode ?? "act";
     this.approvalMode = config.approvalMode ?? "manual";
     this.defaultPermissionCeiling = config.permissionCeiling ?? "ask";
     this.fastMode = config.fastMode;
@@ -880,6 +914,63 @@ export class AgentEngine {
   /** Returns the current approval mode. */
   getApprovalMode(): ApprovalMode {
     return this.approvalMode;
+  }
+
+  /** Sets Plan vs Act posture and emits `plan_mode.changed`. */
+  setPlanMode(mode: PlanMode, sessionId?: SessionId): void {
+    this.planMode = mode;
+    this.eventBus?.emit({
+      type: "plan_mode.changed",
+      sessionId: sessionId ?? this.activeSessionId ?? "default",
+      mode,
+      timestamp: Date.now(),
+    });
+  }
+
+  /** Returns the active Plan vs Act posture. */
+  getPlanMode(): PlanMode {
+    return this.planMode;
+  }
+
+  /** Runs context compaction immediately for `sessionId` using an explicit or aggressive budget. */
+  async compactNow(
+    sessionId: SessionId,
+    forceBudget?: CompactionBudget,
+  ): Promise<CompactionResult> {
+    const tree = this.resolveTree(sessionId);
+    let headEntryId = this.store?.getSession(sessionId)?.headEntryId ?? null;
+    const messages = this.loadPriorMessages(tree, headEntryId);
+    const budget: CompactionBudget = forceBudget ?? {
+      maxTokens: Math.max(
+        512,
+        Math.floor((this.contextBudget?.maxTokens ?? 4096) * 0.25),
+      ),
+      targetTokens: Math.max(
+        256,
+        Math.floor((this.contextBudget?.maxTokens ?? 4096) * 0.15),
+      ),
+      keepRecentMessages: 2,
+    };
+    const result = await this.compaction.compactIfNeeded(messages, budget);
+    if (result.compacted) {
+      headEntryId = this.persistCompactionCheckpoint(
+        sessionId,
+        tree,
+        headEntryId,
+        result,
+      );
+      if (result.tier !== "none") {
+        this.eventBus?.emit({
+          type: "compaction.triggered",
+          sessionId,
+          tier: result.tier,
+          tokensBefore: result.tokensBefore,
+          tokensAfter: result.tokensAfter,
+          timestamp: Date.now(),
+        });
+      }
+    }
+    return result;
   }
 
   /**
@@ -1021,6 +1112,7 @@ export class AgentEngine {
     const permissionCeiling =
       options.permissionCeiling ?? this.defaultPermissionCeiling;
     const approvalMode = options.approvalMode ?? this.approvalMode;
+    const effectivePlanMode = options.planMode ?? this.planMode;
     const requestedEffort =
       options.effortLevel ??
       (this.hasExplicitEffort ? this.effortLevel : undefined);
@@ -1037,7 +1129,11 @@ export class AgentEngine {
       sessionId,
       workspaceDir,
     );
-    const systemPrompt = this.buildFrozenSystemPrompt(snapshot);
+    const basePrompt = this.buildFrozenSystemPrompt(snapshot);
+    const systemPrompt =
+      effectivePlanMode === "plan"
+        ? `${basePrompt ? `${basePrompt}\n\n` : ""}[PLAN MODE ACTIVE] You are in read-only planning mode. Only inspect files, search code, and maintain a structured step list via \`update_plan\`. Do not modify files or run mutating shell commands until the user switches back to Act mode.`
+        : basePrompt;
 
     // 2. Ensure session record exists in SqliteStore
     let headEntryId: string | null = null;
@@ -1073,7 +1169,11 @@ export class AgentEngine {
 
     // Build static tool definitions once per turn for KV-cache prefix stability,
     // incrementally appending newly activated deferred tools on subsequent steps.
-    let aiTools = buildAiToolSet(this.toolRegistry, sessionId);
+    let aiTools = buildAiToolSet(
+      this.toolRegistry,
+      sessionId,
+      effectivePlanMode,
+    );
 
     const totalUsage: TokenUsage = {
       inputTokens: 0,
@@ -1091,6 +1191,9 @@ export class AgentEngine {
     this.activeSessionId = sessionId;
     try {
       while (true) {
+        if (options.abortSignal?.aborted) {
+          throw new DOMException("Turn cancelled by user", "AbortError");
+        }
         if (steps >= maxSteps) {
           throw new Error(`AgentEngine exceeded maxSteps (${maxSteps})`);
         }
@@ -1127,7 +1230,12 @@ export class AgentEngine {
           }
         }
 
-        aiTools = syncActivatedTools(aiTools, this.toolRegistry, sessionId);
+        aiTools = syncActivatedTools(
+          aiTools,
+          this.toolRegistry,
+          sessionId,
+          effectivePlanMode,
+        );
 
         const stepOutcome = await this.runStepWithFallback({
           sessionId,
@@ -1151,6 +1259,26 @@ export class AgentEngine {
           stepOutcome.modelId,
           stepOutcome.usage,
         );
+        const contextWindow =
+          activeModelRegistry?.getCapabilities(stepOutcome.modelId)
+            ?.contextWindow ?? 128_000;
+        const costUsd = activeCostTracker?.getSessionSpendUsd(sessionId) ?? 0;
+        const utilizationPct = Math.min(
+          100,
+          Math.round(
+            (stepOutcome.usage.inputTokens / Math.max(1, contextWindow)) * 1000,
+          ) / 10,
+        );
+        this.eventBus?.emit({
+          type: "context.updated",
+          sessionId,
+          inputTokens: stepOutcome.usage.inputTokens,
+          outputTokens: stepOutcome.usage.outputTokens,
+          contextWindow,
+          utilizationPct,
+          costUsd,
+          timestamp: Date.now(),
+        });
 
         fullText += stepOutcome.text;
         totalUsage.inputTokens += stepOutcome.usage.inputTokens;
@@ -1302,6 +1430,16 @@ export class AgentEngine {
         handoffSummary,
       };
     } catch (error) {
+      if (options.abortSignal?.aborted || isAbortLikeError(error)) {
+        this.eventBus?.emit({
+          type: "turn.cancelled",
+          sessionId,
+          turnId,
+          reason: formatErrorMessage(error),
+          timestamp: Date.now(),
+        });
+        throw error;
+      }
       this.eventBus?.emit({
         type: "turn.failed",
         sessionId,
@@ -1526,10 +1664,17 @@ export class AgentEngine {
               part.totalUsage.inputTokenDetails?.cacheWriteTokens ?? 0;
             break;
           }
+          case "abort": {
+            throw new DOMException("Turn cancelled by user", "AbortError");
+          }
           case "error": {
             throw part.error;
           }
         }
+      }
+
+      if (params.abortSignal?.aborted) {
+        throw new DOMException("Turn cancelled by user", "AbortError");
       }
 
       const toolResults =

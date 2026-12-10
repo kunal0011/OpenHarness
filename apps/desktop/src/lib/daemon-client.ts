@@ -1,8 +1,11 @@
 import type {
   ApprovalMode,
+  ChatMessageItem,
   CronJobRecord,
   DesktopCheckpointRecord,
   DesktopSessionRecord,
+  DiffHunk,
+  EffortLevel,
   GitStatusInfo,
   HarnessEvent,
   MarketplaceCatalogItem,
@@ -10,6 +13,7 @@ import type {
   McpServerSummary,
   PendingPermissionPrompt,
   PermissionDecision,
+  PlanMode,
   RegisteredAgentSummary,
   RewindScope,
   SessionId,
@@ -17,6 +21,7 @@ import type {
   SpaceSummary,
   WorkspaceInfo,
   WorkspaceTreeNode,
+  WorktreeDiffInfo,
 } from "./types";
 
 export const DEFAULT_LOCAL_DAEMON_URL = "http://127.0.0.1:18789";
@@ -283,7 +288,11 @@ export class DaemonClient {
         "subagent.spawned",
         "subagent.completed",
         "registry.updated",
+        "plan.updated",
+        "plan_mode.changed",
+        "context.updated",
         "turn.completed",
+        "turn.cancelled",
         "turn.failed",
         "error",
       ]) {
@@ -548,9 +557,115 @@ export class DaemonClient {
   async getModelState(): Promise<{
     ok: boolean;
     modelId: string;
-    models: Array<{ id: string; provider: string; modelName: string }>;
+    effort?: EffortLevel;
+    planMode?: PlanMode;
+    models: Array<{
+      id: string;
+      provider: string;
+      modelName: string;
+      contextWindow?: number;
+    }>;
   }> {
     return this.requestJson("/api/model");
+  }
+
+  async getSessionMessages(sessionId: SessionId): Promise<ChatMessageItem[]> {
+    const data = await this.requestJson<{ messages: ChatMessageItem[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+    );
+    return data.messages ?? [];
+  }
+
+  async cancelTurn(
+    sessionId: SessionId,
+    reason?: string,
+  ): Promise<{ ok: boolean; cancelled: boolean }> {
+    return this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  }
+
+  async compactSession(sessionId: SessionId): Promise<{
+    ok: boolean;
+    compacted: boolean;
+    tier: string;
+    tokensBefore: number;
+    tokensAfter: number;
+  }> {
+    return this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/compact`,
+      { method: "POST" },
+    );
+  }
+
+  async setEffort(effort: EffortLevel): Promise<{ ok: boolean; effort: EffortLevel }> {
+    return this.requestJson("/api/effort", {
+      method: "POST",
+      body: JSON.stringify({ effort }),
+    });
+  }
+
+  async setPlanMode(
+    mode: PlanMode,
+    sessionId?: SessionId,
+  ): Promise<{ ok: boolean; mode: PlanMode }> {
+    return this.requestJson("/api/plan-mode", {
+      method: "POST",
+      body: JSON.stringify({ mode, ...(sessionId ? { sessionId } : {}) }),
+    });
+  }
+
+  async applyDiffResolution(params: {
+    sessionId?: SessionId;
+    path: string;
+    before: string;
+    hunks: readonly DiffHunk[];
+    hunkId?: string;
+    resolution?: "accepted" | "rejected";
+    comment?: string;
+  }): Promise<{ ok: boolean; content: string }> {
+    return this.requestJson("/api/diff/apply-resolution", {
+      method: "POST",
+      body: JSON.stringify(params),
+    });
+  }
+
+  async getWorktreeDiff(sessionId: SessionId): Promise<WorktreeDiffInfo> {
+    return this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/worktree/diff`,
+    );
+  }
+
+  async mergeWorktree(
+    sessionId: SessionId,
+    mergeMessage?: string,
+  ): Promise<{
+    ok: boolean;
+    merged: boolean;
+    conflict: boolean;
+    branchName: string;
+    commitHash?: string;
+    conflictedFiles?: string[];
+    error?: string;
+  }> {
+    return this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/worktree/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify(mergeMessage ? { mergeMessage } : {}),
+      },
+    );
+  }
+
+  async deleteWorktree(sessionId: SessionId): Promise<{ ok: boolean; removed: boolean }> {
+    return this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/worktree`,
+      { method: "DELETE" },
+    );
   }
 
   async setModel(

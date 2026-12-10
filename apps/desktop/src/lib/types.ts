@@ -4,8 +4,12 @@ import type {
   CanvasKind,
   ChannelSource,
   DiffHunk,
+  EffortLevel,
   HarnessEvent,
   PermissionDecision,
+  PlanMode,
+  PlanStepItem,
+  PlanStepStatus,
   RewindScope,
   SessionId,
   TurnId,
@@ -17,8 +21,12 @@ export type {
   CanvasKind,
   ChannelSource,
   DiffHunk,
+  EffortLevel,
   HarnessEvent,
   PermissionDecision,
+  PlanMode,
+  PlanStepItem,
+  PlanStepStatus,
   RewindScope,
   SessionId,
   TurnId,
@@ -26,6 +34,7 @@ export type {
 
 export type ActivityView =
   | "agent"
+  | "inbox"
   | "explorer"
   | "git"
   | "marketplace"
@@ -37,7 +46,43 @@ export type LayoutPreset = "agent" | "ide" | "review";
 
 export type BottomTab = "pty" | "tools" | "logs";
 
-export type InspectorTab = "diffs" | "preview" | "canvas" | "checkpoints";
+export type InspectorTab =
+  | "diffs"
+  | "code"
+  | "preview"
+  | "canvas"
+  | "checkpoints";
+
+export type ThreadProgressState =
+  | "idle"
+  | "running"
+  | "approval"
+  | "unread_done"
+  | "error";
+
+export interface ProjectEntry {
+  path: string;
+  name: string;
+  addedAt: number;
+}
+
+export interface ContextTelemetry {
+  inputTokens: number;
+  outputTokens: number;
+  contextWindow: number;
+  utilizationPct: number;
+  costUsd: number;
+}
+
+export interface WorktreeDiffInfo {
+  ok: boolean;
+  sessionId: SessionId;
+  branchName: string;
+  worktreePath: string;
+  baseRepoDir: string;
+  status: GitStatusInfo;
+  diff: string;
+}
 
 export interface ProviderSecretStatus {
   envVar:

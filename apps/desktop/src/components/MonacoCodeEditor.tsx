@@ -98,6 +98,7 @@ export function MonacoCodeEditor({
   );
   const monacoRef = useRef<typeof import("monaco-editor") | null>(null);
   const activeTab = tabs.find((t) => t.path === activePath) ?? tabs[0];
+  const hasVisibleEditor = Boolean(activeTab && !activeTab.binary);
   const onChangeRef = useRef(onChangeContent);
   onChangeRef.current = onChangeContent;
   const onSaveRef = useRef(onSaveFile);
@@ -106,7 +107,7 @@ export function MonacoCodeEditor({
   activePathRef.current = activeTab?.path;
 
   useEffect(() => {
-    if (typeof window === "undefined" || !containerRef.current) {
+    if (!hasVisibleEditor || typeof window === "undefined" || !containerRef.current) {
       return;
     }
     let disposed = false;
@@ -161,36 +162,13 @@ export function MonacoCodeEditor({
       resizeObserver.observe(containerRef.current);
     });
 
-    useEffect(() => {
-    const editor = editorRef.current;
-    const monaco = monacoRef.current;
-    if (!editor || !monaco || !preferences) return;
-    monaco.editor.setTheme(
-      preferences.theme === "daylight" ? "vs" : "harness-dark",
-    );
-    editor.updateOptions({
-      fontSize: preferences.fontSize ?? 13,
-      tabSize: preferences.tabSize ?? 2,
-      wordWrap: preferences.wordWrap ?? "off",
-      minimap: { enabled: preferences.minimap ?? true },
-      lineNumbers: preferences.lineNumbers ?? "on",
-    });
-  }, [
-    preferences?.theme,
-    preferences?.fontSize,
-    preferences?.tabSize,
-    preferences?.wordWrap,
-    preferences?.minimap,
-    preferences?.lineNumbers,
-  ]);
-
-  return () => {
+    return () => {
       disposed = true;
       resizeObserver?.disconnect();
       editorRef.current?.dispose();
       editorRef.current = null;
     };
-  }, []);
+  }, [hasVisibleEditor]);
 
   useEffect(() => {
     const editor = editorRef.current;
@@ -205,7 +183,7 @@ export function MonacoCodeEditor({
       monaco.editor.setModelLanguage(model, activeTab.language || "plaintext");
       editor.updateOptions({ readOnly: activeTab.binary });
     }
-  }, [activeTab?.path, activeTab?.language, activeTab?.binary]);
+  }, [activeTab?.path, activeTab?.language, activeTab?.binary, activeTab?.content]);
 
   useEffect(() => {
     const editor = editorRef.current;
@@ -236,30 +214,7 @@ export function MonacoCodeEditor({
         <div className="editor-tabs-scroll" role="tablist">
           {tabs.map((tab) => {
             const isActive = tab.path === activeTab?.path;
-            useEffect(() => {
-    const editor = editorRef.current;
-    const monaco = monacoRef.current;
-    if (!editor || !monaco || !preferences) return;
-    monaco.editor.setTheme(
-      preferences.theme === "daylight" ? "vs" : "harness-dark",
-    );
-    editor.updateOptions({
-      fontSize: preferences.fontSize ?? 13,
-      tabSize: preferences.tabSize ?? 2,
-      wordWrap: preferences.wordWrap ?? "off",
-      minimap: { enabled: preferences.minimap ?? true },
-      lineNumbers: preferences.lineNumbers ?? "on",
-    });
-  }, [
-    preferences?.theme,
-    preferences?.fontSize,
-    preferences?.tabSize,
-    preferences?.wordWrap,
-    preferences?.minimap,
-    preferences?.lineNumbers,
-  ]);
-
-  return (
+            return (
               <div
                 key={tab.path}
                 role="tab"

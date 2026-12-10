@@ -42,6 +42,17 @@ import { AutomationsView } from "../src/components/AutomationsView";
 import { SettingsView } from "../src/components/SettingsView";
 import { CommandPalette } from "../src/components/CommandPalette";
 import { StatusBar } from "../src/components/StatusBar";
+import { PopoverMenu } from "../src/components/PopoverMenu";
+import { ProjectThreadStrip } from "../src/components/ProjectThreadStrip";
+import { RightCodePane } from "../src/components/RightCodePane";
+import {
+  ToolActivityGroup,
+  groupToolCallsForDisplay,
+} from "../src/components/ToolActivityGroup";
+import { PlanProgressCard } from "../src/components/PlanProgressCard";
+import { WorkingSetBar } from "../src/components/WorkingSetBar";
+import { SmartComposer } from "../src/components/SmartComposer";
+import { AgentInboxView } from "../src/components/AgentInboxView";
 import {
   DEFAULT_WORKBENCH_SETTINGS,
   loadWorkbenchSettings,
@@ -1202,5 +1213,261 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(paletteHtml).toContain("New Workspace Window");
     expect(paletteHtml).toContain("Toggle Live App Browser Preview");
+  });
+
+  test("Flagship UI components: PopoverMenu, Multi-Project Sidebar, Progress Dots, RightCodePane, ToolActivityGroup, PlanProgressCard, WorkingSetBar, SmartComposer, and AgentInboxView", () => {
+    const popoverHtml = renderToStaticMarkup(
+      React.createElement(PopoverMenu, {
+        value: "anthropic/claude-sonnet-4-6",
+        items: [
+          { id: "anthropic/claude-sonnet-4-6", label: "Claude Sonnet 4.6", badge: "200k" },
+          { id: "ollama/llama3.2:3b", label: "Llama 3.2 3B", badge: "Local" },
+        ],
+        searchable: true,
+        onSelect: () => {},
+      }),
+    );
+    expect(popoverHtml).toContain("Claude Sonnet 4.6");
+
+    const multiProjectSidebarHtml = renderToStaticMarkup(
+      React.createElement(Sidebar, {
+        sessions: [
+          {
+            id: "s-run",
+            title: "Build UI",
+            channel: "web",
+            workspaceDir: "/tmp/proj-a",
+            headEntryId: null,
+            createdAt: 1,
+            updatedAt: 2,
+            metadata: { environment: "worktree", branchName: "harness/wt-ui" },
+          },
+        ],
+        activeSessionId: "s-run",
+        projects: [{ path: "/tmp/proj-a", name: "proj-a", addedAt: 1 }],
+        activeWorkspaceDir: "/tmp/proj-a",
+        sessionStates: { "s-run": "running" },
+        sessionDiffCounts: { "s-run": { additions: 14, deletions: 3 } },
+        inboxCount: 2,
+        onSelectSession: () => {},
+        onNewSession: () => {},
+        onAddProject: () => {},
+        onOpenInbox: () => {},
+      }),
+    );
+    expect(multiProjectSidebarHtml).toContain("Add Project");
+    expect(multiProjectSidebarHtml).toContain("proj-a");
+    expect(multiProjectSidebarHtml).toContain("state-running");
+    expect(multiProjectSidebarHtml).toContain("+14");
+
+    const stripHtml = renderToStaticMarkup(
+      React.createElement(ProjectThreadStrip, {
+        projectName: "proj-a",
+        sessions: [
+          {
+            id: "s-1",
+            title: "Refactor",
+            channel: "web",
+            workspaceDir: "/tmp/proj-a",
+            headEntryId: null,
+            createdAt: 1,
+            updatedAt: 2,
+            metadata: { environment: "local" },
+          },
+          {
+            id: "s-2",
+            title: "Tests",
+            channel: "web",
+            workspaceDir: "/tmp/proj-a",
+            headEntryId: null,
+            createdAt: 1,
+            updatedAt: 3,
+            metadata: { environment: "worktree" },
+          },
+        ],
+        activeSessionId: "s-1",
+        sessionStates: { "s-1": "running", "s-2": "unread_done" },
+        onSelectSession: () => {},
+        onNewConversation: () => {},
+      }),
+    );
+    expect(stripHtml).toContain("state-running");
+    expect(stripHtml).toContain("state-unread_done");
+    expect(stripHtml).toContain("Worktree");
+
+    const rightCodeHtml = renderToStaticMarkup(
+      React.createElement(RightCodePane, {
+        tree: [
+          { name: "src", path: "src", type: "dir", children: [{ name: "App.tsx", path: "src/App.tsx", type: "file" }] },
+        ],
+        tabs: [
+          {
+            path: "src/App.tsx",
+            name: "App.tsx",
+            content: "export const App = () => null;",
+            savedContent: "export const App = () => null;",
+            language: "typescript",
+            binary: false,
+            dirty: false,
+          },
+        ],
+        activePath: "src/App.tsx",
+        onOpenFile: () => {},
+        onSelectTab: () => {},
+        onCloseTab: () => {},
+        onChangeContent: () => {},
+        onSaveFile: () => {},
+      }),
+    );
+    expect(rightCodeHtml).toContain("Right-Side Project Source Code");
+    expect(rightCodeHtml).toContain("src/App.tsx");
+
+    const segments = groupToolCallsForDisplay([
+      { id: "1", toolName: "read", argsPreview: '{"path":"a.ts"}', status: "completed", durationMs: 12 },
+      { id: "2", toolName: "grep", argsPreview: '{"pattern":"foo"}', status: "completed", durationMs: 18 },
+      { id: "3", toolName: "hashline_edit", argsPreview: '{"path":"a.ts"}', status: "completed", durationMs: 25 },
+    ]);
+    expect(segments.length).toBe(2);
+    expect(segments[0]?.kind).toBe("read_group");
+    expect(segments[1]?.kind).toBe("single");
+
+    const toolGroupHtml = renderToStaticMarkup(
+      React.createElement(ToolActivityGroup, {
+        toolCalls: [
+          { id: "1", toolName: "read", argsPreview: '{"path":"a.ts"}', status: "completed", durationMs: 12 },
+          { id: "2", toolName: "grep", argsPreview: '{"pattern":"foo"}', status: "completed", durationMs: 18 },
+          { id: "3", toolName: "hashline_edit", argsPreview: '{"path":"a.ts"}', status: "completed", durationMs: 25 },
+        ],
+        onOpenFilePath: () => {},
+      }),
+    );
+    expect(toolGroupHtml).toContain("Explored");
+    expect(toolGroupHtml).toContain("hashline_edit");
+
+    const planHtml = renderToStaticMarkup(
+      React.createElement(PlanProgressCard, {
+        steps: [
+          { title: "Audit gateway", status: "done" },
+          { title: "Wire composer", status: "in_progress" },
+        ],
+        planMode: "plan",
+        onApproveAndExecute: () => {},
+      }),
+    );
+    expect(planHtml).toContain("Execution Plan");
+    expect(planHtml).toContain("Approve &amp; Execute");
+
+    const workingSetHtml = renderToStaticMarkup(
+      React.createElement(WorkingSetBar, {
+        diffs: [
+          {
+            path: "src/index.ts",
+            before: "a\n",
+            after: "a\nb\n",
+            unifiedDiff: "@@",
+            hunks: [{ id: "h1", oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, header: "@@", lines: ["+b"], status: "pending" }],
+          },
+        ],
+        onReviewDiff: () => {},
+        onOpenCode: () => {},
+        onKeepAll: () => {},
+        onUndoAll: () => {},
+      }),
+    );
+    expect(workingSetHtml).toContain("1 file changed");
+    expect(workingSetHtml).toContain("Keep All");
+    expect(workingSetHtml).toContain("Undo All");
+
+    const composerMentionHtml = renderToStaticMarkup(
+      React.createElement(SmartComposer, {
+        promptDraft: "Inspect @App",
+        attachedFiles: [],
+        files: [{ name: "App.tsx", path: "src/App.tsx", type: "file" }],
+        isRunning: true,
+        modelId: "anthropic/claude-sonnet-4-6",
+        availableModels: ["anthropic/claude-sonnet-4-6"],
+        mode: "manual",
+        approvalModes: ["manual", "agent_auto"],
+        effort: "high",
+        planMode: "plan",
+        queueMode: "steer",
+        contextTelemetry: {
+          inputTokens: 12000,
+          outputTokens: 500,
+          contextWindow: 200000,
+          utilizationPct: 6,
+          costUsd: 0.012,
+        },
+        onPromptDraftChange: () => {},
+        onSendPrompt: () => {},
+        onCancelTurn: () => {},
+        onRemoveAttachment: () => {},
+        onModelChange: () => {},
+        onModeChange: () => {},
+        onEffortChange: () => {},
+        onPlanModeChange: () => {},
+        onQueueModeChange: () => {},
+        onCompactContext: () => {},
+      }),
+    );
+    expect(composerMentionHtml).toContain("src/App.tsx");
+    expect(composerMentionHtml).toContain("Stop");
+    expect(composerMentionHtml).toContain("Steer");
+    expect(composerMentionHtml).toContain("6%");
+
+    const composerSlashHtml = renderToStaticMarkup(
+      React.createElement(SmartComposer, {
+        promptDraft: "/comp",
+        attachedFiles: [],
+        modelId: "anthropic/claude-sonnet-4-6",
+        availableModels: ["anthropic/claude-sonnet-4-6"],
+        mode: "manual",
+        approvalModes: ["manual"],
+        queueMode: "followUp",
+        onPromptDraftChange: () => {},
+        onSendPrompt: () => {},
+        onRemoveAttachment: () => {},
+        onModelChange: () => {},
+        onModeChange: () => {},
+        onQueueModeChange: () => {},
+      }),
+    );
+    expect(composerSlashHtml).toContain("/compact");
+
+    const inboxHtml = renderToStaticMarkup(
+      React.createElement(AgentInboxView, {
+        sessions: [
+          {
+            id: "s-wt",
+            title: "Worktree Task",
+            channel: "web",
+            workspaceDir: "/tmp/wt",
+            headEntryId: null,
+            createdAt: 1,
+            updatedAt: 2,
+            metadata: { environment: "worktree" },
+          },
+        ],
+        sessionStates: { "s-wt": "unread_done" },
+        subagents: [{ childSessionId: "sub-1", role: "Auditor", status: "running" }],
+        cronJobs: [],
+        pendingPermission: {
+          requestId: "req-1",
+          sessionId: "s-wt",
+          turnId: "t-1",
+          toolName: "bash",
+          args: { command: "bun test" },
+          reason: "Run tests",
+        },
+        onOpenSession: () => {},
+        onInspectDiff: () => {},
+        onMergeWorktree: () => {},
+        onResolvePermission: () => {},
+      }),
+    );
+    expect(inboxHtml).toContain("Pending Approval");
+    expect(inboxHtml).toContain("Worktree Task");
+    expect(inboxHtml).toContain("Merge");
+    expect(inboxHtml).toContain("Auditor");
   });
 });

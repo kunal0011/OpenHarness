@@ -61,6 +61,11 @@ export interface WorkbenchSettings {
   terminalCursorBlink: boolean;
   terminalCursorStyle: "block" | "bar" | "underline";
   terminalScrollback: number;
+
+  // Flexible VS Code-style Layout Pane Dimensions (mouse-draggable)
+  sidebarWidth: number;
+  inspectorWidth: number;
+  bottomHeight: number;
 }
 
 export const SETTINGS_STORAGE_KEY = "harness.desktop.settings.v1";
@@ -154,6 +159,10 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   terminalCursorBlink: true,
   terminalCursorStyle: "block",
   terminalScrollback: 5000,
+
+  sidebarWidth: 272,
+  inspectorWidth: 460,
+  bottomHeight: 210,
 };
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -310,8 +319,8 @@ export function loadWorkbenchSettings(
 
       terminalFontSize: clampNumber(
         parsed.terminalFontSize,
-        11,
-        16,
+        10,
+        18,
         DEFAULT_WORKBENCH_SETTINGS.terminalFontSize,
       ),
       terminalCursorBlink:
@@ -328,6 +337,25 @@ export function loadWorkbenchSettings(
         500,
         50000,
         DEFAULT_WORKBENCH_SETTINGS.terminalScrollback,
+      ),
+
+      sidebarWidth: clampNumber(
+        parsed.sidebarWidth,
+        180,
+        640,
+        DEFAULT_WORKBENCH_SETTINGS.sidebarWidth,
+      ),
+      inspectorWidth: clampNumber(
+        parsed.inspectorWidth,
+        240,
+        960,
+        DEFAULT_WORKBENCH_SETTINGS.inspectorWidth,
+      ),
+      bottomHeight: clampNumber(
+        parsed.bottomHeight,
+        100,
+        600,
+        DEFAULT_WORKBENCH_SETTINGS.bottomHeight,
       ),
     };
   } catch {

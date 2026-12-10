@@ -1,6 +1,7 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Bot,
+  Code2,
   Columns2,
   FolderOpen,
   GitBranch,
@@ -9,7 +10,9 @@ import {
   PanelBottom,
   PanelLeft,
   PanelRight,
+  RotateCcw,
   Search,
+  Server,
   Wifi,
   WifiOff,
 } from "lucide-react";
@@ -27,6 +30,7 @@ export interface TitleBarProps {
   bottomVisible: boolean;
   inspectorVisible: boolean;
   previewActive?: boolean;
+  codeRightActive?: boolean;
   onPickWorkspace: () => void;
   onOpenCommandPalette: () => void;
   onSelectLayout: (preset: LayoutPreset) => void;
@@ -34,6 +38,10 @@ export interface TitleBarProps {
   onToggleBottom: () => void;
   onToggleInspector: () => void;
   onTogglePreview?: () => void;
+  onToggleCodeRight?: () => void;
+  onSwitchDaemonUrl?: (url: string) => void;
+  onRestartDaemon?: () => void;
+  onResetLayout?: () => void;
 }
 
 function basename(dirPath: string | null): string {
@@ -53,6 +61,7 @@ export function TitleBar({
   bottomVisible,
   inspectorVisible,
   previewActive = false,
+  codeRightActive = false,
   onPickWorkspace,
   onOpenCommandPalette,
   onSelectLayout,
@@ -60,7 +69,37 @@ export function TitleBar({
   onToggleBottom,
   onToggleInspector,
   onTogglePreview,
+  onToggleCodeRight,
+  onSwitchDaemonUrl,
+  onRestartDaemon,
+  onResetLayout,
 }: TitleBarProps): React.JSX.Element {
+  const [connMenuOpen, setConnMenuOpen] = useState(false);
+  const [targetDraft, setTargetDraft] = useState(daemonUrl);
+  const connRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setTargetDraft(daemonUrl);
+  }, [daemonUrl]);
+
+  useEffect(() => {
+    if (!connMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (connRef.current && !connRef.current.contains(e.target as Node)) {
+        setConnMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setConnMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [connMenuOpen]);
+
   const dirtyCount = gitStatus.files.length;
   let hostLabel = "offline";
   try {
@@ -87,7 +126,7 @@ export function TitleBar({
           onClick={onPickWorkspace}
           title={workspaceDir ?? "Choose workspace folder (⌘O)"}
         >
-          <FolderOpen size={13} />
+          <FolderOpen size={12} />
           <span className="truncate-text">{basename(workspaceDir)}</span>
         </button>
 
@@ -96,7 +135,7 @@ export function TitleBar({
             className="titlebar-git-pill"
             title={`${gitStatus.branch} (${dirtyCount} uncommitted changes)`}
           >
-            <GitBranch size={12} />
+            <GitBranch size={11} />
             <span>{gitStatus.branch}</span>
             {dirtyCount > 0 && (
               <span className="git-dirty-count">{dirtyCount}</span>
@@ -112,7 +151,7 @@ export function TitleBar({
           onClick={onOpenCommandPalette}
           title="Open Command Palette (⌘K)"
         >
-          <Search size={13} />
+          <Search size={12} />
           <span>Search files, threads, commands…</span>
           <kbd className="kbd-chip">⌘K</kbd>
         </button>
@@ -154,7 +193,7 @@ export function TitleBar({
             type="button"
             className={`icon-toggle ${sidebarVisible ? "is-active" : ""}`}
             onClick={onToggleSidebar}
-            title="Toggle Sidebar (⌘B)"
+            title="Toggle Left Projects & Threads (⌘B)"
             aria-label="Toggle Sidebar"
           >
             <PanelLeft size={14} />
@@ -163,7 +202,7 @@ export function TitleBar({
             type="button"
             className={`icon-toggle ${bottomVisible ? "is-active" : ""}`}
             onClick={onToggleBottom}
-            title="Toggle Terminal Panel (⌘J)"
+            title="Toggle Bottom Terminal Panel (⌘J)"
             aria-label="Toggle Terminal Panel"
           >
             <PanelBottom size={14} />
@@ -172,11 +211,22 @@ export function TitleBar({
             type="button"
             className={`icon-toggle ${inspectorVisible ? "is-active" : ""}`}
             onClick={onToggleInspector}
-            title="Toggle Inspector (⌘⇧I)"
+            title="Toggle Right Code & Diff Inspector (⌘⇧I)"
             aria-label="Toggle Inspector"
           >
             <PanelRight size={14} />
           </button>
+          {onToggleCodeRight && (
+            <button
+              type="button"
+              className={`icon-toggle ${codeRightActive ? "is-active" : ""}`}
+              onClick={onToggleCodeRight}
+              title="Open Source Code in Right Pane"
+              aria-label="Open Source Code in Right Pane"
+            >
+              <Code2 size={14} />
+            </button>
+          )}
           {onTogglePreview && (
             <button
               type="button"
@@ -188,19 +238,78 @@ export function TitleBar({
               <Globe size={14} />
             </button>
           )}
+          {onResetLayout && (
+            <button
+              type="button"
+              className="icon-toggle"
+              onClick={onResetLayout}
+              title="Reset pane widths to balanced layout"
+              aria-label="Reset Layout"
+            >
+              <RotateCcw size={13} />
+            </button>
+          )}
         </div>
 
-        <span
-          className={`conn-pill is-${connectionState}`}
-          title={`Daemon: ${daemonUrl}`}
-        >
-          {connectionState === "connected" ? (
-            <Wifi size={12} />
-          ) : (
-            <WifiOff size={12} />
+        <div ref={connRef} className="popover-anchor">
+          <button
+            type="button"
+            className={`conn-pill is-${connectionState}`}
+            onClick={() => setConnMenuOpen((v) => !v)}
+            title={`Target Daemon: ${daemonUrl}`}
+          >
+            {connectionState === "connected" ? (
+              <Wifi size={12} />
+            ) : (
+              <WifiOff size={12} />
+            )}
+            <span>
+              {connectionState === "connected" ? hostLabel : connectionState}
+            </span>
+          </button>
+
+          {connMenuOpen && (
+            <div className="popover-surface is-bottom-right conn-popover">
+              <div className="conn-popover-head">
+                <Server size={13} className="accent-icon" />
+                <span>Daemon / Cloud Space Endpoint</span>
+              </div>
+              <form
+                className="conn-popover-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onSwitchDaemonUrl?.(targetDraft);
+                  setConnMenuOpen(false);
+                }}
+              >
+                <input
+                  type="text"
+                  className="text-input text-input-sm"
+                  value={targetDraft}
+                  onChange={(e) => setTargetDraft(e.target.value)}
+                  placeholder="http://127.0.0.1:18790"
+                />
+                <div className="conn-popover-actions">
+                  <button type="submit" className="btn btn-primary btn-sm">
+                    Connect
+                  </button>
+                  {onRestartDaemon && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => {
+                        onRestartDaemon();
+                        setConnMenuOpen(false);
+                      }}
+                    >
+                      Restart Local
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
           )}
-          <span>{connectionState === "connected" ? hostLabel : connectionState}</span>
-        </span>
+        </div>
       </div>
     </header>
   );

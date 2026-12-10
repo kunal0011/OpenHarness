@@ -5,6 +5,7 @@ import {
   Files,
   GitBranch,
   Globe,
+  Inbox,
   Settings,
   Store,
 } from "lucide-react";
@@ -12,6 +13,7 @@ import type { ActivityView } from "../lib/types";
 
 export interface ActivityBarProps {
   activeView: ActivityView;
+  inboxCount?: number;
   gitChangesCount: number;
   spacesCount: number;
   cronCount: number;
@@ -23,7 +25,8 @@ const PRIMARY_ITEMS: ReadonlyArray<{
   label: string;
   Icon: React.ComponentType<{ size?: number }>;
 }> = [
-  { id: "agent", label: "Agent HQ", Icon: Bot },
+  { id: "agent", label: "Projects & Threads", Icon: Bot },
+  { id: "inbox", label: "Agent Inbox", Icon: Inbox },
   { id: "explorer", label: "File Explorer", Icon: Files },
   { id: "git", label: "Source Control & Diffs", Icon: GitBranch },
   { id: "marketplace", label: "Marketplace & Skills", Icon: Store },
@@ -33,6 +36,7 @@ const PRIMARY_ITEMS: ReadonlyArray<{
 
 export function ActivityBar({
   activeView,
+  inboxCount = 0,
   gitChangesCount,
   spacesCount,
   cronCount,
@@ -44,13 +48,15 @@ export function ActivityBar({
         {PRIMARY_ITEMS.map(({ id, label, Icon }) => {
           const active = activeView === id;
           const badge =
-            id === "git" && gitChangesCount > 0
-              ? gitChangesCount
-              : id === "spaces" && spacesCount > 0
-                ? spacesCount
-                : id === "automations" && cronCount > 0
-                  ? cronCount
-                  : null;
+            id === "inbox" && inboxCount > 0
+              ? inboxCount
+              : id === "git" && gitChangesCount > 0
+                ? gitChangesCount
+                : id === "spaces" && spacesCount > 0
+                  ? spacesCount
+                  : id === "automations" && cronCount > 0
+                    ? cronCount
+                    : null;
           return (
             <button
               key={id}

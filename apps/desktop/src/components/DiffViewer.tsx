@@ -90,6 +90,7 @@ export interface DiffViewerProps {
   onSelectPath?: (path: string) => void;
   onViewModeChange?: (mode: "split" | "unified") => void;
   onToggleEditor?: (open: boolean) => void;
+  onOpenSource?: (path: string) => void;
   onResolveHunk: (
     path: string,
     hunkId: string,
@@ -107,6 +108,7 @@ export function DiffViewer({
   onSelectPath,
   onViewModeChange,
   onToggleEditor,
+  onOpenSource,
   onResolveHunk,
   onSaveFileEdit,
 }: DiffViewerProps): React.JSX.Element {
@@ -214,6 +216,16 @@ export function DiffViewer({
           >
             {editorOpen ? "Close Editor" : "Code Editor"}
           </button>
+          {onOpenSource && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => onOpenSource(activeDiff.path)}
+              title="Open file in Right-Side Source Code Explorer"
+            >
+              Open Source
+            </button>
+          )}
         </div>
       </div>
 

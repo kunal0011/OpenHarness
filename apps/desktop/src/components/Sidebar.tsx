@@ -1,6 +1,21 @@
-import React, { useEffect, useState } from "react";
-import { Plus } from "lucide-react";
-import type { DesktopSessionRecord, SubagentInboxItem } from "../lib/types";
+import React, { useMemo, useState } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Folder,
+  FolderPlus,
+  GitBranch,
+  Inbox,
+  Laptop,
+  Plus,
+} from "lucide-react";
+import type {
+  DesktopSessionRecord,
+  ProjectEntry,
+  SubagentInboxItem,
+  ThreadProgressState,
+} from "../lib/types";
 
 export type SessionEnvironment = "local" | "worktree" | "cloud";
 
@@ -48,13 +63,45 @@ export function groupSessionsByEnvironment(
   return grouped;
 }
 
+export function resolveSessionProjectPath(
+  session: DesktopSessionRecord,
+  fallbackWorkspaceDir?: string | null,
+): string {
+  const meta = session.metadata ?? {};
+  if (typeof meta.baseRepoDir === "string" && meta.baseRepoDir.trim()) {
+    return meta.baseRepoDir;
+  }
+  if (session.workspaceDir && session.workspaceDir.trim()) {
+    return session.workspaceDir;
+  }
+  return fallbackWorkspaceDir || "Default Workspace";
+}
+
+function folderBasename(dirPath: string): string {
+  const cleaned = dirPath.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || dirPath;
+}
+
 export interface SidebarProps {
   sessions: readonly DesktopSessionRecord[];
   activeSessionId: string;
   subagentItems?: readonly SubagentInboxItem[];
   daemonUrl?: string;
+  projects?: readonly ProjectEntry[];
+  activeWorkspaceDir?: string | null;
+  sessionStates?: Record<string, ThreadProgressState>;
+  sessionDiffCounts?: Record<string, { additions: number; deletions: number }>;
+  inboxCount?: number;
   onSelectSession: (sessionId: string) => void;
   onNewSession: (environment: SessionEnvironment) => void;
+  onAddProject?: () => void;
+  onSelectProject?: (projectPath: string) => void;
+  onNewProjectSession?: (
+    projectPath: string,
+    environment: SessionEnvironment,
+  ) => void;
+  onOpenInbox?: () => void;
   onSwitchDaemonUrl?: (url: string) => void;
 }
 
@@ -71,105 +118,300 @@ export function Sidebar({
   sessions,
   activeSessionId,
   subagentItems = [],
-  daemonUrl = "http://127.0.0.1:18789",
+  projects = [],
+  activeWorkspaceDir,
+  sessionStates = {},
+  sessionDiffCounts = {},
+  inboxCount = 0,
   onSelectSession,
   onNewSession,
-  onSwitchDaemonUrl,
+  onAddProject,
+  onSelectProject,
+  onNewProjectSession,
+  onOpenInbox,
 }: SidebarProps): React.JSX.Element {
-  const [targetInput, setTargetInput] = useState(daemonUrl);
-  useEffect(() => {
-    setTargetInput(daemonUrl);
-  }, [daemonUrl]);
-  const grouped = groupSessionsByEnvironment(sessions);
+  const [collapsedProjects, setCollapsedProjects] = useState<
+    Record<string, boolean>
+  >({});
+  const [newMenuProject, setNewMenuProject] = useState<string | null>(null);
 
-  return (
-    <aside className="sidebar-panel" aria-label="Agent HQ Sidebar">
-      <div className="sidebar-section-header">
-        <div>
-          <div className="sidebar-panel-title">Agent HQ</div>
-          <div className="sidebar-panel-sub">Threads &amp; Subagents</div>
-        </div>
+  const projectBuckets = useMemo(() => {
+    const byPath = new Map<
+      string,
+      { path: string; name: string; sessions: DesktopSessionRecord[] }
+    >();
+
+    for (const p of projects) {
+      byPath.set(p.path, { path: p.path, name: p.name, sessions: [] });
+    }
+    if (activeWorkspaceDir && !byPath.has(activeWorkspaceDir)) {
+      byPath.set(activeWorkspaceDir, {
+        path: activeWorkspaceDir,
+        name: folderBasename(activeWorkspaceDir),
+        sessions: [],
+      });
+    }
+
+    for (const session of sessions) {
+      const pPath = resolveSessionProjectPath(session, activeWorkspaceDir);
+      let bucket = byPath.get(pPath);
+      if (!bucket) {
+        bucket = {
+          path: pPath,
+          name: folderBasename(pPath),
+          sessions: [],
+        };
+        byPath.set(pPath, bucket);
+      }
+      bucket.sessions.push(session);
+    }
+
+    return Array.from(byPath.values());
+  }, [projects, sessions, activeWorkspaceDir]);
+
+  const showLegacyGrouped =
+    projects.length === 0 && !activeWorkspaceDir && projectBuckets.length <= 1;
+  const grouped = useMemo(
+    () => groupSessionsByEnvironment(sessions),
+    [sessions],
+  );
+
+  const toggleProject = (path: string) => {
+    setCollapsedProjects((prev) => ({ ...prev, [path]: !prev[path] }));
+  };
+
+  const renderSessionRow = (session: DesktopSessionRecord) => {
+    const active = session.id === activeSessionId;
+    const env = classifySessionEnvironment(session);
+    const state: ThreadProgressState = sessionStates[session.id] ?? "idle";
+    const diffStat = sessionDiffCounts[session.id];
+    const branchName =
+      typeof session.metadata?.branchName === "string"
+        ? session.metadata.branchName
+        : null;
+
+    return (
+      <li key={session.id}>
         <button
           type="button"
-          className="btn btn-primary btn-sm"
-          onClick={() => onNewSession("local")}
+          className={`session-item ${active ? "active" : ""}`}
+          onClick={() => onSelectSession(session.id)}
         >
-          <Plus size={12} />
-          <span>New Thread</span>
+          <div className="session-item-row">
+            <span className={`progress-dot state-${state}`} aria-hidden="true" />
+            <span className="session-title">
+              {session.title || session.id}
+            </span>
+            {env === "worktree" && (
+              <span className="env-mini-pill is-wt" title={branchName ?? "Git Worktree"}>
+                <GitBranch size={9} />
+                <span>wt</span>
+              </span>
+            )}
+            {env === "cloud" && (
+              <span className="env-mini-pill is-cloud" title="Cloud Space">
+                <Cloud size={9} />
+              </span>
+            )}
+          </div>
+          {(branchName || diffStat) && (
+            <div className="session-sub-stats">
+              {branchName && (
+                <span className="session-branch-label">{branchName}</span>
+              )}
+              {diffStat && (diffStat.additions > 0 || diffStat.deletions > 0) && (
+                <span className="session-diff-pill">
+                  <span className="diff-plus">+{diffStat.additions}</span>
+                  <span className="diff-minus">-{diffStat.deletions}</span>
+                </span>
+              )}
+            </div>
+          )}
         </button>
-      </div>
+      </li>
+    );
+  };
 
-      {onSwitchDaemonUrl && (
-        <div className="sidebar-target-compact">
-          <label className="field-label" htmlFor="daemon-target-input">
-            Target Daemon / Cloud Space
-          </label>
-          <div className="target-row">
-            <input
-              id="daemon-target-input"
-              className="text-input text-input-sm"
-              value={targetInput}
-              onChange={(e) => setTargetInput(e.target.value)}
-              placeholder="http://127.0.0.1:18789"
-            />
+  return (
+    <aside className="sidebar-panel" aria-label="Projects and Threads Sidebar">
+      <div className="sidebar-section-header">
+        <div>
+          <div className="sidebar-panel-title">Projects</div>
+          <div className="sidebar-panel-sub">Workspaces &amp; Threads</div>
+        </div>
+        <div className="sidebar-head-actions">
+          {onOpenInbox && (
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => onSwitchDaemonUrl(targetInput)}
+              onClick={onOpenInbox}
+              title="Open Agent Inbox"
             >
-              Connect
+              <Inbox size={12} />
+              {inboxCount > 0 && <span className="badge">{inboxCount}</span>}
             </button>
-          </div>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() =>
+              onAddProject ? onAddProject() : onNewSession("local")
+            }
+            title={onAddProject ? "Add Project Folder" : "New Thread"}
+          >
+            {onAddProject ? <FolderPlus size={12} /> : <Plus size={12} />}
+            <span>{onAddProject ? "Add Project" : "New Thread"}</span>
+          </button>
         </div>
-      )}
+      </div>
 
       <div className="panel-scroll">
-        {GROUP_LABELS.map(({ key, label }) => {
-          const items = grouped[key];
-          return (
-            <section key={key} className="session-group">
-              <div className="session-group-header">
-                <span>{label}</span>
-                <div className="session-group-actions">
-                  <span className="badge">{items.length}</span>
+        {showLegacyGrouped ? (
+          GROUP_LABELS.map(({ key, label }) => {
+            const items = grouped[key];
+            return (
+              <section key={key} className="session-group">
+                <div className="session-group-header">
+                  <span>{label}</span>
+                  <div className="session-group-actions">
+                    <span className="badge">{items.length}</span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={`New ${label} session`}
+                      onClick={() => onNewSession(key)}
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+                {items.length === 0 ? (
+                  <div className="empty-muted">
+                    No {label.toLowerCase()} threads
+                  </div>
+                ) : (
+                  <ul className="session-list">{items.map(renderSessionRow)}</ul>
+                )}
+              </section>
+            );
+          })
+        ) : (
+          projectBuckets.map((project) => {
+            const isCollapsed = collapsedProjects[project.path] === true;
+            const isActiveProject = activeWorkspaceDir === project.path;
+            const menuOpen = newMenuProject === project.path;
+            return (
+              <section
+                key={project.path}
+                className={`project-card ${isActiveProject ? "is-active" : ""}`}
+              >
+                <div className="project-card-header">
                   <button
                     type="button"
-                    className="icon-btn"
-                    title={`New ${label} session`}
-                    onClick={() => onNewSession(key)}
+                    className="project-toggle-btn"
+                    onClick={() => {
+                      if (onSelectProject && !isActiveProject) {
+                        onSelectProject(project.path);
+                      } else {
+                        toggleProject(project.path);
+                      }
+                    }}
+                    title={project.path}
                   >
-                    +
+                    {isCollapsed ? (
+                      <ChevronRight size={12} />
+                    ) : (
+                      <ChevronDown size={12} />
+                    )}
+                    <Folder size={12} className="accent-icon" />
+                    <span className="project-name">{project.name}</span>
                   </button>
-                </div>
-              </div>
-              {items.length === 0 ? (
-                <div className="empty-muted">No {label.toLowerCase()} threads</div>
-              ) : (
-                <ul className="session-list">
-                  {items.map((session) => {
-                    const active = session.id === activeSessionId;
-                    return (
-                      <li key={session.id}>
+
+                  <div className="project-actions popover-anchor">
+                    <span className="badge">{project.sessions.length}</span>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={`New conversation in ${project.name}`}
+                      onClick={() =>
+                        setNewMenuProject((cur) =>
+                          cur === project.path ? null : project.path,
+                        )
+                      }
+                    >
+                      <Plus size={12} />
+                    </button>
+
+                    {menuOpen && (
+                      <div className="popover-surface is-bottom-right project-new-menu">
                         <button
                           type="button"
-                          className={`session-item ${active ? "active" : ""}`}
-                          onClick={() => onSelectSession(session.id)}
+                          className="popover-item"
+                          onClick={() => {
+                            setNewMenuProject(null);
+                            if (onNewProjectSession) {
+                              onNewProjectSession(project.path, "local");
+                            } else {
+                              onNewSession("local");
+                            }
+                          }}
                         >
-                          <span className="session-title">
-                            {session.title || session.id}
-                          </span>
-                          <span className="session-meta">
-                            {session.workspaceDir || session.channel}
+                          <span className="popover-item-left">
+                            <Laptop size={12} />
+                            <span className="popover-item-label">Local Thread</span>
                           </span>
                         </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </section>
-          );
-        })}
+                        <button
+                          type="button"
+                          className="popover-item"
+                          onClick={() => {
+                            setNewMenuProject(null);
+                            if (onNewProjectSession) {
+                              onNewProjectSession(project.path, "worktree");
+                            } else {
+                              onNewSession("worktree");
+                            }
+                          }}
+                        >
+                          <span className="popover-item-left">
+                            <GitBranch size={12} />
+                            <span className="popover-item-label">Git Worktree</span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="popover-item"
+                          onClick={() => {
+                            setNewMenuProject(null);
+                            if (onNewProjectSession) {
+                              onNewProjectSession(project.path, "cloud");
+                            } else {
+                              onNewSession("cloud");
+                            }
+                          }}
+                        >
+                          <span className="popover-item-left">
+                            <Cloud size={12} />
+                            <span className="popover-item-label">Cloud Space</span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {!isCollapsed &&
+                  (project.sessions.length === 0 ? (
+                    <div className="empty-muted">No conversations yet</div>
+                  ) : (
+                    <ul className="session-list">
+                      {project.sessions.map(renderSessionRow)}
+                    </ul>
+                  ))}
+              </section>
+            );
+          })
+        )}
 
         <section className="subagent-inbox" aria-label="Subagent Inbox">
           <div className="session-group-header">

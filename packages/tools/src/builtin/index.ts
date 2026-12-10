@@ -10,6 +10,7 @@ import { createHashlineEditTool } from "./hashline-edit";
 import { createReadTool } from "./read";
 import { createReadToolResultTool } from "./read-tool-result";
 import { createToolSearchTool } from "./tool-search";
+import { createUpdatePlanTool } from "./update-plan";
 import { createWebSearchTool, type WebSearchProvider } from "./web-search";
 import { createWriteTool } from "./write";
 
@@ -24,6 +25,7 @@ export const BUILTIN_TOOL_NAMES = [
   "read_tool_result",
   "ToolSearch",
   "execute_code",
+  "update_plan",
 ] as const;
 
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
@@ -77,6 +79,7 @@ export function createBuiltinTools(deps: BuiltinToolsDeps = {}): AnyTool[] {
       timeoutMs: deps.codeRunnerTimeoutMs,
       sandboxRunner: deps.sandboxRunner,
     }),
+    createUpdatePlanTool(),
   ];
 }
 
@@ -91,3 +94,5 @@ export * from "./web-search";
 export * from "./read-tool-result";
 export * from "./tool-search";
 export * from "./execute-code";
+export * from "./update-plan";
+export * from "./spawn-subagent";

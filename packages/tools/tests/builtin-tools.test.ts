@@ -54,7 +54,7 @@ describe("Core Builtin Tools", () => {
     await rm(offloadDir, { recursive: true, force: true });
   });
 
-  test("enforces fail-closed security metadata across all 10 builtin tools", () => {
+  test("enforces fail-closed security metadata across all 11 builtin tools", () => {
     const tools = createBuiltinTools({
       registry,
       fileTime,
@@ -73,10 +73,18 @@ describe("Core Builtin Tools", () => {
       "read_tool_result",
       "ToolSearch",
       "execute_code",
+      "update_plan",
     ];
     expect(tools.map((t) => t.name).sort()).toEqual([...expectedNames].sort());
 
-    const readOnlySafe = ["read", "glob", "grep", "read_tool_result", "ToolSearch"];
+    const readOnlySafe = [
+      "read",
+      "glob",
+      "grep",
+      "read_tool_result",
+      "ToolSearch",
+      "update_plan",
+    ];
     for (const name of readOnlySafe) {
       const tool = registry.get(name)!;
       expect(tool.isReadOnly).toBe(true);

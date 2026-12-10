@@ -35,6 +35,23 @@ export type ApprovalMode =
 /** Model reasoning effort level. */
 export type EffortLevel = "low" | "medium" | "high" | "max";
 
+/** Agent execution posture controlling whether mutating tools are permitted. */
+export type PlanMode = "act" | "plan";
+
+/** Execution status for a structured step item in a live plan card. */
+export type PlanStepStatus =
+  | "pending"
+  | "in_progress"
+  | "done"
+  | "skipped"
+  | "failed";
+
+/** Structured live step tracked during a turn via `update_plan`. */
+export interface PlanStepItem {
+  title: string;
+  status: PlanStepStatus;
+}
+
 /** Target scope for rewinding session state to a checkpoint. */
 export type RewindScope = "both" | "conversation" | "workspace";
 
@@ -103,6 +120,36 @@ export type HarnessEvent =
       turnId: TurnId;
       error: string;
       recoverable: boolean;
+      timestamp: number;
+    }
+  | {
+      type: "turn.cancelled";
+      sessionId: SessionId;
+      turnId: TurnId;
+      reason?: string;
+      timestamp: number;
+    }
+  | {
+      type: "plan.updated";
+      sessionId: SessionId;
+      turnId: TurnId;
+      steps: PlanStepItem[];
+      timestamp: number;
+    }
+  | {
+      type: "plan_mode.changed";
+      sessionId: SessionId;
+      mode: PlanMode;
+      timestamp: number;
+    }
+  | {
+      type: "context.updated";
+      sessionId: SessionId;
+      inputTokens: number;
+      outputTokens: number;
+      contextWindow: number;
+      utilizationPct: number;
+      costUsd: number;
       timestamp: number;
     }
   | {

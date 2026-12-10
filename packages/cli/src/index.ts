@@ -21,6 +21,7 @@ import {
 } from "@harness/channels";
 import {
   AgentEngine,
+  CostTracker,
   EventBus,
   LaneScheduler,
   ModelRegistry,
@@ -54,6 +55,7 @@ import {
 import {
   CoordinatorMode,
   SubagentOrchestrator,
+  WorktreeManager,
 } from "@harness/orchestration";
 import {
   ApprovalPolicyEngine,
@@ -74,6 +76,7 @@ import {
   StreamingToolExecutor,
   ToolRegistry,
   createBuiltinTools,
+  createSpawnSubagentTool,
   type BashCommandRunner,
   type CodeSandboxRunner,
   type StreamingToolExecutorOptions,
@@ -792,10 +795,21 @@ export async function createRuntime(
       | StreamingToolExecutorOptions["requestInteractiveApproval"]
       | undefined = overrides.requestInteractiveApproval;
 
+    const costTracker = new CostTracker({
+      catalog: modelRegistry.listModels(),
+    });
+    const resolvedContextWindow =
+      modelRegistry.getCapabilities(initialModelId)?.contextWindow ?? 128_000;
+
     const engine = new AgentEngine({
       model: initialModel,
       modelId: initialModelId,
       modelRegistry,
+      costTracker,
+      contextBudget: {
+        maxTokens: Math.max(8_192, resolvedContextWindow - 4_096),
+        keepRecentMessages: 6,
+      },
       approvalMode: approvalPolicy.getMode(),
       permissionCeiling: "allow",
       eventBus,
@@ -866,6 +880,32 @@ export async function createRuntime(
         laneScheduler,
         permissionEngine,
       });
+
+    if (!registry.get("spawn_subagent")) {
+      registry.register(
+        createSpawnSubagentTool(async ({ role, prompt, maxSteps, context }) => {
+          const handle = orchestrator.spawn({
+            parentSessionId: context.sessionId,
+            role,
+            prompt,
+            workspaceDir: context.workspaceDir,
+            parentDepth: context.agentDepth ?? 0,
+            parentPermissionCeiling: context.permissionCeiling,
+            maxSteps,
+            abortSignal: context.abortSignal,
+          });
+          const res = await handle.done;
+          return {
+            taskId: res.taskId,
+            childSessionId: res.childSessionId,
+            status: res.status,
+            ok: res.ok,
+            summary: res.summary,
+            text: res.text,
+          };
+        }),
+      );
+    }
 
     const coordinator =
       overrides.coordinator ??
@@ -943,6 +983,7 @@ export async function createRuntime(
       roomManager,
       checkpointManager,
       modelRegistry,
+      costTracker,
       engine,
       orchestrator,
       coordinator,
@@ -990,6 +1031,9 @@ export function createGatewayRuntime(
     laneScheduler: runtime.laneScheduler,
     agentEngine: runtime.engine,
     store: runtime.store,
+    getTree: runtime.getTree,
+    costTracker: runtime.costTracker,
+    worktreeManagerFactory: (repoDir) => new WorktreeManager({ repoDir }),
     approvalPolicy: runtime.approvalPolicy,
     checkpointManager: runtime.checkpointManager,
     shadowGit: runtime.shadowGit,

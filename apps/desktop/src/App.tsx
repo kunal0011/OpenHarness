@@ -19,10 +19,12 @@ import type {
   BottomTab,
   CanvasSurfaceItem,
   ChatMessageItem,
+  ContextTelemetry,
   CronJobRecord,
   DaemonLogRecord,
   DesktopCheckpointRecord,
   DesktopSessionRecord,
+  EffortLevel,
   GitStatusInfo,
   HarnessEvent,
   InspectorTab,
@@ -34,6 +36,9 @@ import type {
   OpenEditorTab,
   PendingPermissionPrompt,
   PermissionDecision,
+  PlanMode,
+  PlanStepItem,
+  ProjectEntry,
   ProposedDiffEntry,
   ProviderSecretStatus,
   RegisteredAgentSummary,
@@ -42,11 +47,13 @@ import type {
   SpaceSummary,
   SubagentInboxItem,
   TerminalLogEntry,
+  ThreadProgressState,
   WorkspaceTreeNode,
 } from "./lib/types";
 import { TitleBar } from "./components/TitleBar";
 import { ActivityBar } from "./components/ActivityBar";
 import { Sidebar, type SessionEnvironment } from "./components/Sidebar";
+import { AgentInboxView } from "./components/AgentInboxView";
 import { FileExplorer } from "./components/FileExplorer";
 import { GitPanel } from "./components/GitPanel";
 import { MarketplaceView } from "./components/MarketplaceView";
@@ -55,6 +62,7 @@ import { AutomationsView } from "./components/AutomationsView";
 import { SettingsView } from "./components/SettingsView";
 import { AgentChatPane } from "./components/AgentChatPane";
 import { MonacoCodeEditor } from "./components/MonacoCodeEditor";
+import { RightCodePane } from "./components/RightCodePane";
 import { XtermTerminal } from "./components/XtermTerminal";
 import { BrowserPreviewPane } from "./components/BrowserPreviewPane";
 import { DiffViewer, applyHunkResolutions } from "./components/DiffViewer";
@@ -125,6 +133,43 @@ function mergeAvailableModels(
   return ordered;
 }
 
+const PROJECTS_STORAGE_KEY = "harness.desktop.projects.v1";
+
+function loadPersistedProjects(): ProjectEntry[] {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(PROJECTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (p): p is ProjectEntry =>
+        p &&
+        typeof p === "object" &&
+        typeof (p as ProjectEntry).path === "string" &&
+        typeof (p as ProjectEntry).name === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedProjects(projects: readonly ProjectEntry[]): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+function folderBasename(dirPath: string): string {
+  const cleaned = dirPath.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || dirPath;
+}
+
 export function App({
   initialDaemonUrl = DEFAULT_LOCAL_DAEMON_URL,
   initialSessionId = "desktop-default",
@@ -157,8 +202,23 @@ export function App({
         inspTab: "preview" as InspectorTab,
       };
     }
+    if (raw === "code-right") {
+      return {
+        view: "agent" as ActivityView,
+        cat: undefined,
+        inspTab: "code" as InspectorTab,
+      };
+    }
+    if (raw === "flagship") {
+      return {
+        view: "agent" as ActivityView,
+        cat: undefined,
+        inspTab: "diffs" as InspectorTab,
+      };
+    }
     if (
       raw === "settings" ||
+      raw === "inbox" ||
       raw === "explorer" ||
       raw === "git" ||
       raw === "marketplace" ||
@@ -241,7 +301,22 @@ export function App({
       metadata: { environment: "local" },
     },
   ]);
+  const [projects, setProjects] = useState<ProjectEntry[]>(() =>
+    loadPersistedProjects(),
+  );
+  const [sessionStates, setSessionStates] = useState<
+    Record<string, ThreadProgressState>
+  >({});
+  const [planSteps, setPlanSteps] = useState<PlanStepItem[]>([]);
+  const [effort, setEffort] = useState<EffortLevel>("medium");
+  const [planMode, setPlanMode] = useState<PlanMode>("act");
+  const [contextTelemetry, setContextTelemetry] =
+    useState<ContextTelemetry | null>(null);
+  const [layoutEpoch, setLayoutEpoch] = useState(0);
+  const layoutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeSessionRef = useRef(initialSessionId);
   const [activeSessionId, setActiveSessionId] = useState(initialSessionId);
+  activeSessionRef.current = activeSessionId;
   const [mode, setMode] = useState<ApprovalMode>("manual");
   const [modelId, setModelId] = useState<string>("anthropic/claude-sonnet-4-6");
   const [availableModels, setAvailableModels] = useState<string[]>([
@@ -319,6 +394,20 @@ export function App({
   const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
   const [cronJobs, setCronJobs] = useState<CronJobRecord[]>([]);
 
+  const ensureProjectEntry = useCallback((dirPath: string) => {
+    const clean = dirPath.replace(/[\\/]+$/, "");
+    if (!clean) return;
+    setProjects((prev) => {
+      if (prev.some((p) => p.path === clean)) return prev;
+      const next = [
+        { path: clean, name: folderBasename(clean), addedAt: Date.now() },
+        ...prev,
+      ];
+      savePersistedProjects(next);
+      return next;
+    });
+  }, []);
+
   const refreshWorkspaceData = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
@@ -330,13 +419,14 @@ export function App({
       ]);
       if (wsInfo) {
         setWorkspaceDir(wsInfo.workspaceDir);
+        ensureProjectEntry(wsInfo.workspaceDir);
         setGitStatus(wsInfo.git);
       }
       setFsTree(tree);
     } finally {
       setFsLoading(false);
     }
-  }, []);
+  }, [ensureProjectEntry]);
 
   const refreshExtensionsData = useCallback(async () => {
     const client = clientRef.current;
@@ -364,17 +454,43 @@ export function App({
       switch (ev.type) {
         case "turn.started": {
           void getElectronDesktopBridge()?.setProgressBar?.(2);
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `asst-${ev.turnId}`,
-              role: "assistant",
-              text: "",
-              turnId: ev.turnId,
-              toolCalls: [],
-              timestamp: ev.timestamp,
-            },
-          ]);
+          setSessionStates((prev) => ({ ...prev, [ev.sessionId]: "running" }));
+          if (ev.sessionId === activeSessionRef.current) {
+            setPlanSteps([]);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `asst-${ev.turnId}`,
+                role: "assistant",
+                text: "",
+                turnId: ev.turnId,
+                toolCalls: [],
+                timestamp: ev.timestamp,
+              },
+            ]);
+          }
+          break;
+        }
+        case "plan.updated": {
+          if (ev.sessionId === activeSessionRef.current) {
+            setPlanSteps(ev.steps);
+          }
+          break;
+        }
+        case "plan_mode.changed": {
+          setPlanMode(ev.mode);
+          break;
+        }
+        case "context.updated": {
+          if (ev.sessionId === activeSessionRef.current) {
+            setContextTelemetry({
+              inputTokens: ev.inputTokens,
+              outputTokens: ev.outputTokens,
+              contextWindow: ev.contextWindow,
+              utilizationPct: ev.utilizationPct,
+              costUsd: ev.costUsd,
+            });
+          }
           break;
         }
         case "thinking.delta": {
@@ -411,6 +527,11 @@ export function App({
         case "turn.completed": {
           const bridge = getElectronDesktopBridge();
           void bridge?.setProgressBar?.(-1);
+          setSessionStates((prev) => ({
+            ...prev,
+            [ev.sessionId]:
+              ev.sessionId === activeSessionRef.current ? "idle" : "unread_done",
+          }));
           if (
             notificationsEnabledRef.current &&
             typeof document !== "undefined" &&
@@ -432,9 +553,27 @@ export function App({
           void refreshWorkspaceData();
           break;
         }
+        case "turn.cancelled": {
+          void getElectronDesktopBridge()?.setProgressBar?.(-1);
+          setSessionStates((prev) => ({ ...prev, [ev.sessionId]: "idle" }));
+          if (ev.sessionId === activeSessionRef.current) {
+            setMessages((prev) => [
+              ...prev.filter(
+                (m) => !(m.id === `asst-${ev.turnId}` && m.text.length === 0),
+              ),
+              {
+                id: `cancel-${ev.turnId}-${ev.timestamp}`,
+                role: "system",
+                text: "Turn cancelled.",
+              },
+            ]);
+          }
+          break;
+        }
         case "turn.failed": {
           const bridge = getElectronDesktopBridge();
           void bridge?.setProgressBar?.(-1);
+          setSessionStates((prev) => ({ ...prev, [ev.sessionId]: "error" }));
           if (
             notificationsEnabledRef.current &&
             typeof document !== "undefined" &&
@@ -662,6 +801,10 @@ export function App({
           break;
         }
         case "permission.requested": {
+          setSessionStates((prev) => ({
+            ...prev,
+            [ev.sessionId]: "approval",
+          }));
           const bridge = getElectronDesktopBridge();
           if (
             notificationsEnabledRef.current &&
@@ -686,6 +829,10 @@ export function App({
           break;
         }
         case "permission.resolved": {
+          setSessionStates((prev) => ({
+            ...prev,
+            [ev.sessionId]: "running",
+          }));
           setPendingPermission((curr) =>
             curr?.requestId === ev.requestId ? null : curr,
           );
@@ -704,10 +851,11 @@ export function App({
       client.setTarget(targetUrl, token);
       try {
         await client.connect(sessionId);
-        const [loadedSessions, loadedCheckpoints, modeState, modelState] =
+        const [loadedSessions, loadedCheckpoints, loadedMessages, modeState, modelState] =
           await Promise.all([
             client.listSessions().catch(() => []),
             client.listCheckpoints(sessionId).catch(() => []),
+            client.getSessionMessages(sessionId).catch(() => []),
             client.getModeState().catch(() => null),
             client.getModelState().catch(() => null),
           ]);
@@ -715,12 +863,21 @@ export function App({
           setSessions(loadedSessions);
         }
         setCheckpoints(loadedCheckpoints);
+        if (loadedMessages.length > 0) {
+          setMessages(loadedMessages);
+        }
         if (modeState?.mode) {
           setMode(modeState.mode);
         }
         if (modelState) {
           if (modelState.modelId) {
             setModelId(modelState.modelId);
+          }
+          if (modelState.effort) {
+            setEffort(modelState.effort);
+          }
+          if (modelState.planMode) {
+            setPlanMode(modelState.planMode);
           }
           const catalogIds = Array.isArray(modelState.models)
             ? modelState.models.map((m) => m.id)
@@ -769,6 +926,18 @@ export function App({
       void bridge.getDaemonLogs().then((logs) => {
         if (active) setDaemonLogs(logs);
       });
+    }
+
+    if (bridge?.getRecentWorkspaces) {
+      void bridge
+        .getRecentWorkspaces()
+        .then((dirs) => {
+          if (!active || !Array.isArray(dirs)) return;
+          for (const dir of dirs) {
+            ensureProjectEntry(dir);
+          }
+        })
+        .catch(() => {});
     }
 
     if (bridge?.listProviderSecrets) {
@@ -863,32 +1032,61 @@ export function App({
     }
   }, []);
 
-  const handleOpenFile = useCallback(async (relPath: string) => {
-    const client = clientRef.current;
-    if (!client) return;
-    try {
-      const file = await client.readFsFile(relPath);
-      const name = file.path.split("/").pop() ?? file.path;
-      setOpenTabs((prev) => {
-        const idx = prev.findIndex((t) => t.path === file.path);
-        const tab: OpenEditorTab = {
-          path: file.path,
-          name,
-          content: file.content,
-          savedContent: file.content,
-          language: file.language,
-          binary: file.binary,
-          dirty: false,
-        };
-        if (idx === -1) return [...prev, tab];
-        return prev;
-      });
-      setActiveEditorPath(file.path);
-      setLayoutPreset((curr) => (curr === "agent" ? "ide" : curr));
-    } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+  const handleOpenFile = useCallback(
+    async (
+      relPath: string,
+      target: "auto" | "right" | "center" = "auto",
+    ) => {
+      const client = clientRef.current;
+      if (!client) return;
+      try {
+        const file = await client.readFsFile(relPath);
+        const name = file.path.split("/").pop() ?? file.path;
+        setOpenTabs((prev) => {
+          const idx = prev.findIndex((t) => t.path === file.path);
+          const tab: OpenEditorTab = {
+            path: file.path,
+            name,
+            content: file.content,
+            savedContent: file.content,
+            language: file.language,
+            binary: file.binary,
+            dirty: false,
+          };
+          if (idx === -1) return [...prev, tab];
+          return prev;
+        });
+        setActiveEditorPath(file.path);
+        if (target === "right" || (target === "auto" && layoutPreset !== "ide")) {
+          setInspectorTab("code");
+          setInspectorVisible(true);
+        } else if (target === "center") {
+          setLayoutPreset("ide");
+        }
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [layoutPreset],
+  );
+
+  // Auto-open package.json when launching directly into Right-Side Source Code view
+  useEffect(() => {
+    if (
+      inspectorTab === "code" &&
+      inspectorVisible &&
+      connectionState === "connected" &&
+      openTabs.length === 0 &&
+      fsTree.length > 0
+    ) {
+      const hasPkg = fsTree.some((n) => n.name === "package.json");
+      const firstFile = fsTree.find((n) => n.type === "file")?.path;
+      const target = hasPkg ? "package.json" : firstFile;
+      if (target) {
+        void handleOpenFile(target, "right");
+      }
     }
-  }, []);
+  }, [connectionState, fsTree, handleOpenFile, inspectorTab, inspectorVisible, openTabs.length]);
 
   const handleSaveEditorTab = useCallback(async (relPath: string) => {
     const tab = openTabs.find((t) => t.path === relPath);
@@ -914,6 +1112,7 @@ export function App({
         const info = await clientRef.current?.setWorkspace(selected);
         if (info) {
           setWorkspaceDir(info.workspaceDir);
+          ensureProjectEntry(info.workspaceDir);
           setGitStatus(info.git);
           setOpenTabs([]);
           setActiveEditorPath(undefined);
@@ -926,7 +1125,7 @@ export function App({
         setStatusNote(err instanceof Error ? err.message : String(err));
       }
     },
-    [refreshWorkspaceData],
+    [ensureProjectEntry, refreshWorkspaceData],
   );
 
   const handlePickWorkspace = useCallback(async () => {
@@ -936,25 +1135,51 @@ export function App({
   }, [switchToWorkspacePath]);
 
   const handleNewSession = useCallback(
-    async (environment: SessionEnvironment = "local") => {
+    async (
+      environment: SessionEnvironment = "local",
+      overrideWorkspaceDir?: string,
+    ) => {
       const client = clientRef.current!;
+      const targetDir = overrideWorkspaceDir ?? workspaceDir ?? undefined;
       try {
         const created = await client.createSession({
-          title: `${environment.toUpperCase()} Thread`,
+          title: `${environment === "worktree" ? "Worktree" : environment === "cloud" ? "Cloud" : "Thread"} ${sessions.length + 1}`,
           channel: "web",
-          workspaceDir: workspaceDir ?? undefined,
+          workspaceDir: targetDir,
           metadata: { environment },
         });
         setSessions((prev) => [created, ...prev]);
         setActiveSessionId(created.id);
         setMessages([]);
+        setPlanSteps([]);
+        setDiffs([]);
         setActivityView("agent");
       } catch (err) {
         setStatusNote(err instanceof Error ? err.message : String(err));
       }
     },
-    [workspaceDir],
+    [sessions.length, workspaceDir],
   );
+
+  const handleSelectSession = useCallback(async (sessionId: string) => {
+    setActiveSessionId(sessionId);
+    setPlanSteps([]);
+    setDiffs([]);
+    setSessionStates((prev) => ({
+      ...prev,
+      [sessionId]: prev[sessionId] === "unread_done" ? "idle" : prev[sessionId] ?? "idle",
+    }));
+    const target = sessions.find((s) => s.id === sessionId);
+    if (target?.workspaceDir && target.workspaceDir !== workspaceDir) {
+      await switchToWorkspacePath(target.workspaceDir);
+    }
+    try {
+      const loaded = await clientRef.current?.getSessionMessages(sessionId);
+      setMessages(loaded ?? []);
+    } catch {
+      setMessages([]);
+    }
+  }, [sessions, switchToWorkspacePath, workspaceDir]);
 
   // Keyboard shortcuts + Electron native menu commands
   useEffect(() => {
@@ -1169,21 +1394,23 @@ export function App({
     resolution: "accepted" | "rejected",
     comment?: string,
   ) => {
+    let targetDiff: ProposedDiffEntry | undefined;
+    let nextHunksForFile: ProposedDiffEntry["hunks"] = [];
+
     setDiffs((prev) =>
       prev.map((d) => {
         if (d.path !== path) return d;
-        return {
-          ...d,
-          hunks: d.hunks.map((h) =>
-            h.id === hunkId ? { ...h, status: resolution } : h,
-          ),
-          comments: comment
-            ? {
-                ...(d.comments ?? {}),
-                [hunkId]: [...(d.comments?.[hunkId] ?? []), comment],
-              }
-            : d.comments,
-        };
+        nextHunksForFile = d.hunks.map((h) =>
+          h.id === hunkId ? { ...h, status: resolution } : h,
+        );
+        targetDiff = d;
+        const nextComments = comment
+          ? {
+              ...(d.comments ?? {}),
+              [hunkId]: [...(d.comments?.[hunkId] ?? []), comment],
+            }
+          : d.comments;
+        return { ...d, hunks: nextHunksForFile, comments: nextComments };
       }),
     );
 
@@ -1195,6 +1422,172 @@ export function App({
         resolution,
         comment,
       });
+      if (targetDiff) {
+        await clientRef.current!.applyDiffResolution({
+          sessionId: activeSessionId,
+          path,
+          before: targetDiff.before,
+          hunks: nextHunksForFile,
+          hunkId,
+          resolution,
+          comment,
+        });
+        void refreshWorkspaceData();
+      }
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleKeepAllDiffs = async () => {
+    for (const d of diffs) {
+      const acceptedHunks = d.hunks.map((h) => ({ ...h, status: "accepted" as const }));
+      await clientRef.current
+        ?.applyDiffResolution({
+          sessionId: activeSessionId,
+          path: d.path,
+          before: d.before,
+          hunks: acceptedHunks,
+        })
+        .catch(() => {});
+    }
+    setDiffs([]);
+    setStatusNote("Accepted all proposed file changes.");
+    void refreshWorkspaceData();
+  };
+
+  const handleUndoAllDiffs = async () => {
+    for (const d of diffs) {
+      const rejectedHunks = d.hunks.map((h) => ({ ...h, status: "rejected" as const }));
+      await clientRef.current
+        ?.applyDiffResolution({
+          sessionId: activeSessionId,
+          path: d.path,
+          before: d.before,
+          hunks: rejectedHunks,
+        })
+        .catch(() => {});
+    }
+    setDiffs([]);
+    setStatusNote("Reverted all proposed changes in working set.");
+    void refreshWorkspaceData();
+  };
+
+  const handleCancelTurn = async () => {
+    try {
+      await clientRef.current?.cancelTurn(activeSessionId, "Cancelled from Desktop");
+      setSessionStates((prev) => ({ ...prev, [activeSessionId]: "idle" }));
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleEffortChange = async (nextEffort: EffortLevel) => {
+    setEffort(nextEffort);
+    try {
+      const res = await clientRef.current?.setEffort(nextEffort);
+      if (res?.effort) setEffort(res.effort);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePlanModeChange = async (nextMode: PlanMode) => {
+    setPlanMode(nextMode);
+    try {
+      await clientRef.current?.setPlanMode(nextMode, activeSessionId);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCompactContext = async () => {
+    try {
+      const res = await clientRef.current?.compactSession(activeSessionId);
+      if (res) {
+        setStatusNote(
+          res.compacted
+            ? `Compacted context (${res.tokensBefore} → ${res.tokensAfter} tokens).`
+            : "Context already within budget.",
+        );
+      }
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSlashCommand = (cmd: string) => {
+    switch (cmd) {
+      case "/plan":
+        void handlePlanModeChange("plan");
+        break;
+      case "/act":
+        void handlePlanModeChange("act");
+        break;
+      case "/compact":
+        void handleCompactContext();
+        break;
+      case "/diff":
+        setInspectorTab("diffs");
+        setInspectorVisible(true);
+        break;
+      case "/worktree":
+        void handleNewSession("worktree");
+        break;
+      case "/rewind":
+        setInspectorTab("checkpoints");
+        setInspectorVisible(true);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const handleReviewWorktree = async () => {
+    try {
+      const res = await clientRef.current?.getWorktreeDiff(activeSessionId);
+      if (res) {
+        setDiffs([
+          {
+            path: res.branchName,
+            before: "",
+            after: res.diff,
+            unifiedDiff: res.diff,
+            hunks: [],
+          },
+        ]);
+        setInspectorTab("diffs");
+        setInspectorVisible(true);
+      }
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMergeWorktree = async (targetSessionId = activeSessionId) => {
+    try {
+      const res = await clientRef.current?.mergeWorktree(targetSessionId);
+      if (res?.ok) {
+        setStatusNote(
+          res.merged
+            ? `Merged worktree branch ${res.branchName} (${res.commitHash?.slice(0, 7) ?? ""}).`
+            : `Worktree ${res.branchName} has no new commits to merge.`,
+        );
+        void refreshWorkspaceData();
+      } else if (res?.conflict) {
+        setStatusNote(
+          `Merge conflict on ${(res.conflictedFiles ?? []).join(", ") || res.branchName}. Base repo kept clean.`,
+        );
+      }
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDiscardWorktree = async () => {
+    try {
+      await clientRef.current?.deleteWorktree(activeSessionId);
+      setStatusNote("Removed isolated worktree and temporary branch.");
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err));
     }
@@ -1258,8 +1651,99 @@ export function App({
   const activeTab =
     openTabs.find((t) => t.path === activeEditorPath) ?? openTabs[0];
 
+  const activeProjectName = workspaceDir
+    ? folderBasename(workspaceDir)
+    : "Workspace";
+  const activeProjectSessions = sessions.filter((s) => {
+    if (!workspaceDir) return true;
+    const metaBase =
+      typeof s.metadata?.baseRepoDir === "string"
+        ? s.metadata.baseRepoDir
+        : undefined;
+    return (
+      metaBase === workspaceDir ||
+      s.workspaceDir === workspaceDir ||
+      !s.workspaceDir
+    );
+  });
+
+  const sessionDiffCounts: Record<string, { additions: number; deletions: number }> =
+    {};
+  if (diffs.length > 0 && activeSessionId) {
+    let additions = 0;
+    let deletions = 0;
+    for (const d of diffs) {
+      for (const h of d.hunks) {
+        for (const line of h.lines) {
+          if (line.startsWith("+")) additions += 1;
+          else if (line.startsWith("-")) deletions += 1;
+        }
+      }
+    }
+    sessionDiffCounts[activeSessionId] = { additions, deletions };
+  }
+
+  const inboxCount =
+    Object.values(sessionStates).filter(
+      (s) => s === "running" || s === "approval" || s === "unread_done",
+    ).length +
+    subagents.filter((s) => s.status === "running").length +
+    (pendingPermission ? 1 : 0);
+
+  const isRunning = sessionStates[activeSessionId] === "running";
+  const activeIsWorktree =
+    activeSession?.metadata?.environment === "worktree" ||
+    activeSession?.metadata?.worktree === true;
+
+  const schedulePaneResizeSave = useCallback(
+    (patch: Partial<WorkbenchSettings>) => {
+      if (layoutTimerRef.current !== null) {
+        clearTimeout(layoutTimerRef.current);
+      }
+      layoutTimerRef.current = setTimeout(() => {
+        updateSettings(patch);
+      }, 220);
+    },
+    [updateSettings],
+  );
+
+  const handleResetLayout = useCallback(() => {
+    updateSettings({
+      sidebarWidth: DEFAULT_WORKBENCH_SETTINGS.sidebarWidth,
+      inspectorWidth: DEFAULT_WORKBENCH_SETTINGS.inspectorWidth,
+      bottomHeight: DEFAULT_WORKBENCH_SETTINGS.bottomHeight,
+    });
+    setSidebarVisible(true);
+    setBottomVisible(true);
+    setLayoutEpoch((n) => n + 1);
+  }, [updateSettings]);
+
   const renderLeftSidebar = () => {
     switch (activityView) {
+      case "inbox":
+        return (
+          <AgentInboxView
+            sessions={sessions}
+            sessionStates={sessionStates}
+            sessionDiffCounts={sessionDiffCounts}
+            subagents={subagents}
+            cronJobs={cronJobs}
+            pendingPermission={pendingPermission}
+            onOpenSession={(id) => {
+              void handleSelectSession(id);
+              setActivityView("agent");
+            }}
+            onInspectDiff={(id) => {
+              void handleSelectSession(id);
+              setInspectorTab("diffs");
+              setInspectorVisible(true);
+            }}
+            onMergeWorktree={(id) => void handleMergeWorktree(id)}
+            onResolvePermission={(decision) =>
+              void handlePermissionDecision(decision)
+            }
+          />
+        );
       case "explorer":
         return (
           <FileExplorer
@@ -1369,8 +1853,27 @@ export function App({
             activeSessionId={activeSessionId}
             subagentItems={subagents}
             daemonUrl={daemonUrl}
-            onSelectSession={setActiveSessionId}
+            projects={projects}
+            activeWorkspaceDir={workspaceDir}
+            sessionStates={sessionStates}
+            sessionDiffCounts={sessionDiffCounts}
+            inboxCount={inboxCount}
+            onSelectSession={(id) => void handleSelectSession(id)}
             onNewSession={(env) => void handleNewSession(env)}
+            onAddProject={() => void handlePickWorkspace()}
+            onSelectProject={(path) => void switchToWorkspacePath(path)}
+            onNewProjectSession={(projectPath, env) => {
+              void (async () => {
+                if (projectPath !== workspaceDir) {
+                  await switchToWorkspacePath(projectPath);
+                }
+                await handleNewSession(env, projectPath);
+              })();
+            }}
+            onOpenInbox={() => {
+              setActivityView("inbox");
+              setSidebarVisible(true);
+            }}
             onSwitchDaemonUrl={(nextUrl) => {
               setDaemonUrl(nextUrl);
               setDaemonManaged(false);
@@ -1508,12 +2011,21 @@ export function App({
         bottomVisible={bottomVisible}
         inspectorVisible={inspectorVisible}
         previewActive={inspectorVisible && inspectorTab === "preview"}
+        codeRightActive={inspectorVisible && inspectorTab === "code"}
         onPickWorkspace={() => void handlePickWorkspace()}
         onOpenCommandPalette={() => setPaletteOpen(true)}
         onSelectLayout={applyLayoutPreset}
         onToggleSidebar={() => setSidebarVisible((v) => !v)}
         onToggleBottom={() => setBottomVisible((v) => !v)}
         onToggleInspector={() => setInspectorVisible((v) => !v)}
+        onToggleCodeRight={() => {
+          if (inspectorVisible && inspectorTab === "code") {
+            setInspectorVisible(false);
+          } else {
+            setInspectorTab("code");
+            setInspectorVisible(true);
+          }
+        }}
         onTogglePreview={() => {
           if (inspectorVisible && inspectorTab === "preview") {
             setInspectorVisible(false);
@@ -1522,11 +2034,28 @@ export function App({
             setInspectorVisible(true);
           }
         }}
+        onSwitchDaemonUrl={(nextUrl) => {
+          setDaemonUrl(nextUrl);
+          setDaemonManaged(false);
+        }}
+        onRestartDaemon={() => {
+          const bridge = getElectronDesktopBridge();
+          if (!bridge?.restartDaemon) return;
+          void bridge
+            .restartDaemon(workspaceDir ?? undefined)
+            .then((conn) => {
+              setDaemonUrl(conn.daemonUrl);
+              setDaemonToken(conn.daemonToken);
+              setDaemonManaged(conn.managed);
+            });
+        }}
+        onResetLayout={handleResetLayout}
       />
 
       <div className="workbench-body">
         <ActivityBar
           activeView={activityView}
+          inboxCount={inboxCount}
           gitChangesCount={gitStatus.files.length}
           spacesCount={spaces.length}
           cronCount={cronJobs.length}
@@ -1600,16 +2129,55 @@ export function App({
               onClose={() => setActivityView(lastNonSettingsViewRef.current)}
             />
           ) : (
-            <Allotment>
+            <Allotment
+              key={`outer-${layoutEpoch}`}
+              onChange={(sizes) => {
+                const nextPatch: Partial<WorkbenchSettings> = {};
+                if (sidebarVisible && typeof sizes[0] === "number" && sizes[0] >= 180) {
+                  nextPatch.sidebarWidth = Math.round(sizes[0]);
+                }
+                if (
+                  inspectorVisible &&
+                  sizes.length >= 2 &&
+                  typeof sizes[sizes.length - 1] === "number" &&
+                  sizes[sizes.length - 1]! >= 240
+                ) {
+                  nextPatch.inspectorWidth = Math.round(sizes[sizes.length - 1]!);
+                }
+                if (
+                  nextPatch.sidebarWidth !== undefined ||
+                  nextPatch.inspectorWidth !== undefined
+                ) {
+                  schedulePaneResizeSave(nextPatch);
+                }
+              }}
+            >
               {sidebarVisible && (
-                <Allotment.Pane preferredSize={276} minSize={210} maxSize={460}>
+                <Allotment.Pane
+                  preferredSize={settings.sidebarWidth}
+                  minSize={180}
+                  maxSize={640}
+                  snap
+                >
                   {renderLeftSidebar()}
                 </Allotment.Pane>
               )}
 
-              <Allotment.Pane>
-                <Allotment vertical>
-                  <Allotment.Pane>
+              <Allotment.Pane minSize={320}>
+                <Allotment
+                  vertical
+                  onChange={(sizes) => {
+                    if (
+                      bottomVisible &&
+                      sizes.length >= 2 &&
+                      typeof sizes[1] === "number" &&
+                      sizes[1] >= 100
+                    ) {
+                      schedulePaneResizeSave({ bottomHeight: Math.round(sizes[1]) });
+                    }
+                  }}
+                >
+                  <Allotment.Pane minSize={220}>
                     {layoutPreset === "ide" ? (
                       <Allotment>
                         <Allotment.Pane minSize={280}>
@@ -1655,22 +2223,40 @@ export function App({
                         <Allotment.Pane minSize={320} preferredSize="46%">
                           <AgentChatPane
                             session={activeSession}
+                            projectName={activeProjectName}
+                            projectSessions={activeProjectSessions}
+                            sessionStates={sessionStates}
                             messages={messages}
                             promptDraft={promptDraft}
                             attachedFiles={attachedFiles}
                             activeEditorPath={activeTab?.path}
                             workspaceDir={workspaceDir}
+                            files={fsTree}
+                            diffs={diffs}
+                            planSteps={planSteps}
                             mode={mode}
                             approvalModes={APPROVAL_MODES}
                             modelId={modelId}
                             availableModels={availableModels}
+                            effort={effort}
+                            planMode={planMode}
                             queueMode={queueMode}
+                            isRunning={isRunning}
+                            contextTelemetry={contextTelemetry}
                             showThinkingTraces={settings.showThinkingTraces}
                             showTokenUsage={settings.showTokenUsage}
                             showWelcomePrompts={settings.showWelcomePrompts}
                             statusNote={statusNote}
+                            onSelectSession={(id) => void handleSelectSession(id)}
+                            onNewConversation={(env) => void handleNewSession(env)}
                             onPromptDraftChange={setPromptDraft}
                             onSendPrompt={(p) => void handleSendPrompt(p)}
+                            onCancelTurn={() => void handleCancelTurn()}
+                            onAttachFile={(p) =>
+                              setAttachedFiles((prev) =>
+                                prev.includes(p) ? prev : [...prev, p],
+                              )
+                            }
                             onRemoveAttachment={(p) =>
                               setAttachedFiles((prev) => prev.filter((x) => x !== p))
                             }
@@ -1685,9 +2271,35 @@ export function App({
                             }}
                             onModeChange={(m) => void handleModeChange(m)}
                             onModelChange={(m) => void handleModelChange(m)}
+                            onEffortChange={(e) => void handleEffortChange(e)}
+                            onPlanModeChange={(pm) => void handlePlanModeChange(pm)}
                             onQueueModeChange={setQueueMode}
+                            onCompactContext={() => void handleCompactContext()}
+                            onSlashCommand={handleSlashCommand}
                             onNewThread={() => void handleNewSession("local")}
-                            onOpenFilePath={(p) => void handleOpenFile(p)}
+                            onOpenFilePath={(p) => void handleOpenFile(p, "right")}
+                            onReviewDiff={() => {
+                              setInspectorTab("diffs");
+                              setInspectorVisible(true);
+                            }}
+                            onOpenCodeRight={(p) => void handleOpenFile(p, "right")}
+                            onKeepAllDiffs={() => void handleKeepAllDiffs()}
+                            onUndoAllDiffs={() => void handleUndoAllDiffs()}
+                            onReviewWorktree={
+                              activeIsWorktree
+                                ? () => void handleReviewWorktree()
+                                : undefined
+                            }
+                            onMergeWorktree={
+                              activeIsWorktree
+                                ? () => void handleMergeWorktree(activeSessionId)
+                                : undefined
+                            }
+                            onDiscardWorktree={
+                              activeIsWorktree
+                                ? () => void handleDiscardWorktree()
+                                : undefined
+                            }
                           />
                         </Allotment.Pane>
                       </Allotment>
@@ -1731,22 +2343,40 @@ export function App({
                     ) : (
                       <AgentChatPane
                         session={activeSession}
+                        projectName={activeProjectName}
+                        projectSessions={activeProjectSessions}
+                        sessionStates={sessionStates}
                         messages={messages}
                         promptDraft={promptDraft}
                         attachedFiles={attachedFiles}
                         activeEditorPath={activeTab?.path}
                         workspaceDir={workspaceDir}
+                        files={fsTree}
+                        diffs={diffs}
+                        planSteps={planSteps}
                         mode={mode}
                         approvalModes={APPROVAL_MODES}
                         modelId={modelId}
                         availableModels={availableModels}
+                        effort={effort}
+                        planMode={planMode}
                         queueMode={queueMode}
+                        isRunning={isRunning}
+                        contextTelemetry={contextTelemetry}
                         showThinkingTraces={settings.showThinkingTraces}
                         showTokenUsage={settings.showTokenUsage}
                         showWelcomePrompts={settings.showWelcomePrompts}
                         statusNote={statusNote}
+                        onSelectSession={(id) => void handleSelectSession(id)}
+                        onNewConversation={(env) => void handleNewSession(env)}
                         onPromptDraftChange={setPromptDraft}
                         onSendPrompt={(p) => void handleSendPrompt(p)}
+                        onCancelTurn={() => void handleCancelTurn()}
+                        onAttachFile={(p) =>
+                          setAttachedFiles((prev) =>
+                            prev.includes(p) ? prev : [...prev, p],
+                          )
+                        }
                         onRemoveAttachment={(p) =>
                           setAttachedFiles((prev) => prev.filter((x) => x !== p))
                         }
@@ -1761,15 +2391,46 @@ export function App({
                         }}
                         onModeChange={(m) => void handleModeChange(m)}
                         onModelChange={(m) => void handleModelChange(m)}
+                        onEffortChange={(e) => void handleEffortChange(e)}
+                        onPlanModeChange={(pm) => void handlePlanModeChange(pm)}
                         onQueueModeChange={setQueueMode}
+                        onCompactContext={() => void handleCompactContext()}
+                        onSlashCommand={handleSlashCommand}
                         onNewThread={() => void handleNewSession("local")}
-                        onOpenFilePath={(p) => void handleOpenFile(p)}
+                        onOpenFilePath={(p) => void handleOpenFile(p, "right")}
+                        onReviewDiff={() => {
+                          setInspectorTab("diffs");
+                          setInspectorVisible(true);
+                        }}
+                        onOpenCodeRight={(p) => void handleOpenFile(p, "right")}
+                        onKeepAllDiffs={() => void handleKeepAllDiffs()}
+                        onUndoAllDiffs={() => void handleUndoAllDiffs()}
+                        onReviewWorktree={
+                          activeIsWorktree
+                            ? () => void handleReviewWorktree()
+                            : undefined
+                        }
+                        onMergeWorktree={
+                          activeIsWorktree
+                            ? () => void handleMergeWorktree(activeSessionId)
+                            : undefined
+                        }
+                        onDiscardWorktree={
+                          activeIsWorktree
+                            ? () => void handleDiscardWorktree()
+                            : undefined
+                        }
                       />
                     )}
                   </Allotment.Pane>
 
                   {bottomVisible && (
-                    <Allotment.Pane preferredSize={210} minSize={110} maxSize={480}>
+                    <Allotment.Pane
+                      preferredSize={settings.bottomHeight}
+                      minSize={100}
+                      maxSize={600}
+                      snap
+                    >
                       <XtermTerminal
                         activeTab={bottomTab}
                         getPtyWsUrl={(cols, rows, cwd) =>
@@ -1793,12 +2454,18 @@ export function App({
               </Allotment.Pane>
 
               {inspectorVisible && (
-                <Allotment.Pane preferredSize={420} minSize={280}>
+                <Allotment.Pane
+                  preferredSize={settings.inspectorWidth}
+                  minSize={240}
+                  maxSize={960}
+                  snap
+                >
                   <aside className="aux-pane" aria-label="Workspace Inspector">
                     <div className="aux-tabs" role="tablist">
                       {(
                         [
                           { id: "diffs", label: `Diffs (${diffs.length})` },
+                          { id: "code", label: "Code" },
                           { id: "preview", label: "Preview" },
                           { id: "canvas", label: `Canvas (${canvases.length})` },
                           {
@@ -1824,6 +2491,7 @@ export function App({
                       {inspectorTab === "diffs" && (
                         <DiffViewer
                           diffs={diffs}
+                          onOpenSource={(p) => void handleOpenFile(p, "right")}
                           onResolveHunk={(p, h, r, c) =>
                             void handleResolveHunk(p, h, r, c)
                           }
@@ -1836,6 +2504,47 @@ export function App({
                               ),
                             );
                           }}
+                        />
+                      )}
+
+                      {inspectorTab === "code" && (
+                        <RightCodePane
+                          tree={fsTree}
+                          tabs={openTabs}
+                          activePath={activeTab?.path}
+                          preferences={{
+                            theme: settings.theme,
+                            fontSize: settings.editorFontSize,
+                            tabSize: settings.editorTabSize,
+                            wordWrap: settings.editorWordWrap,
+                            minimap: settings.editorMinimap,
+                            lineNumbers: settings.editorLineNumbers,
+                          }}
+                          onOpenFile={(p) => void handleOpenFile(p, "right")}
+                          onSelectTab={setActiveEditorPath}
+                          onCloseTab={(p) =>
+                            setOpenTabs((prev) => prev.filter((t) => t.path !== p))
+                          }
+                          onChangeContent={(p, content) =>
+                            setOpenTabs((prev) =>
+                              prev.map((t) =>
+                                t.path === p
+                                  ? {
+                                      ...t,
+                                      content,
+                                      dirty: content !== t.savedContent,
+                                    }
+                                  : t,
+                              ),
+                            )
+                          }
+                          onSaveFile={(p) => void handleSaveEditorTab(p)}
+                          onAttachToAgent={(p) =>
+                            setAttachedFiles((prev) =>
+                              prev.includes(p) ? prev : [...prev, p],
+                            )
+                          }
+                          onCursorChange={setCursorPos}
                         />
                       )}
 
@@ -1919,7 +2628,7 @@ export function App({
           setActivityView(v);
           setSidebarVisible(true);
         }}
-        onSelectSession={setActiveSessionId}
+        onSelectSession={(id) => void handleSelectSession(id)}
         onOpenFile={(p) => void handleOpenFile(p)}
         onSelectModel={(m) => void handleModelChange(m)}
         onSelectMode={(m) => void handleModeChange(m)}
