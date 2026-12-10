@@ -1259,8 +1259,11 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(multiProjectSidebarHtml).toContain("Add Project");
     expect(multiProjectSidebarHtml).toContain("proj-a");
+    expect(multiProjectSidebarHtml).toContain("project-row");
     expect(multiProjectSidebarHtml).toContain("state-running");
     expect(multiProjectSidebarHtml).toContain("+14");
+    expect(multiProjectSidebarHtml).not.toContain("Build UI");
+    expect(multiProjectSidebarHtml).not.toContain("No active subagent runs");
 
     const stripHtml = renderToStaticMarkup(
       React.createElement(ProjectThreadStrip, {
@@ -1295,6 +1298,8 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(stripHtml).toContain("state-running");
     expect(stripHtml).toContain("state-unread_done");
+    expect(stripHtml).toContain("thread-dot-pill is-running is-active");
+    expect(stripHtml).toContain("thread-dot-btn is-unread_done");
     expect(stripHtml).toContain("Worktree");
 
     const rightCodeHtml = renderToStaticMarkup(
@@ -1509,6 +1514,9 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(titleBarHtml).toContain("<svg");
     expect(titleBarHtml).toContain("Harness");
+    expect(titleBarHtml).toContain("Agent");
+    expect(titleBarHtml).toContain("Review");
+    expect(titleBarHtml).not.toContain("<span>IDE</span>");
 
     const statusComposerHtml = renderToStaticMarkup(
       React.createElement(SmartComposer, {
@@ -1558,6 +1566,10 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(css).toContain(":focus-visible");
     expect(css).toContain("--font-display:");
     expect(css).toContain("--font-sans:");
+    expect(css).toContain('"SF Pro Text"');
+    expect(css).toContain("@keyframes dotRipple");
+    expect(css).toContain(".project-row");
+    expect(css).toContain(".thread-dot-btn");
     expect(css).toContain("--font-mono:");
     expect(css).toContain(".starter-list");
     expect(css).not.toContain("text-transform: uppercase");

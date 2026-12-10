@@ -55,13 +55,39 @@ export const ProjectThreadStrip = React.memo(function ProjectThreadStrip({
           const state: ThreadProgressState = sessionStates[session.id] ?? "idle";
           const title = session.title || `Thread ${idx + 1}`;
           const wt = isWorktreeSession(session);
+          if (!active) {
+            return (
+              <button
+                key={session.id}
+                type="button"
+                role="tab"
+                aria-selected={false}
+                aria-label={`${title} — ${progressStateLabel(state)}`}
+                className={`thread-dot-btn is-${state}`}
+                onClick={() => onSelectSession(session.id)}
+                title={`${title} · ${progressStateLabel(state)}`}
+              >
+                <span className={`progress-dot state-${state}`} aria-hidden="true" />
+                {state === "approval" && (
+                  <ShieldAlert size={10} className="accent-icon" aria-hidden="true" />
+                )}
+                {state === "error" && (
+                  <AlertTriangle size={10} className="tool-icon-fail" aria-hidden="true" />
+                )}
+                <span className="sr-only">
+                  {title} ({progressStateLabel(state)})
+                </span>
+              </button>
+            );
+          }
+
           return (
             <button
               key={session.id}
               type="button"
               role="tab"
-              aria-selected={active}
-              className={`thread-dot-pill is-${state} ${active ? "is-active" : ""}`}
+              aria-selected={true}
+              className={`thread-dot-pill is-${state} is-active`}
               onClick={() => onSelectSession(session.id)}
               title={`${title} · ${progressStateLabel(state)}`}
             >

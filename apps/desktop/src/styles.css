@@ -33,13 +33,13 @@
   --danger: #ef4444;
   --danger-fg: #fca5a5;
   --ui-font-size: 13px;
-  --font-display: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
-  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono Variable", "JetBrains Mono", Menlo, Consolas, monospace;
   --sash-size: 4px;
   --sash-hover-size: 4px;
   --separator-border: rgba(236, 239, 242, 0.085);
-  --focus-border: var(--focus-ring);
+  --focus-border: var(--border-strong);
 }
 
 :root[data-theme="obsidian"] {
@@ -703,8 +703,8 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 10px 10px;
+  gap: 5px;
+  padding: 8px 9px;
   border-bottom: 1px solid var(--border-subtle);
   min-width: 0;
 }
@@ -712,14 +712,15 @@ textarea {
 .sidebar-section-header > div:first-child {
   min-width: 0;
   flex: 1;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .sidebar-panel-title {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 
 .sidebar-panel-sub {
@@ -1189,26 +1190,26 @@ textarea {
   max-width: 620px;
   align-self: center;
   width: 100%;
-  padding: 12px 12px 16px;
+  padding: 6px 12px 10px;
 }
 
 .welcome-title {
-  margin: 0 0 8px;
-  font-family: var(--font-display);
-  font-size: 36px;
-  font-weight: 400;
-  letter-spacing: -0.02em;
-  line-height: 1.08;
+  margin: 0 0 6px;
+  font-family: var(--font-sans);
+  font-size: 25px;
+  font-weight: 600;
+  letter-spacing: -0.028em;
+  line-height: 1.2;
   color: var(--text-primary);
   text-wrap: balance;
 }
 
 .welcome-subtitle {
-  margin: 0 0 18px;
+  margin: 0 0 14px;
   max-width: 54ch;
   color: var(--text-secondary);
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 1.5;
   text-wrap: pretty;
 }
 
@@ -1224,7 +1225,7 @@ textarea {
   align-items: center;
   gap: 12px;
   text-align: left;
-  padding: 9px 10px;
+  padding: 8px 10px;
   border: none;
   border-bottom: 1px solid var(--border-subtle);
   border-left: 2px solid transparent;
@@ -1278,9 +1279,9 @@ textarea {
 .welcome-hints {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
-  margin-top: 14px;
-  font-size: 11.5px;
+  gap: 12px;
+  margin-top: 10px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -3028,12 +3029,24 @@ textarea {
     opacity: 1;
   }
   50% {
-    transform: scale(1.35);
-    opacity: 0.65;
+    transform: scale(1.22);
+    opacity: 0.78;
+  }
+}
+
+@keyframes dotRipple {
+  0% {
+    transform: scale(1);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
   }
 }
 
 .progress-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 999px;
@@ -3046,15 +3059,33 @@ textarea {
 .progress-dot.state-running {
   background: var(--accent);
   opacity: 1;
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
   animation: pulseDot 1.3s ease-in-out infinite;
+}
+
+.progress-dot.state-running::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--accent);
+  animation: dotRipple 1.5s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
 }
 
 .progress-dot.state-approval {
   background: var(--warn);
   opacity: 1;
-  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--warn) 22%, transparent);
   animation: pulseDot 1.1s ease-in-out infinite;
+}
+
+.progress-dot.state-approval::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--warn);
+  animation: dotRipple 1.25s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
 }
 
 .progress-dot.state-unread_done {
@@ -3070,13 +3101,60 @@ textarea {
 .sidebar-head-actions {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.sidebar-head-actions .btn-sm {
+  padding: 3px 6px;
+  font-size: 11px;
 }
 
 .sidebar-head-actions .btn,
 .btn {
   white-space: nowrap;
+}
+
+.project-rows-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.project-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  padding: 2px 5px 2px 3px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.project-row:hover {
+  background: var(--bg-hover);
+}
+
+.project-row.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.project-row-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  padding: 5px 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
 }
 
 .project-card {
@@ -3240,6 +3318,33 @@ textarea {
   overflow-x: auto;
   scroll-snap-type: x proximity;
   scrollbar-width: none;
+}
+
+.thread-dot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  cursor: pointer;
+  flex-shrink: 0;
+  scroll-snap-align: start;
+  transition: transform 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.thread-dot-btn:hover {
+  transform: scale(1.12);
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.thread-dot-btn:active {
+  transform: scale(0.95);
 }
 
 .thread-dot-pill {
@@ -3927,16 +4032,16 @@ textarea {
     padding: 8px 12px 12px;
   }
   .welcome-title {
-    font-size: 30px;
+    font-size: 23px;
   }
 }
 
 @container chat-pane (max-width: 440px) {
   .welcome-stage {
-    padding: 20px 8px;
+    padding: 14px 8px;
   }
   .welcome-title {
-    font-size: 26px;
+    font-size: 21px;
   }
   .thread-strip-project .thread-strip-label {
     display: none;
@@ -3953,7 +4058,7 @@ textarea {
   }
 }
 
-@container sidebar-pane (max-width: 220px) {
+@container sidebar-pane (max-width: 165px) {
   .sidebar-section-header {
     padding: 8px;
   }

@@ -162,9 +162,9 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   terminalCursorStyle: "block",
   terminalScrollback: 5000,
 
-  sidebarWidth: 272,
-  inspectorWidth: 460,
-  bottomHeight: 210,
+  sidebarWidth: 208,
+  inspectorWidth: 420,
+  bottomHeight: 200,
 };
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -343,8 +343,8 @@ export function loadWorkbenchSettings(
 
       sidebarWidth: clampNumber(
         parsed.sidebarWidth,
-        180,
-        640,
+        156,
+        360,
         DEFAULT_WORKBENCH_SETTINGS.sidebarWidth,
       ),
       inspectorWidth: clampNumber(

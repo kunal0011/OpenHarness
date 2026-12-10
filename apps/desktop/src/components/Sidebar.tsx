@@ -129,6 +129,27 @@ function sessionStateLabel(state: ThreadProgressState): string {
   }
 }
 
+function aggregateProjectState(
+  projectSessions: readonly DesktopSessionRecord[],
+  sessionStates: Record<string, ThreadProgressState>,
+): ThreadProgressState {
+  const priority: Record<ThreadProgressState, number> = {
+    approval: 4,
+    running: 3,
+    error: 2,
+    unread_done: 1,
+    idle: 0,
+  };
+  let best: ThreadProgressState = "idle";
+  for (const s of projectSessions) {
+    const st = sessionStates[s.id] ?? "idle";
+    if (priority[st] > priority[best]) {
+      best = st;
+    }
+  }
+  return best;
+}
+
 export function Sidebar({
   sessions,
   activeSessionId,
@@ -145,9 +166,6 @@ export function Sidebar({
   onNewProjectSession,
   onOpenInbox,
 }: SidebarProps): React.JSX.Element {
-  const [collapsedProjects, setCollapsedProjects] = useState<
-    Record<string, boolean>
-  >({});
   const [newMenuProject, setNewMenuProject] = useState<string | null>(null);
 
   const projectBuckets = useMemo(() => {
@@ -185,15 +203,11 @@ export function Sidebar({
   }, [projects, sessions, activeWorkspaceDir]);
 
   const showLegacyGrouped =
-    projects.length === 0 && !activeWorkspaceDir && projectBuckets.length <= 1;
+    projects.length === 0 && !activeWorkspaceDir && !onAddProject;
   const grouped = useMemo(
     () => groupSessionsByEnvironment(sessions),
     [sessions],
   );
-
-  const toggleProject = (path: string) => {
-    setCollapsedProjects((prev) => ({ ...prev, [path]: !prev[path] }));
-  };
 
   const renderSessionRow = (session: DesktopSessionRecord) => {
     const active = session.id === activeSessionId;
@@ -312,43 +326,72 @@ export function Sidebar({
             );
           })
         ) : (
-          projectBuckets.map((project) => {
-            const isCollapsed = collapsedProjects[project.path] === true;
-            const isActiveProject = activeWorkspaceDir === project.path;
-            const menuOpen = newMenuProject === project.path;
-            return (
-              <section
-                key={project.path}
-                className={`project-card ${isActiveProject ? "is-active" : ""}`}
-              >
-                <div className="project-card-header">
+          <div className="project-rows-list" role="list">
+            {projectBuckets.map((project) => {
+              const isActiveProject =
+                activeWorkspaceDir === project.path ||
+                project.sessions.some((s) => s.id === activeSessionId);
+              const menuOpen = newMenuProject === project.path;
+              const projState = aggregateProjectState(
+                project.sessions,
+                sessionStates,
+              );
+              let additions = 0;
+              let deletions = 0;
+              for (const s of project.sessions) {
+                const d = sessionDiffCounts[s.id];
+                if (d) {
+                  additions += d.additions;
+                  deletions += d.deletions;
+                }
+              }
+
+              return (
+                <div
+                  key={project.path}
+                  role="listitem"
+                  className={`project-row ${isActiveProject ? "is-active" : ""}`}
+                >
                   <button
                     type="button"
-                    className="project-toggle-btn"
+                    className="project-row-btn"
                     onClick={() => {
-                      if (onSelectProject && !isActiveProject) {
+                      if (onSelectProject) {
                         onSelectProject(project.path);
-                      } else {
-                        toggleProject(project.path);
+                      } else if (project.sessions[0]) {
+                        onSelectSession(project.sessions[0].id);
                       }
                     }}
-                    title={project.path}
+                    title={`${project.path} (${project.sessions.length} threads · ${sessionStateLabel(projState)})`}
                   >
-                    {isCollapsed ? (
-                      <ChevronRight size={12} />
-                    ) : (
-                      <ChevronDown size={12} />
-                    )}
-                    <Folder size={12} className="accent-icon" />
+                    <span
+                      className={`progress-dot state-${projState}`}
+                      aria-hidden="true"
+                    />
+                    <span className="sr-only">
+                      {sessionStateLabel(projState)}:{" "}
+                    </span>
+                    <Folder size={13} className="accent-icon" />
                     <span className="project-name">{project.name}</span>
+                    {(additions > 0 || deletions > 0) && (
+                      <span className="session-diff-pill">
+                        <span className="diff-plus">+{additions}</span>
+                        <span className="diff-minus">-{deletions}</span>
+                      </span>
+                    )}
                   </button>
 
                   <div className="project-actions popover-anchor">
-                    <span className="badge">{project.sessions.length}</span>
+                    <span
+                      className="badge"
+                      title={`${project.sessions.length} threads in middle strip`}
+                    >
+                      {project.sessions.length}
+                    </span>
                     <button
                       type="button"
                       className="icon-btn"
-                      title={`New conversation in ${project.name}`}
+                      title={`New thread in ${project.name}`}
                       onClick={() =>
                         setNewMenuProject((cur) =>
                           cur === project.path ? null : project.path,
@@ -415,28 +458,17 @@ export function Sidebar({
                     )}
                   </div>
                 </div>
-
-                {!isCollapsed &&
-                  (project.sessions.length === 0 ? (
-                    <div className="empty-muted">No conversations yet</div>
-                  ) : (
-                    <ul className="session-list">
-                      {project.sessions.map(renderSessionRow)}
-                    </ul>
-                  ))}
-              </section>
-            );
-          })
+              );
+            })}
+          </div>
         )}
 
-        <section className="subagent-inbox" aria-label="Subagent Inbox">
-          <div className="session-group-header">
-            <span>Subagent Inbox</span>
-            <span className="badge">{subagentItems.length}</span>
-          </div>
-          {subagentItems.length === 0 ? (
-            <div className="empty-muted">No active subagent runs</div>
-          ) : (
+        {subagentItems.length > 0 && (
+          <section className="subagent-inbox" aria-label="Subagent Inbox">
+            <div className="session-group-header">
+              <span>Subagent Inbox</span>
+              <span className="badge">{subagentItems.length}</span>
+            </div>
             <ul className="subagent-list">
               {subagentItems.map((item) => (
                 <li key={item.childSessionId} className="subagent-item">
@@ -452,8 +484,8 @@ export function Sidebar({
                 </li>
               ))}
             </ul>
-          )}
-        </section>
+          </section>
+        )}
       </div>
     </aside>
   );

@@ -2181,7 +2181,7 @@ export function App({
               key={`outer-${layoutEpoch}`}
               onChange={(sizes) => {
                 const nextPatch: Partial<WorkbenchSettings> = {};
-                if (sidebarVisible && typeof sizes[0] === "number" && sizes[0] >= 180) {
+                if (sidebarVisible && typeof sizes[0] === "number" && sizes[0] >= 156) {
                   nextPatch.sidebarWidth = Math.round(sizes[0]);
                 }
                 if (
@@ -2202,16 +2202,16 @@ export function App({
             >
               {sidebarVisible && (
                 <Allotment.Pane
-                  preferredSize={settings.sidebarWidth}
-                  minSize={180}
-                  maxSize={640}
+                  preferredSize={Math.min(Math.max(settings.sidebarWidth, 208), 240)}
+                  minSize={192}
+                  maxSize={320}
                   snap
                 >
                   {renderLeftSidebar()}
                 </Allotment.Pane>
               )}
 
-              <Allotment.Pane minSize={320}>
+              <Allotment.Pane minSize={480}>
                 <Allotment
                   vertical
                   onChange={(sizes) => {
@@ -2503,9 +2503,13 @@ export function App({
 
               {inspectorVisible && (
                 <Allotment.Pane
-                  preferredSize={settings.inspectorWidth}
-                  minSize={240}
-                  maxSize={960}
+                  preferredSize={
+                    inspectorTab === "code"
+                      ? Math.min(Math.max(settings.inspectorWidth, 480), 660)
+                      : Math.min(Math.max(settings.inspectorWidth, 380), 440)
+                  }
+                  minSize={260}
+                  maxSize={760}
                   snap
                 >
                   <aside className="aux-pane" aria-label="Workspace Inspector">

@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Code2,
-  Columns2,
   FolderOpen,
   GitBranch,
   GitCompare,
@@ -176,15 +175,6 @@ export function TitleBar({
           >
             <Bot size={12} />
             <span>Agent</span>
-          </button>
-          <button
-            type="button"
-            className={`layout-btn ${layoutPreset === "ide" ? "is-active" : ""}`}
-            onClick={() => onSelectLayout("ide")}
-            title="IDE Split Layout (⌘2)"
-          >
-            <Columns2 size={12} />
-            <span>IDE</span>
           </button>
           <button
             type="button"
