@@ -24,6 +24,7 @@ import {
   EventBus,
   LaneScheduler,
   ModelRegistry,
+  SpaceManager,
   type ApprovalMode,
   type HarnessEvent,
   type PermissionDecision,
@@ -31,6 +32,7 @@ import {
 } from "@harness/core";
 import {
   AgentRegistry,
+  AppBridgeHost,
   MarketplaceManager,
   MarketplaceSourceSchema,
   McpManager,
@@ -46,6 +48,7 @@ import {
   DEFAULT_GATEWAY_HOST,
   DEFAULT_GATEWAY_PORT,
   GatewayServer,
+  RoomManager,
 } from "@harness/gateway";
 import {
   CoordinatorMode,
@@ -141,6 +144,9 @@ export interface CliRuntimeOverrides {
   tokenVault?: TokenVault;
   skillLoader?: SkillLoader;
   mcpManager?: McpManager;
+  appBridgeHost?: AppBridgeHost;
+  spaceManager?: SpaceManager;
+  roomManager?: RoomManager;
   checkpointManager?: CheckpointManager;
   sandboxBackend?: SandboxBackend;
   sandboxActive?: boolean;
@@ -715,6 +721,20 @@ export async function createRuntime(
         eventBus,
       });
 
+    const appBridgeHost =
+      overrides.appBridgeHost ??
+      new AppBridgeHost({
+        mcpManager,
+      });
+
+    const spaceManager =
+      overrides.spaceManager ??
+      new SpaceManager({
+        store,
+      });
+
+    const roomManager = overrides.roomManager ?? new RoomManager();
+
     const trees = new Map<SessionId, JsonlTree>();
     const getTree = (sessionId: SessionId): JsonlTree => {
       const existing = trees.get(sessionId);
@@ -904,6 +924,9 @@ export async function createRuntime(
       tokenVault,
       skillLoader,
       mcpManager,
+      appBridgeHost,
+      spaceManager,
+      roomManager,
       checkpointManager,
       modelRegistry,
       engine,
@@ -961,6 +984,9 @@ export function createGatewayRuntime(
     marketplaceManager: runtime.marketplaceManager,
     agentRegistry: runtime.agentRegistry,
     tokenVault: runtime.tokenVault,
+    appBridgeHost: runtime.appBridgeHost,
+    spaceManager: runtime.spaceManager,
+    roomManager: runtime.roomManager,
   });
 }
 

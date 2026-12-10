@@ -2180,6 +2180,30 @@ describe("CLI & Headless JSON-RPC", () => {
         headers: { Authorization: "Bearer cli-secret-token" },
       });
       expect(allowed.status).toBe(200);
+
+      const listSpaces = await fetch(`${info.url}/api/spaces`, {
+        headers: { Authorization: "Bearer cli-secret-token" },
+      });
+      expect(listSpaces.status).toBe(200);
+
+      const createSpace = await fetch(`${info.url}/api/spaces`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer cli-secret-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          spaceId: "cli-space-1",
+          name: "CLI Wired Space",
+          ownerId: "alice",
+        }),
+      });
+      expect(createSpace.status).toBe(201);
+
+      const getSpace = await fetch(`${info.url}/api/spaces/cli-space-1`, {
+        headers: { Authorization: "Bearer cli-secret-token" },
+      });
+      expect(getSpace.status).toBe(200);
     } finally {
       await gateway.stop();
       await runtime.cleanup();
