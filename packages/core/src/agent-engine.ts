@@ -281,6 +281,30 @@ function buildAiToolSet(
   return toolSet;
 }
 
+function syncActivatedTools(
+  current: ToolSet | undefined,
+  registry: ToolRegistryLike | undefined,
+  sessionId: SessionId,
+): ToolSet | undefined {
+  if (!registry) {
+    return current;
+  }
+  const activeTools = registry.list({ includeDeferred: false, sessionId });
+  if (activeTools.length === 0) {
+    return current;
+  }
+  const target: ToolSet = current ?? {};
+  for (const t of activeTools) {
+    if (!Object.prototype.hasOwnProperty.call(target, t.name)) {
+      target[t.name] = tool({
+        description: t.description,
+        inputSchema: t.inputSchema as FlexibleSchema<unknown>,
+      });
+    }
+  }
+  return target;
+}
+
 function createInlineFallbackExecutor(options: {
   registry?: ToolRegistryLike;
   sessionId: SessionId;
@@ -319,6 +343,37 @@ function createInlineFallbackExecutor(options: {
         const registered = options.registry?.get(call.toolName);
         if (!registered) {
           const err = `Unknown tool "${call.toolName}"`;
+          const durationMs = Date.now() - startedAt;
+          options.eventBus?.emit({
+            type: "tool.call_completed",
+            sessionId: options.sessionId,
+            turnId: options.turnId,
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            ok: false,
+            durationMs,
+            error: err,
+            timestamp: Date.now(),
+          });
+          results.push({
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            ok: false,
+            error: err,
+            aborted: false,
+            durationMs,
+          });
+          continue;
+        }
+
+        if (
+          options.permissionCeiling === "deny" ||
+          registered.permission === "deny"
+        ) {
+          const err =
+            options.permissionCeiling === "deny"
+              ? `Permission denied for tool "${call.toolName}": session permission ceiling is "deny"`
+              : `Permission denied for tool "${call.toolName}": tool permission is "deny"`;
           const durationMs = Date.now() - startedAt;
           options.eventBus?.emit({
             type: "tool.call_completed",
@@ -630,8 +685,9 @@ export class AgentEngine {
     messages.push(userMessage);
     headEntryId = this.persistMessage(sessionId, tree, headEntryId, userMessage);
 
-    // Build static tool definitions once per turn for KV-cache prefix stability
-    const aiTools = buildAiToolSet(this.toolRegistry, sessionId);
+    // Build static tool definitions once per turn for KV-cache prefix stability,
+    // incrementally appending newly activated deferred tools on subsequent steps.
+    let aiTools = buildAiToolSet(this.toolRegistry, sessionId);
 
     const totalUsage: TokenUsage = {
       inputTokens: 0,
@@ -681,6 +737,8 @@ export class AgentEngine {
             }
           }
         }
+
+        aiTools = syncActivatedTools(aiTools, this.toolRegistry, sessionId);
 
         const stepOutcome = await this.runStepWithFallback({
           sessionId,

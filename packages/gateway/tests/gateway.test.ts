@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { EventBus, LaneScheduler, type HarnessEvent } from "@harness/core";
+import { MockLanguageModelV3 } from "ai/test";
+import { z } from "zod";
+import {
+  AgentEngine,
+  EventBus,
+  LaneScheduler,
+  type HarnessEvent,
+} from "@harness/core";
 import { SqliteStore } from "@harness/storage";
+import { ToolRegistry, defineTool } from "@harness/tools";
 import {
   CronScheduler,
   DEFAULT_GATEWAY_HOST,
@@ -732,5 +740,184 @@ describe("CronScheduler", () => {
 
     await Bun.sleep(70);
     expect(calls).toBe(countAfterStop);
+  });
+});
+
+describe("GatewayServer.dispatchTurn steer and collect modes", () => {
+  const servers: GatewayServer[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      await servers.pop()?.stop();
+    }
+  });
+
+  test("enqueues active-turn steer input without invoking a nested AgentEngine.runTurn", async () => {
+    const laneScheduler = new LaneScheduler();
+    const eventBus = new EventBus();
+    const registry = new ToolRegistry();
+
+    let releaseTool!: () => void;
+    const toolStarted = new Promise<void>((resolve) => {
+      registry.register(
+        defineTool({
+          name: "slow_check",
+          description: "Pauses until released",
+          inputSchema: z.object({}),
+          permission: "allow",
+          execute: async () => {
+            resolve();
+            await new Promise<void>((r) => {
+              releaseTool = r;
+            });
+            return "tool-done";
+          },
+        }),
+      );
+    });
+
+    const seenPromptsPerStep: unknown[] = [];
+    let step = 0;
+
+    const model = new MockLanguageModelV3({
+      doStream: async (options) => {
+        step += 1;
+        seenPromptsPerStep.push(options.prompt);
+        const makeStream = (chunks: Array<Record<string, unknown>>) =>
+          new ReadableStream({
+            start(controller) {
+              for (const chunk of chunks) {
+                controller.enqueue(chunk);
+              }
+              controller.close();
+            },
+          });
+        const usage = {
+          inputTokens: { total: 5, noCache: 5, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 5, text: 5, reasoning: 0 },
+        };
+
+        if (step === 1) {
+          return {
+            stream: makeStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-slow",
+                toolName: "slow_check",
+                input: "{}",
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage,
+              },
+            ]),
+          };
+        }
+
+        return {
+          stream: makeStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "steered-complete" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage,
+            },
+          ]),
+        };
+      },
+    });
+
+    const agentEngine = new AgentEngine({
+      model,
+      eventBus,
+      laneScheduler,
+      toolRegistry: registry,
+    });
+
+    let runTurnCalls = 0;
+    const origRunTurn = agentEngine.runTurn.bind(agentEngine);
+    agentEngine.runTurn = ((...args: Parameters<AgentEngine["runTurn"]>) => {
+      runTurnCalls += 1;
+      return origRunTurn(...args);
+    }) as AgentEngine["runTurn"];
+
+    const gateway = new GatewayServer({
+      port: 0,
+      eventBus,
+      laneScheduler,
+      agentEngine,
+    });
+    servers.push(gateway);
+
+    const turnPromise = gateway.dispatchTurn({
+      sessionId: "sess-steer-gw",
+      input: "initial request",
+      mode: "followUp",
+    });
+
+    await toolStarted;
+    expect(laneScheduler.isActive("sess-steer-gw")).toBe(true);
+
+    const steerPromise = gateway.dispatchTurn({
+      sessionId: "sess-steer-gw",
+      input: "pivot to plan B",
+      mode: "steer",
+    });
+
+    releaseTool();
+
+    const [turnResult, steerResult] = await Promise.all([
+      turnPromise,
+      steerPromise,
+    ]);
+
+    expect(runTurnCalls).toBe(1);
+    expect(steerResult).toBe("pivot to plan B");
+    expect((turnResult as { text: string }).text).toBe("steered-complete");
+    expect(seenPromptsPerStep).toHaveLength(2);
+    expect(JSON.stringify(seenPromptsPerStep[1])).toContain("pivot to plan B");
+  });
+
+  test("coalesces rapid mode='collect' payloads into a single joined turn input", async () => {
+    const laneScheduler = new LaneScheduler({ debounceMs: 25 });
+    const receivedInputs: string[] = [];
+
+    const gateway = new GatewayServer({
+      port: 0,
+      laneScheduler,
+      onTurn: async (req) => {
+        receivedInputs.push(req.input);
+        return { combined: req.input };
+      },
+    });
+    servers.push(gateway);
+
+    const results = await Promise.all([
+      gateway.dispatchTurn({
+        sessionId: "sess-collect-gw",
+        input: "chunk one",
+        mode: "collect",
+      }),
+      gateway.dispatchTurn({
+        sessionId: "sess-collect-gw",
+        input: "chunk two",
+        mode: "collect",
+      }),
+      gateway.dispatchTurn({
+        sessionId: "sess-collect-gw",
+        input: "chunk three",
+        mode: "collect",
+      }),
+    ]);
+
+    expect(receivedInputs).toEqual(["chunk one\nchunk two\nchunk three"]);
+    for (const res of results) {
+      expect(res).toEqual({ combined: "chunk one\nchunk two\nchunk three" });
+    }
   });
 });

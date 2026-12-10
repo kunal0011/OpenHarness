@@ -410,6 +410,23 @@ export class StreamingToolExecutor {
       return;
     }
 
+    if (this.permissionCeiling === "deny" || entry.tool.permission === "deny") {
+      const error =
+        this.permissionCeiling === "deny"
+          ? `Permission denied for tool "${entry.toolName}": session permission ceiling is "deny"`
+          : `Permission denied for tool "${entry.toolName}": tool permission is "deny"`;
+      entry.result = {
+        toolCallId: entry.toolCallId,
+        toolName: entry.toolName,
+        ok: false,
+        aborted: false,
+        error,
+        durationMs: 0,
+      };
+      this.emitCompleted(entry, entry.result);
+      return;
+    }
+
     this.emitEvent({
       type: "tool.call_started",
       sessionId: this.sessionId,

@@ -487,11 +487,27 @@ export class GatewayServer implements GatewayHandle {
 
     this.ensureSessionRecord(request.sessionId, channel, request.workspaceDir);
 
+    if (mode === "steer" && this.laneScheduler.isActive(request.sessionId)) {
+      return this.laneScheduler.enqueue(
+        request.sessionId,
+        () => request.input,
+        "steer",
+        { payload: request.input },
+      );
+    }
+
     return this.laneScheduler.enqueue(
       request.sessionId,
-      async () => {
+      async (ctx) => {
+        const effectiveInput =
+          mode === "collect" && ctx.payloads.length > 0
+            ? ctx.payloads
+                .map((p) => (typeof p === "string" ? p : String(p)))
+                .join("\n")
+            : request.input;
+
         if (this.agentEngine) {
-          return this.agentEngine.runTurn(request.sessionId, request.input, {
+          return this.agentEngine.runTurn(request.sessionId, effectiveInput, {
             turnId: request.turnId,
             channel,
             workspaceDir: request.workspaceDir,
@@ -500,7 +516,12 @@ export class GatewayServer implements GatewayHandle {
           });
         }
         if (this.onTurn) {
-          return this.onTurn({ ...request, channel, mode });
+          return this.onTurn({
+            ...request,
+            input: effectiveInput,
+            channel,
+            mode,
+          });
         }
         return {
           sessionId: request.sessionId,

@@ -264,6 +264,10 @@ describe("SubagentOrchestrator", () => {
   test("(e) enforces non-escalating permission ceiling, maxDepth, maxConcurrentChildren, and shared step budget", async () => {
     const eventBus = new EventBus();
     const observedCeilings: string[] = [];
+    const completedToolEvents: Array<{ ok: boolean; error?: string }> = [];
+    eventBus.subscribe("tool.call_completed", (e) => {
+      completedToolEvents.push({ ok: e.ok, error: e.error });
+    });
     const registry = new ToolRegistry();
     const permissionEngine = new PermissionEngine({
       rules: [{ tool: "dangerous_exec", decision: "allow" }],
@@ -351,7 +355,11 @@ describe("SubagentOrchestrator", () => {
     });
 
     expect(clampedResult.permissionCeiling).toBe("deny");
-    expect(observedCeilings).toEqual(["deny"]);
+    // Clamped "deny" ceiling must block tool execution fail-closed
+    expect(observedCeilings).toEqual([]);
+    expect(completedToolEvents).toHaveLength(1);
+    expect(completedToolEvents[0]!.ok).toBe(false);
+    expect(completedToolEvents[0]!.error).toContain("Permission denied");
     // Also verify orchestrator's permission evaluation helper never escalates
     expect(
       orchestrator.evaluateToolPermission(

@@ -485,6 +485,106 @@ describe("StreamingToolExecutor", () => {
     expect(results[2]!.ok).toBe(true);
     expect(results[2]!.output).toBe("hello");
   });
+
+  test("enforces permissionCeiling='deny' and tool.permission='deny' fail-closed without aborting unrelated siblings", async () => {
+    const executed: string[] = [];
+    const allowedTool = defineTool({
+      name: "allowed_read",
+      description: "Allowed read tool",
+      inputSchema: z.object({ label: z.string() }),
+      isConcurrencySafe: true,
+      isReadOnly: true,
+      permission: "allow",
+      execute: async ({ label }) => {
+        executed.push(`allowed:${label}`);
+        return `ok:${label}`;
+      },
+    });
+
+    const deniedTool = defineTool({
+      name: "denied_write",
+      description: "Explicitly denied tool",
+      inputSchema: z.object({ label: z.string() }),
+      isConcurrencySafe: true,
+      permission: "deny",
+      execute: async ({ label }) => {
+        executed.push(`denied:${label}`);
+        return `should-not-run:${label}`;
+      },
+    });
+
+    // 1. Session permissionCeiling === "deny" blocks even permission="allow" tools
+    const ceilingBus = new EventBus();
+    const ceilingCompleted: HarnessEvent[] = [];
+    ceilingBus.subscribe("tool.call_completed", (e) => {
+      ceilingCompleted.push(e);
+    });
+
+    const denyAllExecutor = new StreamingToolExecutor({
+      sessionId: "sess-deny-ceiling",
+      turnId: "turn-1",
+      workspaceDir: "/tmp/ws",
+      permissionCeiling: "deny",
+      eventBus: ceilingBus,
+    });
+
+    denyAllExecutor.push({
+      toolCallId: "c1",
+      toolName: "allowed_read",
+      tool: allowedTool,
+      args: { label: "a" },
+    });
+
+    const ceilingResults = await denyAllExecutor.flushOrderedResults();
+    expect(executed).toEqual([]);
+    expect(denyAllExecutor.siblingAbortController.signal.aborted).toBe(false);
+    expect(ceilingResults[0]!.ok).toBe(false);
+    expect(ceilingResults[0]!.aborted).toBe(false);
+    expect(ceilingResults[0]!.error).toContain("Permission denied");
+    expect(ceilingCompleted).toHaveLength(1);
+    expect(
+      ceilingCompleted[0]!.type === "tool.call_completed" &&
+        ceilingCompleted[0]!.ok === false &&
+        ceilingCompleted[0]!.error?.includes("Permission denied"),
+    ).toBe(true);
+
+    // 2. tool.permission === "deny" blocks that tool without aborting siblings
+    const toolBus = new EventBus();
+    const toolCompleted: HarnessEvent[] = [];
+    toolBus.subscribe("tool.call_completed", (e) => {
+      toolCompleted.push(e);
+    });
+
+    const mixedExecutor = new StreamingToolExecutor({
+      sessionId: "sess-deny-tool",
+      turnId: "turn-2",
+      workspaceDir: "/tmp/ws",
+      permissionCeiling: "allow",
+      eventBus: toolBus,
+    });
+
+    mixedExecutor.push({
+      toolCallId: "m1",
+      toolName: "denied_write",
+      tool: deniedTool,
+      args: { label: "blocked" },
+    });
+    mixedExecutor.push({
+      toolCallId: "m2",
+      toolName: "allowed_read",
+      tool: allowedTool,
+      args: { label: "sibling" },
+    });
+
+    const mixedResults = await mixedExecutor.flushOrderedResults();
+    expect(executed).toEqual(["allowed:sibling"]);
+    expect(mixedExecutor.siblingAbortController.signal.aborted).toBe(false);
+    expect(mixedResults[0]!.ok).toBe(false);
+    expect(mixedResults[0]!.error).toContain("Permission denied");
+    expect(mixedResults[1]!.ok).toBe(true);
+    expect(mixedResults[1]!.output).toBe("ok:sibling");
+    expect(toolCompleted).toHaveLength(2);
+  });
 });
 
 describe("FileTime locks & StaleFileError", () => {

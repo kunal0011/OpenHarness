@@ -644,4 +644,230 @@ describe("AgentEngine", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("enforces permissionCeiling='deny' and tool.permission='deny' in AgentEngine (inline fallback & StreamingToolExecutor)", async () => {
+    let executedCount = 0;
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "read_secret",
+        description: "Reads data",
+        inputSchema: z.object({ path: z.string() }),
+        isConcurrencySafe: true,
+        permission: "allow",
+        execute: async () => {
+          executedCount += 1;
+          return "secret-data";
+        },
+      }),
+    );
+    registry.register(
+      defineTool({
+        name: "blocked_tool",
+        description: "Denied by tool metadata",
+        inputSchema: z.object({}),
+        permission: "deny",
+        execute: async () => {
+          executedCount += 1;
+          return "should-not-run";
+        },
+      }),
+    );
+
+    const runScenario = async (useStreamingExecutor: boolean, ceiling: "deny" | "allow", toolName: string) => {
+      let step = 0;
+      const eventBus = new EventBus();
+      const completed: HarnessEvent[] = [];
+      eventBus.subscribe("tool.call_completed", (e) => {
+        completed.push(e);
+      });
+
+      const model = new MockLanguageModelV3({
+        doStream: async () => {
+          step += 1;
+          if (step === 1) {
+            return {
+              stream: makeTextStream([
+                { type: "stream-start", warnings: [] },
+                {
+                  type: "tool-call",
+                  toolCallId: "tc-deny-1",
+                  toolName,
+                  input: toolName === "read_secret" ? JSON.stringify({ path: "a.txt" }) : "{}",
+                },
+                {
+                  type: "finish",
+                  finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                  usage: usageV3(),
+                },
+              ]),
+            };
+          }
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              { type: "text-start", id: "t1" },
+              { type: "text-delta", id: "t1", delta: "handled-denial" },
+              { type: "text-end", id: "t1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        },
+      });
+
+      const engine = new AgentEngine({
+        model,
+        eventBus,
+        toolRegistry: registry,
+        createToolExecutor: useStreamingExecutor
+          ? (opts) =>
+              new StreamingToolExecutor({
+                ...opts,
+                registry,
+              })
+          : undefined,
+      });
+
+      const result = await engine.runTurn("sess-deny", "Try tool", {
+        permissionCeiling: ceiling,
+      });
+
+      expect(result.text).toBe("handled-denial");
+      expect(executedCount).toBe(0);
+      expect(completed).toHaveLength(1);
+      const ev = completed[0]!;
+      expect(ev.type).toBe("tool.call_completed");
+      if (ev.type === "tool.call_completed") {
+        expect(ev.ok).toBe(false);
+        expect(ev.error).toContain("Permission denied");
+      }
+      const toolMsg = result.messages.find((m) => m.role === "tool");
+      expect(toolMsg).toBeDefined();
+      expect(JSON.stringify(toolMsg)).toContain("Permission denied");
+    };
+
+    await runScenario(false, "deny", "read_secret");
+    await runScenario(true, "deny", "read_secret");
+    await runScenario(false, "allow", "blocked_tool");
+    await runScenario(true, "allow", "blocked_tool");
+  });
+
+  test("incrementally appends deferred tools activated via ToolSearch so they are callable on step N+1 of the same turn", async () => {
+    const registry = new ToolRegistry();
+    const toolSearch = defineTool({
+      name: "ToolSearch",
+      description: "Search and activate deferred tools",
+      inputSchema: z.object({ query: z.string() }),
+      isConcurrencySafe: true,
+      isReadOnly: true,
+      permission: "allow",
+      execute: async ({ query }, ctx) => {
+        const matches = registry.search(query).map((t) => t.name);
+        const activated = registry.activate(matches, ctx.sessionId);
+        return { activated };
+      },
+    });
+    const deferredWeather = defineTool({
+      name: "mcp_weather",
+      description: "Get weather from MCP",
+      inputSchema: z.object({ city: z.string() }),
+      isConcurrencySafe: true,
+      isReadOnly: true,
+      permission: "allow",
+      deferred: true,
+      execute: async ({ city }) => ({ city, forecast: "sunny 22C" }),
+    });
+
+    registry.register(toolSearch);
+    registry.register(deferredWeather);
+
+    const seenToolNamesPerStep: string[][] = [];
+    let step = 0;
+
+    const model = new MockLanguageModelV3({
+      doStream: async (options) => {
+        step += 1;
+        seenToolNamesPerStep.push((options.tools ?? []).map((t) => t.name));
+
+        if (step === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-search",
+                toolName: "ToolSearch",
+                input: JSON.stringify({ query: "weather" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+
+        if (step === 2) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-weather",
+                toolName: "mcp_weather",
+                input: JSON.stringify({ city: "Tokyo" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "Tokyo is sunny 22C." },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model,
+      toolRegistry: registry,
+      createToolExecutor: (opts) =>
+        new StreamingToolExecutor({
+          ...opts,
+          registry,
+        }),
+    });
+
+    const result = await engine.runTurn("sess-deferred", "Weather in Tokyo?");
+
+    expect(result.steps).toBe(3);
+    expect(result.text).toBe("Tokyo is sunny 22C.");
+    // Step 1 only has non-deferred ToolSearch
+    expect(seenToolNamesPerStep[0]).toEqual(["ToolSearch"]);
+    // Step 2 preserves ToolSearch prefix and appends newly activated mcp_weather
+    expect(seenToolNamesPerStep[1]).toEqual(["ToolSearch", "mcp_weather"]);
+    expect(seenToolNamesPerStep[2]).toEqual(["ToolSearch", "mcp_weather"]);
+    // Tool result for mcp_weather is present in turn transcript
+    const toolMessages = result.messages.filter((m) => m.role === "tool");
+    expect(JSON.stringify(toolMessages)).toContain("sunny 22C");
+  });
 });
