@@ -37,6 +37,7 @@ export interface BuiltinToolsDeps {
   fetchFn?: typeof fetch;
   bashRunner?: BashCommandRunner;
   bashTimeoutMs?: number;
+  bashBaseEnv?: Record<string, string>;
   codeRunnerTimeoutMs?: number;
   codeRunnerAllowedTools?: readonly string[];
   canInvokeToolInCode?: CodeRunnerOptions["canInvokeTool"];
@@ -58,6 +59,7 @@ export function createBuiltinTools(deps: BuiltinToolsDeps = {}): AnyTool[] {
     createBashTool({
       defaultTimeoutMs: deps.bashTimeoutMs,
       runner: deps.bashRunner,
+      baseEnv: deps.bashBaseEnv,
     }),
     createGlobTool(),
     createGrepTool(),

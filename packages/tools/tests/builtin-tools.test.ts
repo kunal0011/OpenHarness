@@ -635,6 +635,147 @@ describe("Core Builtin Tools", () => {
       expect(timedOut.ok).toBe(false);
       expect(timedOut.timedOut).toBe(true);
     });
+
+    test("fails closed on ask-permission tools when permissionCeiling='ask' without approval handler", async () => {
+      const tools = createBuiltinTools({ registry, fileTime, resultOffloader });
+      registry.registerAll(tools);
+      const executeCode = registry.get("execute_code")!;
+
+      const res = (await executeCode.execute(
+        {
+          code: `
+            const g = await tools.glob({ pattern: "*" });
+            let writeErr = "";
+            try {
+              await tools.write({ path: "blocked.txt", content: "x" });
+            } catch (err) {
+              writeErr = err.message;
+            }
+            return { globCount: g.count, writeErr };
+          `,
+        },
+        makeContext(workspaceDir, { permissionCeiling: "ask" }),
+      )) as {
+        ok: boolean;
+        returnValue: { globCount: number; writeErr: string };
+      };
+
+      expect(res.ok).toBe(true);
+      expect(res.returnValue.globCount).toBe(0);
+      expect(res.returnValue.writeErr).toMatch(/requires permission/i);
+    });
+
+    test("supports import.meta and dynamic import(), ACKs fast __return__, and aborts dangling RPC calls on child exit", async () => {
+      let rpcAborted = false;
+      let rpcStarted!: () => void;
+      const rpcStartedPromise = new Promise<void>((r) => {
+        rpcStarted = r;
+      });
+
+      const slowTool = defineTool({
+        name: "slow_probe",
+        description: "Waits for abortSignal",
+        inputSchema: z.object({}),
+        isReadOnly: true,
+        isConcurrencySafe: true,
+        permission: "allow",
+        async execute(_input, ctx) {
+          rpcStarted();
+          await new Promise<void>((resolve) => {
+            if (ctx.abortSignal.aborted) {
+              rpcAborted = true;
+              resolve();
+              return;
+            }
+            ctx.abortSignal.addEventListener(
+              "abort",
+              () => {
+                rpcAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return { aborted: true };
+        },
+      });
+
+      const tools = createBuiltinTools({ registry, fileTime, resultOffloader });
+      registry.registerAll([...tools, slowTool]);
+      const executeCode = registry.get("execute_code")!;
+
+      // Leading import.meta expression and dynamic import() must not be hoisted as static imports
+      const metaRes = (await executeCode.execute(
+        {
+          code: `
+            import.meta.url;
+            const pathMod = await import("node:path");
+            return {
+              hasUrl: typeof import.meta.url === "string",
+              joined: pathMod.join("a", "b"),
+            };
+          `,
+        },
+        makeContext(workspaceDir),
+      )) as {
+        ok: boolean;
+        returnValue: { hasUrl: boolean; joined: string };
+      };
+      expect(metaRes.ok).toBe(true);
+      expect(metaRes.returnValue).toEqual({ hasUrl: true, joined: "a/b" });
+
+      // Fire-and-forget slow RPC call followed by immediate child return aborts the parent-side RPC call
+      const earlyExitRes = (await executeCode.execute(
+        {
+          code: `
+            void tools.slow_probe({});
+            await new Promise((r) => setTimeout(r, 40));
+            return { fastReturn: true };
+          `,
+        },
+        makeContext(workspaceDir),
+      )) as { ok: boolean; returnValue: { fastReturn: boolean } };
+
+      await rpcStartedPromise;
+      expect(earlyExitRes.ok).toBe(true);
+      expect(earlyExitRes.returnValue).toEqual({ fastReturn: true });
+      expect(rpcAborted).toBe(true);
+    });
+
+    test("bash strips non-allowlisted host process.env secrets while honoring baseEnv and input.env", async () => {
+      const secretKey = "HARNESS_TEST_SECRET_TOKEN";
+      const prev = process.env[secretKey];
+      process.env[secretKey] = "top-secret-host-value";
+
+      try {
+        const tools = createBuiltinTools({
+          registry,
+          fileTime,
+          resultOffloader,
+          bashBaseEnv: { HARNESS_BASE_FLAG: "base-ok" },
+        });
+        registry.registerAll(tools);
+        const bashTool = registry.get("bash")!;
+
+        const res = (await bashTool.execute(
+          {
+            command:
+              'printf "%s|%s|%s" "${HARNESS_TEST_SECRET_TOKEN:-MISSING}" "${HARNESS_BASE_FLAG:-MISSING}" "${CUSTOM_VAR:-MISSING}"',
+            env: { CUSTOM_VAR: "input-ok" },
+          },
+          makeContext(workspaceDir),
+        )) as { exitCode: number; stdout: string };
+
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toBe("MISSING|base-ok|input-ok");
+      } finally {
+        if (prev === undefined) {
+          delete process.env[secretKey];
+        } else {
+          process.env[secretKey] = prev;
+        }
+      }
+    });
   });
 
   describe("edge cases & StreamingToolExecutor integration", () => {

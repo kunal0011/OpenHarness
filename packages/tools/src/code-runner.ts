@@ -72,6 +72,7 @@ function splitLeadingImports(code: string): { imports: string; body: string } {
   const importLines: string[] = [];
   let idx = 0;
   let inMultilineImport = false;
+  let foundImport = false;
 
   while (idx < lines.length) {
     const line = lines[idx]!;
@@ -92,12 +93,13 @@ function splitLeadingImports(code: string): { imports: string; body: string } {
       continue;
     }
 
-    if (/^import\b/.test(trimmed)) {
+    if (/^import(?:\s+|[*{"'])/.test(trimmed)) {
+      foundImport = true;
       importLines.push(line);
       if (
         !trimmed.includes(";") &&
         !/from\s+["'][^"']+["']/.test(trimmed) &&
-        !/^import\s+["'][^"']+["']/.test(trimmed)
+        !/^import\s*["'][^"']+["']/.test(trimmed)
       ) {
         inMultilineImport = true;
       }
@@ -106,6 +108,10 @@ function splitLeadingImports(code: string): { imports: string; body: string } {
     }
 
     break;
+  }
+
+  if (!foundImport) {
+    return { imports: "", body: code };
   }
 
   return {
@@ -131,6 +137,7 @@ const pending = new Map<string | number, PendingEntry>();
 let nextId = 1;
 let buffer = "";
 let closed = false;
+let shuttingDown = false;
 
 const socket = createConnection(socketPath);
 const ready = new Promise<void>((resolve, reject) => {
@@ -168,8 +175,10 @@ socket.on("data", (chunk: string) => {
 
 socket.on("close", () => {
   closed = true;
-  for (const [, entry] of pending) {
-    entry.reject(new Error("RPC socket closed"));
+  if (!shuttingDown) {
+    for (const [, entry] of pending) {
+      entry.reject(new Error("RPC socket closed"));
+    }
   }
   pending.clear();
 });
@@ -228,9 +237,20 @@ export async function __sendReturn(
   const line =
     JSON.stringify({ type: "__return__", ok, value: safeValue, error }) + "\\n";
   await new Promise<void>((resolve) => {
-    socket.write(line, () => {
+    let settled = false;
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      shuttingDown = true;
+      clearTimeout(timer);
+      pending.delete("__return__");
       socket.end(() => resolve());
-    });
+    };
+    const timer = setTimeout(finish, 1_000);
+    pending.set("__return__", { resolve: finish, reject: finish });
+    socket.write(line);
   });
 }
 `;
@@ -329,6 +349,7 @@ export async function runCodeInChildProcess(
   const toolCalls: CodeRunToolCallRecord[] = [];
   const socketBuffers = new WeakMap<object, string>();
   const activeSockets = new Set<{ write(data: string): number }>();
+  const inFlightRpcCalls = new Set<Promise<void>>();
 
   let scriptReturn: RpcReturnMessage | undefined;
   let timedOut = false;
@@ -397,6 +418,15 @@ export async function runCodeInChildProcess(
       if (tool.permission === "deny") {
         throw new Error(`Tool "${toolName}" is forbidden by policy`);
       }
+      if (
+        tool.permission !== "allow" &&
+        context.permissionCeiling !== "allow" &&
+        !options.canInvokeTool
+      ) {
+        throw new Error(
+          `Tool "${toolName}" requires permission "${tool.permission}" under ceiling "${context.permissionCeiling}" without an approval handler`,
+        );
+      }
 
       const parsed = tool.inputSchema.safeParse(req.args ?? {});
       if (!parsed.success) {
@@ -460,8 +490,16 @@ export async function runCodeInChildProcess(
               const msg = JSON.parse(line) as IncomingUdsMessage;
               if (isReturnMessage(msg)) {
                 scriptReturn = msg;
+                try {
+                  socket.write(`${JSON.stringify({ id: "__return__", ok: true })}\n`);
+                } catch {
+                  // Socket already closed
+                }
               } else {
-                void handleRpcCall(socket, msg);
+                const rpcPromise = handleRpcCall(socket, msg).finally(() => {
+                  inFlightRpcCalls.delete(rpcPromise);
+                });
+                inFlightRpcCalls.add(rpcPromise);
               }
             } catch {
               // Ignore malformed line
@@ -552,8 +590,14 @@ export async function runCodeInChildProcess(
     if (timer !== undefined) {
       clearTimeout(timer);
     }
+    if (!executionAbort.signal.aborted) {
+      executionAbort.abort(new Error("Child process exited"));
+    }
     context.abortSignal.removeEventListener("abort", onParentAbort);
     server.stop(true);
+    if (inFlightRpcCalls.size > 0) {
+      await Promise.allSettled(inFlightRpcCalls);
+    }
     await rm(socketPath, { force: true }).catch(() => {});
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }

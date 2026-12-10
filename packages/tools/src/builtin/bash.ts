@@ -6,6 +6,40 @@ import { defineTool } from "../tool";
 const DEFAULT_BASH_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 262_144;
 
+const ALLOWED_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TERM",
+  "LANG",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TZ",
+  "PWD",
+  "COLORTERM",
+]);
+
+function buildSanitizedBashEnv(
+  baseEnv?: Record<string, string>,
+  inputEnv?: Record<string, string>,
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (ALLOWED_ENV_KEYS.has(key) || key.startsWith("LC_")) {
+      sanitized[key] = value;
+    }
+  }
+  return {
+    ...sanitized,
+    ...baseEnv,
+    ...inputEnv,
+  };
+}
+
 export const bashInputSchema = z.object({
   command: z.string().min(1),
   cwd: z.string().optional(),
@@ -34,6 +68,7 @@ export interface CreateBashToolOptions {
   defaultTimeoutMs?: number;
   maxOutputBytes?: number;
   runner?: BashCommandRunner;
+  baseEnv?: Record<string, string>;
 }
 
 export function createBashTool(options?: CreateBashToolOptions) {
@@ -83,10 +118,7 @@ export function createBashTool(options?: CreateBashToolOptions) {
         cwd,
         stdout: "pipe",
         stderr: "pipe",
-        env: {
-          ...process.env,
-          ...input.env,
-        },
+        env: buildSanitizedBashEnv(options?.baseEnv, input.env),
       });
 
       const onAbort = () => {
