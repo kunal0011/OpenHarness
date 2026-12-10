@@ -4,6 +4,10 @@ import {
   DaemonClient,
   type ConnectionState,
 } from "./lib/daemon-client";
+import {
+  fetchTauriDaemonConnection,
+  listenTauriDeepLinks,
+} from "./lib/tauri-bridge";
 import type {
   ApprovalMode,
   CanvasSurfaceItem,
@@ -63,6 +67,8 @@ export function App({
   }
 
   const [daemonUrl, setDaemonUrl] = useState(initialDaemonUrl);
+  const [daemonToken, setDaemonToken] = useState<string | undefined>(undefined);
+  const [tauriResolved, setTauriResolved] = useState<boolean>(false);
   const [connectionState, setConnectionState] =
     useState<ConnectionState>("disconnected");
   const [sessions, setSessions] = useState<DesktopSessionRecord[]>([
@@ -320,9 +326,9 @@ export function App({
   }, []);
 
   const connectAndHydrate = useCallback(
-    async (targetUrl: string, sessionId: string) => {
+    async (targetUrl: string, sessionId: string, token?: string) => {
       const client = clientRef.current!;
-      client.setTarget(targetUrl);
+      client.setTarget(targetUrl, token);
       try {
         await client.connect(sessionId);
         const [loadedSessions, loadedCheckpoints] = await Promise.all([
@@ -344,6 +350,51 @@ export function App({
   );
 
   useEffect(() => {
+    let active = true;
+    void fetchTauriDaemonConnection().then((conn) => {
+      if (!active) return;
+      if (conn) {
+        setDaemonUrl(conn.url);
+        setDaemonToken(conn.token);
+      }
+      setTauriResolved(true);
+    });
+
+    const unlistenDeepLinks = listenTauriDeepLinks((payload) => {
+      if (payload.intent === "install") {
+        const scope =
+          payload.scope === "user" ||
+          payload.scope === "project" ||
+          payload.scope === "local" ||
+          payload.scope === "managed"
+            ? payload.scope
+            : undefined;
+        const params = new URLSearchParams({
+          type: payload.kind,
+          id: payload.id,
+        });
+        if (payload.source) params.set("source", payload.source);
+        if (scope) params.set("scope", scope);
+        setInstallConfirm({
+          type: payload.kind,
+          id: payload.id,
+          ...(payload.source ? { source: payload.source } : {}),
+          ...(scope ? { scope } : {}),
+          rawUri: `harness://install?${params.toString()}`,
+        });
+      }
+    });
+
+    return () => {
+      active = false;
+      unlistenDeepLinks();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!tauriResolved) {
+      return;
+    }
     const client = clientRef.current!;
     const unsubEvent = client.onEvent(handleHarnessEvent);
     const unsubPerm = client.onPermissionRequest((req) =>
@@ -351,7 +402,7 @@ export function App({
     );
     const unsubConn = client.onConnectionChange(setConnectionState);
 
-    void connectAndHydrate(daemonUrl, activeSessionId);
+    void connectAndHydrate(daemonUrl, activeSessionId, daemonToken);
 
     return () => {
       unsubEvent();
@@ -359,7 +410,7 @@ export function App({
       unsubConn();
       client.disconnect();
     };
-  }, [connectAndHydrate, daemonUrl, activeSessionId, handleHarnessEvent]);
+  }, [connectAndHydrate, daemonUrl, daemonToken, tauriResolved, activeSessionId, handleHarnessEvent]);
 
   const inlineCanvases = useMemo(
     () => canvases.filter((c) => c.entrypoint === "inline"),

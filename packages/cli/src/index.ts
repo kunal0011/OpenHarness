@@ -83,6 +83,14 @@ import {
 const CLI_VERSION = "0.1.0";
 const DEFAULT_MODEL = "anthropic/claude-sonnet-4-5";
 
+export const DEFAULT_DESKTOP_CORS_ORIGINS: readonly string[] = [
+  "http://localhost:1420",
+  "http://127.0.0.1:1420",
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+];
+
 export type CliSandboxFlag = SandboxBackendName | "auto" | "off";
 
 const VALID_APPROVAL_MODES: ReadonlySet<ApprovalMode> = new Set([
@@ -170,6 +178,7 @@ export interface ParsedCliArgs {
   maxSteps?: number;
   host?: string;
   port?: number;
+  token?: string;
   mode?: ApprovalMode;
   sandbox?: CliSandboxFlag;
   scope?: PluginScope;
@@ -191,6 +200,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let maxSteps: number | undefined;
   let host: string | undefined;
   let port: number | undefined;
+  let daemonToken: string | undefined;
   let mode: ApprovalMode | undefined;
   let sandbox: CliSandboxFlag | undefined;
   let scope: PluginScope | undefined;
@@ -294,6 +304,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       port = parsedPort;
       continue;
     }
+    if (flagName === "--token") {
+      const val = takeValue();
+      if (!val) return { command, json, error: `Missing value for ${flagName}` };
+      daemonToken = val;
+      continue;
+    }
     if (flagName === "--mode") {
       const val = takeValue();
       if (!val) return { command, json, error: `Missing value for ${flagName}` };
@@ -382,6 +398,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     maxSteps,
     host,
     port,
+    ...(daemonToken !== undefined ? { token: daemonToken } : {}),
     mode,
     sandbox,
     ...(scope ? { scope } : {}),
@@ -419,6 +436,7 @@ export function formatHelpText(): string {
     "      --scope <scope>                Marketplace/plugin scope: user, project, local",
     "      --host <addr>                  Bind address for gateway/web (default: 127.0.0.1)",
     "      --port <n>                     Bind port for gateway/web (default: 18789)",
+    "      --token <secret>               Bearer token for gateway/web auth (or HARNESS_DAEMON_TOKEN)",
     "      --check                        Check for latest release without installing (upgrade)",
     "      --json                         Emit structured JSON output",
     "  -h, --help                         Show this help message",
@@ -917,11 +935,20 @@ export type CliRuntime = Awaited<ReturnType<typeof createRuntime>>;
 /** Constructs a GatewayServer wired with all runtime services including MarketplaceManager, AgentRegistry, and TokenVault. */
 export function createGatewayRuntime(
   runtime: CliRuntime,
-  options: { hostname?: string; port?: number } = {},
+  options: {
+    hostname?: string;
+    port?: number;
+    daemonToken?: string;
+    corsAllowedOrigins?: string[];
+  } = {},
 ): GatewayServer {
   return new GatewayServer({
     hostname: options.hostname ?? DEFAULT_GATEWAY_HOST,
     port: options.port ?? DEFAULT_GATEWAY_PORT,
+    daemonToken: options.daemonToken,
+    corsAllowedOrigins: options.corsAllowedOrigins ?? [
+      ...DEFAULT_DESKTOP_CORS_ORIGINS,
+    ],
     eventBus: runtime.eventBus,
     laneScheduler: runtime.laneScheduler,
     agentEngine: runtime.engine,
@@ -1387,9 +1414,15 @@ export async function runCli(
     }
 
     if (parsed.command === "web" || parsed.command === "gateway") {
+      const rawDaemonToken = parsed.token ?? process.env.HARNESS_DAEMON_TOKEN;
+      const daemonToken =
+        rawDaemonToken && rawDaemonToken.trim().length > 0
+          ? rawDaemonToken.trim()
+          : undefined;
       const gateway = createGatewayRuntime(runtime, {
         hostname: parsed.host ?? DEFAULT_GATEWAY_HOST,
         port: parsed.port ?? DEFAULT_GATEWAY_PORT,
+        daemonToken,
       });
       runtime.setInteractiveApprovalHandler(async (req) => {
         const requestId = req.toolCallId || crypto.randomUUID();

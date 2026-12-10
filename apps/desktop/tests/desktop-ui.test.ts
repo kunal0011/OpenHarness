@@ -9,6 +9,11 @@ import { AppBridgeHost, MarketplaceManager } from "@harness/extensibility";
 import { GatewayServer } from "@harness/gateway";
 import { CheckpointManager, JsonlTree, SqliteStore } from "@harness/storage";
 import { DaemonClient } from "../src/lib/daemon-client";
+import {
+  fetchTauriDaemonConnection,
+  listenTauriDeepLinks,
+  type TauriDeepLinkPayload,
+} from "../src/lib/tauri-bridge";
 import { Sidebar, groupSessionsByEnvironment } from "../src/components/Sidebar";
 import { DiffViewer, applyHunkResolutions } from "../src/components/DiffViewer";
 import {
@@ -572,5 +577,87 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(appHtml).toContain("Canvas");
     expect(appHtml).toContain("Terminal");
     expect(appHtml).toContain("Checkpoints");
+  });
+
+  test("DaemonClient authenticates with daemonToken on HTTP + SSE + WS and tauri-bridge reads IPC + deep links", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-desktop-auth-"));
+    tempDirs.push(dir);
+    const store = new SqliteStore(join(dir, "state.db"));
+    stores.push(store);
+
+    const gw = new GatewayServer({
+      hostname: "127.0.0.1",
+      port: 0,
+      store,
+      daemonToken: "desktop-boot-token-xyz",
+      corsAllowedOrigins: ["tauri://localhost"],
+    });
+    servers.push(gw);
+    const info = await gw.start();
+
+    const unauthClient = new DaemonClient({ baseUrl: info.url });
+    await expect(unauthClient.connect("sess-auth")).rejects.toThrow();
+
+    const authedClient = new DaemonClient({
+      baseUrl: info.url,
+      token: "desktop-boot-token-xyz",
+    });
+    await authedClient.connect("sess-auth");
+    expect(authedClient.getConnectionState()).toBe("connected");
+    const sessions = await authedClient.listSessions();
+    expect(Array.isArray(sessions)).toBe(true);
+    authedClient.disconnect();
+
+    const tauriConn = await fetchTauriDaemonConnection({
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd) => {
+          expect(cmd).toBe("get_daemon_connection");
+          return {
+            url: info.url,
+            ws_url: info.url.replace("http://", "ws://") + "/ws",
+            token: "desktop-boot-token-xyz",
+            managed: true,
+          };
+        },
+      },
+    });
+    expect(tauriConn?.token).toBe("desktop-boot-token-xyz");
+    expect(tauriConn?.managed).toBe(true);
+
+    const missingConn = await fetchTauriDaemonConnection({});
+    expect(missingConn).toBeNull();
+
+    const received: TauriDeepLinkPayload[] = [];
+    let emitMock: ((ev: { payload: TauriDeepLinkPayload }) => void) | undefined;
+    const unlisten = listenTauriDeepLinks(
+      (payload) => received.push(payload),
+      {
+        __TAURI__: {
+          event: {
+            listen: async (_event, handler) => {
+              emitMock = handler as (ev: { payload: TauriDeepLinkPayload }) => void;
+              return () => {};
+            },
+          },
+        },
+      },
+    );
+    await Bun.sleep(5);
+    emitMock?.({
+      payload: {
+        intent: "install",
+        kind: "plugin",
+        id: "demo@acme",
+        scope: "user",
+      },
+    });
+    unlisten();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toEqual({
+      intent: "install",
+      kind: "plugin",
+      id: "demo@acme",
+      scope: "user",
+    });
   });
 });

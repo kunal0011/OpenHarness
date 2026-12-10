@@ -1524,4 +1524,80 @@ describe("GatewayServer Spaces API", () => {
       store.close();
     }
   });
+
+  test("daemonToken enforces Bearer/query auth on HTTP (except /health and OPTIONS CORS preflight) and /ws", async () => {
+    const gateway = new GatewayServer({
+      port: 0,
+      daemonToken: "secret-boot-token-123",
+      corsAllowedOrigins: ["tauri://localhost", "http://localhost:1420"],
+    });
+    servers.push(gateway);
+    const gw = await gateway.start();
+
+    const healthRes = await fetch(`${gw.url}/health`);
+    expect(healthRes.status).toBe(200);
+
+    const preflightAllowed = await fetch(`${gw.url}/api/sessions`, {
+      method: "OPTIONS",
+      headers: { Origin: "tauri://localhost" },
+    });
+    expect(preflightAllowed.status).toBe(204);
+    expect(preflightAllowed.headers.get("access-control-allow-origin")).toBe(
+      "tauri://localhost",
+    );
+
+    const unauthSessions = await fetch(`${gw.url}/api/sessions`, {
+      headers: { Origin: "tauri://localhost" },
+    });
+    expect(unauthSessions.status).toBe(401);
+    expect(unauthSessions.headers.get("access-control-allow-origin")).toBe(
+      "tauri://localhost",
+    );
+
+    const wrongTokenSessions = await fetch(`${gw.url}/api/sessions`, {
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    expect(wrongTokenSessions.status).toBe(401);
+
+    const authedSessions = await fetch(`${gw.url}/api/sessions`, {
+      headers: { Authorization: "Bearer secret-boot-token-123" },
+    });
+    expect(authedSessions.status).toBe(200);
+
+    const wsBase = gw.url.replace("http://", "ws://");
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${wsBase}/ws`);
+        ws.onopen = () => {
+          ws.close();
+          resolve();
+        };
+        ws.onerror = () => reject(new Error("WS rejected"));
+      }),
+    ).rejects.toThrow();
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(
+        `${wsBase}/ws?token=${encodeURIComponent("secret-boot-token-123")}`,
+      );
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error("Timed out waiting for authenticated WS pong"));
+      }, 3000);
+      ws.onmessage = (ev) => {
+        const frame = JSON.parse(String(ev.data)) as { type?: string };
+        if (frame.type === "connected") {
+          ws.send(JSON.stringify({ type: "ping" }));
+        } else if (frame.type === "pong") {
+          clearTimeout(timer);
+          ws.close();
+          resolve();
+        }
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error("Authenticated WS connection failed"));
+      };
+    });
+  });
 });

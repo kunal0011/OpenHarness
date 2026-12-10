@@ -66,14 +66,25 @@ function normalizeBaseUrl(rawUrl: string): string {
   return trimmed.replace(/\/+$/, "");
 }
 
-function toWsUrl(baseUrl: string, sessionId?: string): string {
+export function toWsUrl(
+  baseUrl: string,
+  sessionId?: string,
+  token?: string,
+): string {
   const wsBase = baseUrl.startsWith("https://")
     ? `wss://${baseUrl.slice("https://".length)}`
     : baseUrl.startsWith("http://")
       ? `ws://${baseUrl.slice("http://".length)}`
       : baseUrl;
-  const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
-  return `${wsBase}/ws${query}`;
+  const params = new URLSearchParams();
+  if (sessionId) {
+    params.set("sessionId", sessionId);
+  }
+  if (token && token.trim().length > 0) {
+    params.set("token", token.trim());
+  }
+  const qs = params.toString();
+  return qs ? `${wsBase}/ws?${qs}` : `${wsBase}/ws`;
 }
 
 /**
@@ -165,7 +176,7 @@ export class DaemonClient {
     this.activeSessionId = sessionId;
     this.setState("connecting");
 
-    const wsUrl = toWsUrl(this.baseUrl, sessionId);
+    const wsUrl = toWsUrl(this.baseUrl, sessionId, this.token);
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;

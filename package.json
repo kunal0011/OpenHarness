@@ -12,7 +12,8 @@
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "bunx --bun tsc --noEmit"
+    "typecheck": "bunx --bun tsc --noEmit",
+    "build:binary": "bun packages/cli/scripts/build.ts"
   },
   "devDependencies": {
     "@harness/channels": "workspace:*",

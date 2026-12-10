@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { Hono } from "hono";
 import type { Server, ServerWebSocket } from "bun";
@@ -157,6 +158,8 @@ export interface GatewayServerOptions {
   authMiddleware?: AuthMiddleware;
   /** Enables Cloud Run defaults (`0.0.0.0` + `PORT ?? 8080`) and cloud hardening features. */
   cloudMode?: boolean;
+  /** Optional local daemon bearer token enforced on HTTP routes (except `/health` and `OPTIONS`) and `/ws` upgrades. */
+  daemonToken?: string;
   /** Strict CORS allowlist; `Access-Control-Allow-Origin` is emitted ONLY for matching origins. */
   corsAllowedOrigins?: string[];
   /** Per-client fixed-window HTTP rate limiter (excludes `/health`). */
@@ -402,6 +405,7 @@ export class GatewayServer implements GatewayHandle {
   private readonly spaceMgr?: SpaceManager;
   private readonly roomMgr?: RoomManager;
   private readonly authMiddlewareInstance?: AuthMiddleware;
+  private readonly daemonToken?: string;
   private readonly corsAllowedOrigins: Set<string>;
   private readonly rateLimitConfig?: RateLimitConfig;
   private readonly maxReplayEvents: number;
@@ -468,6 +472,11 @@ export class GatewayServer implements GatewayHandle {
     this.spaceMgr = options.spaceManager;
     this.roomMgr = options.roomManager;
     this.authMiddlewareInstance = options.authMiddleware;
+    const trimmedDaemonToken = options.daemonToken?.trim();
+    this.daemonToken =
+      trimmedDaemonToken && trimmedDaemonToken.length > 0
+        ? trimmedDaemonToken
+        : undefined;
     this.corsAllowedOrigins = new Set(options.corsAllowedOrigins ?? []);
     this.rateLimitConfig = options.rateLimit;
     this.maxReplayEvents =
@@ -590,6 +599,12 @@ export class GatewayServer implements GatewayHandle {
       fetch(req, server) {
         const url = new URL(req.url);
         if (url.pathname === "/ws") {
+          if (
+            self.daemonToken &&
+            !self.isValidDaemonToken(self.extractDaemonToken(req.headers, url))
+          ) {
+            return new Response("Unauthorized", { status: 401 });
+          }
           const sessionId = url.searchParams.get("sessionId") ?? undefined;
           const rawLastEventId = url.searchParams.get("lastEventId");
           const parsedLastEventId =
@@ -1109,6 +1124,34 @@ export class GatewayServer implements GatewayHandle {
     await adapter.start(this);
   }
 
+  private extractDaemonToken(headers: Headers, url: URL): string | null {
+    const auth = headers.get("authorization");
+    if (auth) {
+      const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+      if (match?.[1]) {
+        return match[1].trim();
+      }
+    }
+    const queryToken = url.searchParams.get("token");
+    if (queryToken && queryToken.trim().length > 0) {
+      return queryToken.trim();
+    }
+    return null;
+  }
+
+  private isValidDaemonToken(candidate: string | null): boolean {
+    if (!this.daemonToken || !candidate) {
+      return false;
+    }
+    const expectedDigest = createHash("sha256")
+      .update(this.daemonToken, "utf8")
+      .digest();
+    const candidateDigest = createHash("sha256")
+      .update(candidate, "utf8")
+      .digest();
+    return timingSafeEqual(expectedDigest, candidateDigest);
+  }
+
   private buildApp(): Hono {
     const app = new Hono();
 
@@ -1154,6 +1197,22 @@ export class GatewayServer implements GatewayHandle {
         } else {
           c.res.headers.delete("Access-Control-Allow-Origin");
         }
+      });
+    }
+
+    if (this.daemonToken) {
+      app.use("*", async (c, next) => {
+        if (c.req.method === "OPTIONS" || c.req.path === "/health") {
+          return next();
+        }
+        const candidate = this.extractDaemonToken(
+          c.req.raw.headers,
+          new URL(c.req.url),
+        );
+        if (!this.isValidDaemonToken(candidate)) {
+          return c.json({ ok: false, error: "Unauthorized" }, 401);
+        }
+        return next();
       });
     }
 

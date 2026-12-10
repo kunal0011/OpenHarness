@@ -30,7 +30,13 @@ import {
   ToolRegistry,
   defineTool,
 } from "../../tools/src/index";
-import { runCli } from "../../cli/src/index";
+import {
+  DEFAULT_DESKTOP_CORS_ORIGINS,
+  createGatewayRuntime,
+  createRuntime,
+  parseCliArgs,
+  runCli,
+} from "../../cli/src/index";
 import {
   App,
   JsonRpcServer,
@@ -2113,6 +2119,70 @@ describe("CLI & Headless JSON-RPC", () => {
       unsub();
       laneScheduler.dispose();
       store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("parseCliArgs accepts --token and createGatewayRuntime enables Desktop CORS & daemonToken auth", async () => {
+    const dir = createTempDir("harness-cli-token-");
+    const workspace = join(dir, "workspace");
+    const stateDir = join(dir, "state");
+    mkdirSync(workspace, { recursive: true });
+
+    const parsed = parseCliArgs([
+      "gateway",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "0",
+      "--workspace",
+      workspace,
+      "--state-dir",
+      stateDir,
+      "--token=cli-secret-token",
+    ]);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.command).toBe("gateway");
+    expect(parsed.token).toBe("cli-secret-token");
+
+    const runtime = await createRuntime(parsed, {
+      model: new MockLanguageModelV3({
+        doStream: async () => ({
+          stream: new ReadableStream({
+            start(c) {
+              c.close();
+            },
+          }),
+        }),
+      }),
+    });
+    const gateway = createGatewayRuntime(runtime, {
+      hostname: "127.0.0.1",
+      port: 0,
+      daemonToken: parsed.token,
+    });
+
+    try {
+      const info = await gateway.start();
+      const preflight = await fetch(`${info.url}/api/sessions`, {
+        method: "OPTIONS",
+        headers: { Origin: DEFAULT_DESKTOP_CORS_ORIGINS[2]! },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe(
+        DEFAULT_DESKTOP_CORS_ORIGINS[2]!,
+      );
+
+      const denied = await fetch(`${info.url}/api/sessions`);
+      expect(denied.status).toBe(401);
+
+      const allowed = await fetch(`${info.url}/api/sessions`, {
+        headers: { Authorization: "Bearer cli-secret-token" },
+      });
+      expect(allowed.status).toBe(200);
+    } finally {
+      await gateway.stop();
+      await runtime.cleanup();
       rmSync(dir, { recursive: true, force: true });
     }
   });

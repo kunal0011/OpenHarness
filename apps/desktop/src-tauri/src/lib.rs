@@ -125,6 +125,7 @@ pub fn run() {
                     Ok(cmd) => {
                         match cmd
                             .args([
+                                "gateway",
                                 "--host",
                                 &state.config.daemon_host,
                                 "--port",

@@ -75,10 +75,9 @@ jobs:
       - name: Compile standalone CLI binary
         run: |
           mkdir -p dist
-          bun build --compile --minify --sourcemap \
+          bun packages/cli/scripts/build.ts --minify --sourcemap \
             --target="${{ matrix.target }}" \
-            ./packages/cli/src/index.ts \
-            --outfile "dist/${{ matrix.outfile }}"
+            --outfile="dist/${{ matrix.outfile }}"
           ls -la dist
 
       - name: Import Apple Developer certificate
@@ -257,7 +256,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           bun run --cwd apps/desktop build
-          bunx --cwd apps/desktop tauri build --target "${{ matrix.rust_target }}"
+          bunx --cwd apps/desktop @tauri-apps/cli@2 build --target "${{ matrix.rust_target }}"
 
       - name: Sign, notarize, and staple macOS .app and .dmg bundles
         if: ${{ matrix.os == 'macos-latest' && secrets.APPLE_DEVELOPER_ID != '' }}
