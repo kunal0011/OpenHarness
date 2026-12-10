@@ -90,6 +90,9 @@ const DEFAULT_MODEL = "anthropic/claude-sonnet-4-5";
 export const DEFAULT_DESKTOP_CORS_ORIGINS: readonly string[] = [
   "http://localhost:1420",
   "http://127.0.0.1:1420",
+  "null",
+  "file://*",
+  "app://*",
   "tauri://localhost",
   "http://tauri.localhost",
   "https://tauri.localhost",
@@ -996,6 +999,8 @@ export function createGatewayRuntime(
     orchestrator: runtime.orchestrator,
     marketplaceManager: runtime.marketplaceManager,
     agentRegistry: runtime.agentRegistry,
+    skillLoader: runtime.skillLoader,
+    mcpManager: runtime.mcpManager,
     tokenVault: runtime.tokenVault,
     appBridgeHost: runtime.appBridgeHost,
     spaceManager: runtime.spaceManager,

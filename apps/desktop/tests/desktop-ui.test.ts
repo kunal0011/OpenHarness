@@ -10,10 +10,14 @@ import { GatewayServer } from "@harness/gateway";
 import { CheckpointManager, JsonlTree, SqliteStore } from "@harness/storage";
 import { DaemonClient } from "../src/lib/daemon-client";
 import {
-  fetchTauriDaemonConnection,
-  listenTauriDeepLinks,
-  type TauriDeepLinkPayload,
-} from "../src/lib/tauri-bridge";
+  fetchDesktopDaemonConnection,
+  listenDesktopDeepLinks,
+  listenDesktopMenuCommands,
+} from "../src/lib/desktop-bridge";
+import {
+  findAvailablePort,
+  parseHarnessDeepLink,
+} from "../electron/daemon-supervisor";
 import { Sidebar, groupSessionsByEnvironment } from "../src/components/Sidebar";
 import { DiffViewer, applyHunkResolutions } from "../src/components/DiffViewer";
 import {
@@ -25,6 +29,19 @@ import {
 import { TerminalPane } from "../src/components/TerminalPane";
 import { ApprovalModal } from "../src/components/ApprovalModal";
 import { RewindDrawer } from "../src/components/RewindDrawer";
+import { TitleBar } from "../src/components/TitleBar";
+import { ActivityBar } from "../src/components/ActivityBar";
+import { FileExplorer } from "../src/components/FileExplorer";
+import { GitPanel } from "../src/components/GitPanel";
+import { MonacoCodeEditor } from "../src/components/MonacoCodeEditor";
+import { XtermTerminal } from "../src/components/XtermTerminal";
+import { AgentChatPane } from "../src/components/AgentChatPane";
+import { MarketplaceView } from "../src/components/MarketplaceView";
+import { SpacesView } from "../src/components/SpacesView";
+import { AutomationsView } from "../src/components/AutomationsView";
+import { SettingsView } from "../src/components/SettingsView";
+import { CommandPalette } from "../src/components/CommandPalette";
+import { StatusBar } from "../src/components/StatusBar";
 import { App } from "../src/App";
 
 describe("Desktop UI Components & DaemonClient", () => {
@@ -336,7 +353,7 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(html).toContain("Feature Branch");
     expect(html).toContain("Cloud Runner");
     expect(html).toContain("Code Reviewer");
-    expect(html).toContain("New Session");
+    expect(html).toContain("New Thread");
   });
 
   test("DiffViewer renders @pierre/diffs, split/unified controls, per-hunk Accept/Reject/Comment, applyHunkResolutions preview, and Editor toggle", () => {
@@ -573,13 +590,237 @@ describe("Desktop UI Components & DaemonClient", () => {
 
     const appHtml = renderToStaticMarkup(React.createElement(App, {}));
     expect(appHtml).toContain("Harness");
-    expect(appHtml).toContain("Diffs");
-    expect(appHtml).toContain("Canvas");
     expect(appHtml).toContain("Terminal");
-    expect(appHtml).toContain("Checkpoints");
+    expect(appHtml).toContain("Search files, threads, commands");
+
+    const titleBarHtml = renderToStaticMarkup(
+      React.createElement(TitleBar, {
+        isMac: true,
+        workspaceDir: "/tmp/demo-ws",
+        gitStatus: {
+          isGitRepo: true,
+          branch: "feat/workbench",
+          ahead: 0,
+          behind: 0,
+          files: [{ path: "src/app.ts", status: "M", staged: false, unstaged: true }],
+        },
+        connectionState: "connected",
+        daemonUrl: "http://127.0.0.1:18790",
+        layoutPreset: "ide",
+        sidebarVisible: true,
+        bottomVisible: true,
+        inspectorVisible: true,
+        onPickWorkspace: () => {},
+        onOpenCommandPalette: () => {},
+        onSelectLayout: () => {},
+        onToggleSidebar: () => {},
+        onToggleBottom: () => {},
+        onToggleInspector: () => {},
+      }),
+    );
+    expect(titleBarHtml).toContain("demo-ws");
+    expect(titleBarHtml).toContain("feat/workbench");
+
+    const activityHtml = renderToStaticMarkup(
+      React.createElement(ActivityBar, {
+        activeView: "explorer",
+        gitChangesCount: 3,
+        spacesCount: 1,
+        cronCount: 2,
+        onSelectView: () => {},
+      }),
+    );
+    expect(activityHtml).toContain("Explorer");
+
+    const chatHtml = renderToStaticMarkup(
+      React.createElement(AgentChatPane, {
+        messages: [
+          {
+            id: "m1",
+            role: "assistant",
+            text: "### Fixed\n```ts\nconst ok = true;\n```",
+            thinking: "Checked line 10",
+            toolCalls: [
+              {
+                id: "tc1",
+                toolName: "read",
+                argsPreview: '{"path":"src/index.ts"}',
+                status: "completed",
+                durationMs: 14,
+              },
+            ],
+          },
+        ],
+        promptDraft: "",
+        attachedFiles: ["src/index.ts"],
+        workspaceDir: "/tmp/demo-ws",
+        mode: "agent_auto",
+        approvalModes: ["manual", "agent_auto", "classifier_auto", "full_auto"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        queueMode: "followUp",
+        onPromptDraftChange: () => {},
+        onSendPrompt: () => {},
+        onRemoveAttachment: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+        onQueueModeChange: () => {},
+        onNewThread: () => {},
+      }),
+    );
+    expect(chatHtml).toContain("ollama/llama3.2:3b");
+    expect(chatHtml).toContain("Reasoning trace");
+
+    const explorerHtml = renderToStaticMarkup(
+      React.createElement(FileExplorer, {
+        workspaceDir: "/tmp/demo-ws",
+        nodes: [{ name: "src", path: "src", type: "dir", children: [{ name: "app.ts", path: "src/app.ts", type: "file" }] }],
+        gitFiles: [{ path: "src/app.ts", status: "M", staged: false, unstaged: true }],
+        onRefresh: () => {},
+        onOpenFolder: () => {},
+        onOpenFile: () => {},
+      }),
+    );
+    expect(explorerHtml).toContain("app.ts");
+
+    const gitHtml = renderToStaticMarkup(
+      React.createElement(GitPanel, {
+        gitStatus: {
+          isGitRepo: true,
+          branch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [{ path: "src/app.ts", status: "M", staged: false, unstaged: true }],
+        },
+        onRefresh: () => {},
+        onInspectDiff: () => {},
+        onOpenFile: () => {},
+      }),
+    );
+    expect(gitHtml).toContain("src/app.ts");
+
+    const monacoHtml = renderToStaticMarkup(
+      React.createElement(MonacoCodeEditor, {
+        tabs: [
+          {
+            path: "src/app.ts",
+            name: "app.ts",
+            content: "export const x = 1;",
+            savedContent: "export const x = 1;",
+            language: "typescript",
+            binary: false,
+            dirty: false,
+          },
+        ],
+        activePath: "src/app.ts",
+        onSelectTab: () => {},
+        onCloseTab: () => {},
+        onChangeContent: () => {},
+        onSaveFile: () => {},
+      }),
+    );
+    expect(monacoHtml).toContain("app.ts");
+
+    const xtermHtml = renderToStaticMarkup(
+      React.createElement(XtermTerminal, {
+        activeTab: "pty",
+        getPtyWsUrl: () => "ws://127.0.0.1:18790/ws/pty",
+        toolEntries: [],
+        daemonLogs: [],
+        onChangeTab: () => {},
+      }),
+    );
+    expect(xtermHtml).toContain("Terminal (PTY)");
+
+    const statusHtml = renderToStaticMarkup(
+      React.createElement(StatusBar, {
+        connectionState: "connected",
+        gitStatus: { isGitRepo: true, branch: "main", ahead: 0, behind: 0, files: [] },
+        modelId: "ollama/llama3.2:3b",
+        mode: "manual",
+        onToggleTerminal: () => {},
+        onOpenPalette: () => {},
+      }),
+    );
+    expect(statusHtml).toContain("Harness Daemon Ready");
+
+    const mktHtml = renderToStaticMarkup(
+      React.createElement(MarketplaceView, {
+        catalog: [{ pluginId: "kit@acme", marketplace: "acme", installed: false, entry: { name: "kit", description: "Kit" } }],
+        registries: [{ name: "acme", source: { source: "directory", path: "/tmp" }, scope: "user", pluginCount: 1 }],
+        agents: [{ id: "a1", name: "Reviewer" }],
+        skills: [{ name: "skill-1", description: "Skill desc", filePath: "/tmp/SKILL.md" }],
+        onRefresh: () => {},
+        onInstallPlugin: () => {},
+        onRemovePlugin: () => {},
+        onAddRegistry: () => {},
+      }),
+    );
+    expect(mktHtml).toContain("kit");
+
+    const spacesHtml = renderToStaticMarkup(
+      React.createElement(SpacesView, {
+        spaces: [{ spaceId: "sp-1", name: "Room Alpha", ownerId: "u1" }],
+        onRefresh: () => {},
+        onCreateSpace: () => {},
+        onDeleteSpace: () => {},
+        onSelectSpaceSession: () => {},
+      }),
+    );
+    expect(spacesHtml).toContain("Room Alpha");
+
+    const autoHtml = renderToStaticMarkup(
+      React.createElement(AutomationsView, {
+        jobs: [{ id: "j1", name: "Nightly", schedule: "0 2 * * *", prompt: "Audit" }],
+        onRefresh: () => {},
+        onCreateJob: () => {},
+        onRunJob: () => {},
+        onDeleteJob: () => {},
+      }),
+    );
+    expect(autoHtml).toContain("Nightly");
+
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        daemonUrl: "http://127.0.0.1:18790",
+        daemonManaged: true,
+        mode: "manual",
+        approvalModes: ["manual", "agent_auto"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        mcpServers: [{ name: "github", tools: [{ name: "get_pr" }] }],
+        onSwitchDaemonTarget: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+      }),
+    );
+    expect(settingsHtml).toContain("Managed Local");
+
+    const cmdHtml = renderToStaticMarkup(
+      React.createElement(CommandPalette, {
+        open: true,
+        files: [{ name: "src", path: "src", type: "dir", children: [{ name: "app.ts", path: "src/app.ts", type: "file" }] }],
+        sessions: [{ id: "s1", title: "Main", channel: "web", workspaceDir: null, headEntryId: null, createdAt: 0, updatedAt: 0, metadata: null }],
+        models: ["ollama/llama3.2:3b"],
+        approvalModes: ["manual", "full_auto"],
+        onClose: () => {},
+        onNewThread: () => {},
+        onPickWorkspace: () => {},
+        onToggleSidebar: () => {},
+        onToggleBottom: () => {},
+        onToggleInspector: () => {},
+        onSelectLayout: () => {},
+        onSelectView: () => {},
+        onSelectSession: () => {},
+        onOpenFile: () => {},
+        onSelectModel: () => {},
+        onSelectMode: () => {},
+      }),
+    );
+    expect(cmdHtml).toContain("Workspace Files");
   });
 
-  test("DaemonClient authenticates with daemonToken on HTTP + SSE + WS and tauri-bridge reads IPC + deep links", async () => {
+  test("DaemonClient authenticates with daemonToken and Electron desktop-bridge + supervisor helpers work", async () => {
     const dir = mkdtempSync(join(tmpdir(), "harness-desktop-auth-"));
     tempDirs.push(dir);
     const store = new SqliteStore(join(dir, "state.db"));
@@ -589,8 +830,9 @@ describe("Desktop UI Components & DaemonClient", () => {
       hostname: "127.0.0.1",
       port: 0,
       store,
+      workspaceDir: dir,
       daemonToken: "desktop-boot-token-xyz",
-      corsAllowedOrigins: ["tauri://localhost"],
+      corsAllowedOrigins: ["null", "file://*"],
     });
     servers.push(gw);
     const info = await gw.start();
@@ -604,61 +846,105 @@ describe("Desktop UI Components & DaemonClient", () => {
     });
     await authedClient.connect("sess-auth");
     expect(authedClient.getConnectionState()).toBe("connected");
-    const sessions = await authedClient.listSessions();
-    expect(Array.isArray(sessions)).toBe(true);
+    expect(authedClient.getPtyWsUrl(100, 32)).toContain("/ws/pty?cols=100&rows=32&token=desktop-boot-token-xyz");
+
+    await authedClient.writeFsFile("notes.md", "# Desktop Note\n");
+    const readBack = await authedClient.readFsFile("notes.md");
+    expect(readBack.content).toBe("# Desktop Note\n");
+    expect(readBack.language).toBe("markdown");
+    const tree = await authedClient.listFsTree(".", 2);
+    expect(tree.some((n) => n.name === "notes.md")).toBe(true);
+
     authedClient.disconnect();
 
-    const tauriConn = await fetchTauriDaemonConnection({
-      __TAURI_INTERNALS__: {
-        invoke: async (cmd) => {
-          expect(cmd).toBe("get_daemon_connection");
-          return {
-            url: info.url,
-            ws_url: info.url.replace("http://", "ws://") + "/ws",
-            token: "desktop-boot-token-xyz",
-            managed: true,
-          };
-        },
-      },
+    const electronConn = await fetchDesktopDaemonConnection({
+      getDaemonConnection: async () => ({
+        daemonUrl: info.url,
+        wsUrl: `${info.url.replace("http://", "ws://")}/ws`,
+        daemonToken: "desktop-boot-token-xyz",
+        workspaceDir: dir,
+        managed: true,
+        pid: 12345,
+        status: "running",
+      }),
     });
-    expect(tauriConn?.token).toBe("desktop-boot-token-xyz");
-    expect(tauriConn?.managed).toBe(true);
+    expect(electronConn?.daemonToken).toBe("desktop-boot-token-xyz");
+    expect(electronConn?.managed).toBe(true);
+    expect(electronConn?.workspaceDir).toBe(dir);
 
-    const missingConn = await fetchTauriDaemonConnection({});
+    const missingConn = await fetchDesktopDaemonConnection(null);
     expect(missingConn).toBeNull();
 
-    const received: TauriDeepLinkPayload[] = [];
-    let emitMock: ((ev: { payload: TauriDeepLinkPayload }) => void) | undefined;
-    const unlisten = listenTauriDeepLinks(
-      (payload) => received.push(payload),
+    // Verify Electron deep link parser & security rejections
+    const validDeepLink = parseHarnessDeepLink(
+      "harness://install?type=plugin&id=demo@acme&scope=user",
+    );
+    expect(validDeepLink?.id).toBe("demo@acme");
+    expect(validDeepLink?.type).toBe("plugin");
+    expect(validDeepLink?.scope).toBe("user");
+    expect(parseHarnessDeepLink("harness://install?type=plugin&id=../bad")).toBeNull();
+    expect(parseHarnessDeepLink("harness://install?type=evil&id=foo")).toBeNull();
+
+    // Verify findAvailablePort skips occupied port cleanly
+    const occupiedServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("ok"),
+    });
+    try {
+      const nextFree = await findAvailablePort(occupiedServer.port, "127.0.0.1");
+      expect(nextFree).not.toBe(occupiedServer.port);
+      expect(nextFree).toBeGreaterThan(0);
+    } finally {
+      occupiedServer.stop(true);
+    }
+
+    const receivedLinks: unknown[] = [];
+    let deepLinkHandler: ((p: any) => void) | undefined;
+    const unlistenDeep = listenDesktopDeepLinks(
+      (payload) => receivedLinks.push(payload),
       {
-        __TAURI__: {
-          event: {
-            listen: async (_event, handler) => {
-              emitMock = handler as (ev: { payload: TauriDeepLinkPayload }) => void;
-              return () => {};
-            },
-          },
+        getDaemonConnection: async () => ({
+          daemonUrl: info.url,
+          daemonToken: "",
+          workspaceDir: dir,
+          managed: true,
+        }),
+        onDeepLink: (cb) => {
+          deepLinkHandler = cb;
+          return () => {};
         },
       },
     );
-    await Bun.sleep(5);
-    emitMock?.({
-      payload: {
-        intent: "install",
-        kind: "plugin",
-        id: "demo@acme",
-        scope: "user",
-      },
-    });
-    unlisten();
-    expect(received).toHaveLength(1);
-    expect(received[0]).toEqual({
-      intent: "install",
-      kind: "plugin",
+    deepLinkHandler?.({
+      type: "plugin",
       id: "demo@acme",
       scope: "user",
+      rawUri: "harness://install?type=plugin&id=demo@acme&scope=user",
     });
+    unlistenDeep();
+    expect(receivedLinks).toHaveLength(1);
+
+    const cmds: string[] = [];
+    let menuHandler: ((cmd: any) => void) | undefined;
+    const unlistenMenu = listenDesktopMenuCommands(
+      (cmd) => cmds.push(cmd),
+      {
+        getDaemonConnection: async () => ({
+          daemonUrl: info.url,
+          daemonToken: "",
+          workspaceDir: dir,
+          managed: true,
+        }),
+        onMenuCommand: (cb) => {
+          menuHandler = cb;
+          return () => {};
+        },
+      },
+    );
+    menuHandler?.("command-palette");
+    unlistenMenu();
+    expect(cmds).toEqual(["command-palette"]);
   });
 
   test("DaemonClient.getModelState and getModeState hydrate discovered Ollama models and mode from GatewayServer", async () => {

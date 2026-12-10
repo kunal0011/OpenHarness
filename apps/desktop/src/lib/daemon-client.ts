@@ -1,12 +1,22 @@
 import type {
   ApprovalMode,
+  CronJobRecord,
   DesktopCheckpointRecord,
   DesktopSessionRecord,
+  GitStatusInfo,
   HarnessEvent,
+  MarketplaceCatalogItem,
+  MarketplaceRegistryRecord,
+  McpServerSummary,
   PendingPermissionPrompt,
   PermissionDecision,
+  RegisteredAgentSummary,
   RewindScope,
   SessionId,
+  SkillSummary,
+  SpaceSummary,
+  WorkspaceInfo,
+  WorkspaceTreeNode,
 } from "./types";
 
 export const DEFAULT_LOCAL_DAEMON_URL = "http://127.0.0.1:18789";
@@ -115,6 +125,28 @@ export class DaemonClient {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  getToken(): string | undefined {
+    return this.token;
+  }
+
+  getPtyWsUrl(cols = 80, rows = 24, cwd?: string): string {
+    const wsBase = this.baseUrl.startsWith("https://")
+      ? `wss://${this.baseUrl.slice("https://".length)}`
+      : this.baseUrl.startsWith("http://")
+        ? `ws://${this.baseUrl.slice("http://".length)}`
+        : this.baseUrl;
+    const params = new URLSearchParams();
+    params.set("cols", String(Math.max(10, Math.floor(cols))));
+    params.set("rows", String(Math.max(4, Math.floor(rows))));
+    if (cwd && cwd.trim().length > 0) {
+      params.set("cwd", cwd.trim());
+    }
+    if (this.token && this.token.trim().length > 0) {
+      params.set("token", this.token.trim());
+    }
+    return `${wsBase}/ws/pty?${params.toString()}`;
   }
 
   setTarget(baseUrl: string, token?: string): void {
@@ -630,5 +662,214 @@ export class DaemonClient {
       },
     );
     return frame.response;
+  }
+
+  async getWorkspace(): Promise<WorkspaceInfo> {
+    const data = await this.requestJson<{
+      ok: boolean;
+      workspaceDir: string;
+      git: GitStatusInfo;
+    }>("/api/workspace");
+    return { workspaceDir: data.workspaceDir, git: data.git };
+  }
+
+  async setWorkspace(workspaceDir: string): Promise<WorkspaceInfo> {
+    const data = await this.requestJson<{
+      ok: boolean;
+      workspaceDir: string;
+      git: GitStatusInfo;
+    }>("/api/workspace", {
+      method: "POST",
+      body: JSON.stringify({ workspaceDir }),
+    });
+    return { workspaceDir: data.workspaceDir, git: data.git };
+  }
+
+  async listFsTree(relPath = ".", depth = 3): Promise<WorkspaceTreeNode[]> {
+    const qs = new URLSearchParams({
+      path: relPath,
+      depth: String(depth),
+    });
+    const data = await this.requestJson<{ nodes: WorkspaceTreeNode[] }>(
+      `/api/fs/tree?${qs.toString()}`,
+    );
+    return data.nodes ?? [];
+  }
+
+  async readFsFile(relPath: string): Promise<{
+    path: string;
+    content: string;
+    size: number;
+    mtimeMs: number;
+    language: string;
+    binary: boolean;
+  }> {
+    const qs = new URLSearchParams({ path: relPath });
+    const data = await this.requestJson<{
+      file: {
+        path: string;
+        content: string;
+        size: number;
+        mtimeMs: number;
+        language: string;
+        binary: boolean;
+      };
+    }>(`/api/fs/read?${qs.toString()}`);
+    return data.file;
+  }
+
+  async writeFsFile(
+    relPath: string,
+    content: string,
+  ): Promise<{ path: string; size: number; mtimeMs: number }> {
+    const data = await this.requestJson<{
+      file: { path: string; size: number; mtimeMs: number };
+    }>("/api/fs/write", {
+      method: "POST",
+      body: JSON.stringify({ path: relPath, content }),
+    });
+    return data.file;
+  }
+
+  async getGitStatus(): Promise<GitStatusInfo> {
+    const data = await this.requestJson<GitStatusInfo & { ok: boolean }>(
+      "/api/git/status",
+    );
+    return {
+      isGitRepo: Boolean(data.isGitRepo),
+      branch: data.branch ?? null,
+      ahead: data.ahead ?? 0,
+      behind: data.behind ?? 0,
+      files: data.files ?? [],
+    };
+  }
+
+  async getGitDiff(relPath?: string): Promise<{
+    path: string | null;
+    unifiedDiff: string;
+    before: string;
+    after: string;
+  }> {
+    const qs = relPath ? `?${new URLSearchParams({ path: relPath }).toString()}` : "";
+    return this.requestJson(`/api/git/diff${qs}`);
+  }
+
+  async listMarketplaceCatalog(query?: string): Promise<MarketplaceCatalogItem[]> {
+    const qs = query ? `?${new URLSearchParams({ q: query }).toString()}` : "";
+    const data = await this.requestJson<{
+      results?: MarketplaceCatalogItem[];
+      catalog?: MarketplaceCatalogItem[];
+    }>(`/api/marketplace/catalog${qs}`);
+    return data.results ?? data.catalog ?? [];
+  }
+
+  async listRegistries(): Promise<MarketplaceRegistryRecord[]> {
+    const data = await this.requestJson<{
+      marketplaces?: MarketplaceRegistryRecord[];
+    }>("/api/marketplace/registries");
+    return data.marketplaces ?? [];
+  }
+
+  async addRegistry(
+    name: string,
+    source: Record<string, unknown>,
+    scope: "user" | "project" | "local" = "user",
+  ): Promise<unknown> {
+    return this.requestJson("/api/marketplace/registries", {
+      method: "POST",
+      body: JSON.stringify({ name, source, scope }),
+    });
+  }
+
+  async removePlugin(
+    id: string,
+    scope: "user" | "project" | "local" = "user",
+  ): Promise<unknown> {
+    return this.requestJson("/api/marketplace/remove", {
+      method: "POST",
+      body: JSON.stringify({ id, scope }),
+    });
+  }
+
+  async listAgents(): Promise<RegisteredAgentSummary[]> {
+    const data = await this.requestJson<{ agents: RegisteredAgentSummary[] }>(
+      "/api/agents",
+    );
+    return data.agents ?? [];
+  }
+
+  async listSkills(): Promise<SkillSummary[]> {
+    const data = await this.requestJson<{ skills: SkillSummary[] }>(
+      "/api/skills",
+    );
+    return data.skills ?? [];
+  }
+
+  async listMcpServers(): Promise<McpServerSummary[]> {
+    const data = await this.requestJson<{ servers: McpServerSummary[] }>(
+      "/api/mcp",
+    );
+    return data.servers ?? [];
+  }
+
+  async listSpaces(): Promise<SpaceSummary[]> {
+    const data = await this.requestJson<{ spaces: SpaceSummary[] }>("/api/spaces");
+    return data.spaces ?? [];
+  }
+
+  async createSpace(input: {
+    name: string;
+    ownerId?: string;
+    description?: string;
+    repoUrl?: string;
+  }): Promise<SpaceSummary> {
+    const data = await this.requestJson<{ space: SpaceSummary }>("/api/spaces", {
+      method: "POST",
+      body: JSON.stringify({
+        name: input.name,
+        ownerId: input.ownerId ?? "desktop-user",
+        ...(input.description ? { description: input.description } : {}),
+        ...(input.repoUrl ? { repoUrl: input.repoUrl } : {}),
+      }),
+    });
+    return data.space;
+  }
+
+  async deleteSpace(spaceId: string): Promise<boolean> {
+    const data = await this.requestJson<{ ok: boolean }>(
+      `/api/spaces/${encodeURIComponent(spaceId)}`,
+      { method: "DELETE" },
+    );
+    return Boolean(data.ok);
+  }
+
+  async listCronJobs(): Promise<{
+    configured: boolean;
+    running: boolean;
+    jobs: CronJobRecord[];
+  }> {
+    return this.requestJson("/api/cron");
+  }
+
+  async createCronJob(job: CronJobRecord): Promise<CronJobRecord> {
+    const data = await this.requestJson<{ job: CronJobRecord }>("/api/cron", {
+      method: "POST",
+      body: JSON.stringify(job),
+    });
+    return data.job;
+  }
+
+  async deleteCronJob(id: string): Promise<boolean> {
+    const data = await this.requestJson<{ ok: boolean }>(
+      `/api/cron/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    );
+    return Boolean(data.ok);
+  }
+
+  async runCronJob(id: string): Promise<unknown> {
+    return this.requestJson(`/api/cron/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+    });
   }
 }

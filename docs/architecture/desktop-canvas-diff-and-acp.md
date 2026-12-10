@@ -7,43 +7,38 @@ This document defines the client-side architecture for the Harness Desktop compa
 
 ---
 
-## 1. Desktop App Architecture: Tauri v2 + Decoupled Daemon
+## 1. Desktop App Architecture: Three-Layer Electron Workbench + Decoupled Daemon
 
-### 1.1 Tauri v2 vs. Electron Trade-Offs
+### 1.1 Why Flagship AI Coding Workbenches Converge on Electron
 
-Because developer machines already host IDEs, Docker/microVM tooling, and local language servers, the Desktop client prioritizes minimal memory overhead, fast command-palette launch, and cryptographic update integrity while preserving an explicit fallback boundary for WebView parity.
+OpenAI Codex Desktop, Google Antigravity 2.0, GitHub Copilot / VS Code Agent HQ, Cursor, Claude Desktop, and OpenCode Desktop (which explicitly migrated *from* Tauri v2 *to* Electron) all converge on the same **three-layer Electron architecture**:
 
-| Dimension | Tauri v2 (Rust + OS WebView) — **Recommended** | Electron (Chromium + Node.js) | Architectural Implication |
-| :--- | :--- | :--- | :--- |
-| **Installer / Binary Size** | **3–15 MB** (excluding bundled Bun sidecar) | **100–300+ MB** (ships full Chromium + V8) | Instant auto-updates and low-friction downloads |
-| **Idle Memory Footprint** | **40–80 MB** RAM | **150–400 MB** RAM | Leaves host RAM free for local builds, tests, and language servers |
-| **Cold Launch Time** | **200–500 ms** | **2–5 seconds** | Enables native-feeling global shortcut / command-palette invocation |
-| **WebView Rendering Parity** | macOS `WKWebView`, Windows `WebView2` (Chromium), Linux `WebKitGTK` | **100% identical Chromium** across all OSes | `WebKitGTK` on Linux can exhibit CSS/iframe/WebGL quirks; mitigated via Flatpak/AppImage + Playwright/WebKit visual CI |
-| **Daemon Supervision** | Built-in `externalBin` sidecar packaging (`tauri.conf.json`) + Rust supervisor | `child_process.spawn` in Node.js main process | Rust supervisor isolates OS-level lifecycle, signals, and port probing from JS UI code |
-| **Auto-Updater Security** | Built-in Updater Plugin with mandatory **Ed25519** signatures (`latest.json`) | `electron-updater` with differential block-map feeds | Cryptographically verified updates out of the box across macOS/Windows/Linux |
-| **Real-World Precedent** | Lightweight native shells, early OpenCode Desktop | VS Code, Cursor, Codex Desktop App, Antigravity 2.0, OpenCode Desktop (migrated) | If heavy Chromium-only features (WebGPU, nested DevTools, Shadow DOM edge cases) create Linux `WebKitGTK` regressions, the React/TS UI layer remains portable to an Electron shell |
+| Layer | Responsibility in Harness Desktop | Reference Pattern |
+| :--- | :--- | :--- |
+| **Layer 1: Electron Main + Preload** | Native macOS `hiddenInset` window chrome & menus, OS folder picker, `harness://` deep-link confirmation, `DaemonSupervisor` with automatic free-port probing & 32-byte random bearer token | `electron/main.ts` + `electron/preload.ts` (`contextIsolation: true, sandbox: true`) |
+| **Layer 2: Supervised Bun Daemon (`GatewayServer`)** | Workspace-confined FS & Git APIs (`/api/fs/*`, `/api/git/*`), Cron Automations (`/api/cron`), Skills/MCP discovery, `AgentEngine`, ShadowGit checkpoints, and native `Bun.Terminal` interactive PTY over `/ws/pty` | Decoupled like Codex App-Server & OpenCode `opencode serve` |
+| **Layer 3: Chromium Workbench Renderer** | Resizable `allotment` split panes, offline-bundled **Monaco Editor**, interactive **`xterm.js` PTY**, `react-markdown` + tool-call/thinking cards, **`cmdk` Command Palette (`⌘K`)**, `@pierre/diffs` review, and SEP-1865 MCP Canvas iframes | 100% identical Chromium rendering across macOS, Windows, and Linux |
 
-**Decision:** Standardize on **Tauri v2** as the primary Desktop shell, enforcing strict Playwright WebKit + WebView2 cross-platform visual testing in CI so `WebKitGTK` regressions are caught prior to release.
+**Note on `apps/web` vs. `apps/desktop`:** `apps/web` is strictly the public binary launch & download portal (`Harness-${os}-${arch}` desktop installers and CLI binaries); all local/cloud IDE & Mission Control workflows live inside `apps/desktop`.
 
 ### 1.2 Local Bun Daemon Supervision & Remote Cloud Space Attachment
 
-Following the decoupled client-server pattern proven by `codex app-server`, OpenCode (`opencode serve`), and Antigravity's `LanguageServerService`, the Tauri UI **never** owns LLM loops, SQLite state, or tool execution directly:
+Following the decoupled client-server pattern proven by `codex app-server`, OpenCode (`opencode serve`), and Antigravity, the Electron renderer **never** touches host files, SQLite, or secrets directly:
 
 1. **Local Daemon Discovery & Supervision:**
-   - On launch, the Rust Tauri supervisor probes `~/.harness/daemon.sock` (Unix domain socket on macOS/Linux) or `127.0.0.1:<port>` (named pipe/loopback on Windows).
-   - If no healthy daemon responds, Tauri spawns the bundled compiled Bun daemon binary (`externalBin`) as a supervised child process, passing an ephemeral per-boot bearer token via stdin/environment and locking down socket permissions (`0600`).
-   - The local Bun daemon owns `~/.local/share/harness/harness.db` (SQLite), local Git worktree management, `EventBus`, `LaneScheduler`, local MCP servers, and OS sandbox execution.
+   - On launch, `DaemonSupervisor` probes `127.0.0.1:18789..18813` (falling back to an ephemeral port) so pre-existing local services are never collided with, then spawns the bundled `harness-daemon` sidecar (or `bun packages/cli/src/index.ts` in dev) with `--token <32-byte-random-hex>`.
+   - The local Bun daemon owns SQLite persistence, local Git worktrees & ShadowGit checkpoints, `EventBus`, `LaneScheduler`, `/ws/pty` interactive shell processes, local MCP servers, and OS sandbox execution.
 2. **Seamless Remote Cloud Space Attachment:**
-   - Switching to a remote [Cloud Space](./remote-containers-and-multiplayer.md) swaps only the client transport endpoint from `ws://127.0.0.1:<port>` (or UDS) to `wss://spaces.harness.dev/rooms/<space-id>` (or a WireGuard/DERP tunnel for private VPC sandboxes).
-   - The UI protocol—turn streaming, tool approvals, diff hunks, PTY frames, and MCP App bridges—remains transport-agnostic.
+   - Switching to a remote [Cloud Space](./remote-containers-and-multiplayer.md) swaps only `DaemonClient`'s transport target (`http://127.0.0.1:<port>` → `https://...` / `wss://spaces.harness.dev/...`).
+   - All turns, tool approvals, diff hunks, PTY streams, and MCP App bridges remain transport-agnostic.
 
 ### 1.3 Agent HQ Multi-Session Sidebar & Multi-Surface Parity
 
-Inspired by GitHub Copilot's **Agent HQ** (`Agent Sessions`), OpenAI Codex Desktop's parallel worktree threads, and Antigravity 2.0's workspace layout, the Desktop App organizes all work in a unified **Agent HQ Sidebar**:
+Inspired by GitHub Copilot's **Agent HQ** (`Agent Sessions`), OpenAI Codex Desktop's parallel worktree threads, and Antigravity 2.0's Mission Control layout, the Workbench Activity Bar & Sidebar organize all work cleanly:
 
 | Session Target | Execution Backing | Isolation & Lifecycle | Primary Use Case |
 | :--- | :--- | :--- | :--- |
-| **Local** | Local Bun daemon in active checkout | Direct workspace access + OS sandbox (`Seatbelt` / `bwrap` / AppContainer) | Interactive pair coding, quick fixes, live IDE buffer sync |
+| **Local** | Local Bun daemon in active checkout | Direct workspace access + OS sandbox (`Seatbelt` / `bwrap` / AppContainer) | Interactive pair coding, quick fixes, live Monaco buffer sync |
 | **Worktree (Background)** | Local Bun daemon in linked `git worktree` | Isolated branch & working tree; survives Desktop restart | Concurrent multi-agent tasks without lockfile or index collisions |
 | **Cloud Space** | Remote Room Actor + Firecracker/gVisor microVM | Hardware-isolated sandbox, persistent Space Brain, multiplayer collaborators | Long-running builds, untrusted code/PRs, team-shared sessions |
 
@@ -53,34 +48,34 @@ Inspired by GitHub Copilot's **Agent HQ** (`Agent Sessions`), OpenAI Codex Deskt
 ```mermaid
 flowchart TB
     subgraph Surfaces["Multi-Surface Clients"]
-        Desktop["Tauri v2 Desktop App (Agent HQ + Aux Pane)"]
+        Desktop["Electron Workbench (Monaco + xterm.js + Agent HQ)"]
         CLI["Harness CLI / TUI"]
         IDE["IDE Extensions (ACP + LSP + openDiff)"]
         TG["Telegram / Chat Adapter (Coalescer)"]
     end
 
     subgraph LocalNode["Local Machine (Bun Harness Daemon)"]
-        Supervisor["Tauri Rust Supervisor (externalBin + Ed25519 Updater)"]
-        Daemon["Bun Daemon (UDS / 127.0.0.1 WSS + Bearer Token)"]
+        Supervisor["Electron DaemonSupervisor (Main Process + Preload IPC)"]
+        Daemon["Bun Daemon (127.0.0.1 HTTP/SSE/WS/PTY + Bearer Token)"]
         Core["Agent Engine + EventBus + LaneScheduler + SQLite"]
-        Worktrees["Git Worktrees & Non-Git FileHistory"]
+        Worktrees["Git Worktrees & ShadowGit Checkpoints"]
         LocalMCP["Local MCP Servers & Sidecars"]
     end
 
     subgraph RemoteCloud["Remote Cloud Spaces"]
-        RoomActor["Room Actor (DO / SQLite WAL + Yjs)"]
-        MicroVM["Firecracker / gVisor Sandbox + harness-envd"]
+        RoomActor["Room Actor (Firestore/SQLite + Yjs)"]
+        MicroVM["gVisor Container Sandbox + harness-envd"]
     end
 
     Supervisor -->|"Spawns & Monitors"| Daemon
-    Desktop <-->|"Local WSS / IPC"| Daemon
+    Desktop <-->|"Local HTTP/SSE/WSS + /ws/pty"| Daemon
     CLI <-->|"UDS / WSS"| Daemon
     IDE <-->|"ACP stdio + IDE Lockfile RPC"| Daemon
     Daemon <--> Core
     Core <--> Worktrees
     Core <--> LocalMCP
 
-    Desktop <-->|"Remote WSS / WireGuard"| RoomActor
+    Desktop <-->|"Remote WSS"| RoomActor
     TG <-->|"Throttled Webhook / Bot"| RoomActor
     CLI <-->|"Remote WSS"| RoomActor
     RoomActor <-->|"Multiplexed Tunnel"| MicroVM

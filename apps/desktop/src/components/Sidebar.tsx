@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { Plus } from "lucide-react";
 import type { DesktopSessionRecord, SubagentInboxItem } from "../lib/types";
 
 export type SessionEnvironment = "local" | "worktree" | "cloud";
@@ -76,40 +77,41 @@ export function Sidebar({
   onSwitchDaemonUrl,
 }: SidebarProps): React.JSX.Element {
   const [targetInput, setTargetInput] = useState(daemonUrl);
+  useEffect(() => {
+    setTargetInput(daemonUrl);
+  }, [daemonUrl]);
   const grouped = groupSessionsByEnvironment(sessions);
 
   return (
-    <aside className="sidebar" aria-label="Agent HQ Sidebar">
-      <div className="sidebar-header">
-        <div className="sidebar-brand">
-          <span className="brand-mark">H</span>
-          <div>
-            <div className="brand-title">Harness</div>
-            <div className="brand-subtitle">Agent HQ</div>
-          </div>
+    <aside className="sidebar-panel" aria-label="Agent HQ Sidebar">
+      <div className="sidebar-section-header">
+        <div>
+          <div className="sidebar-panel-title">Agent HQ</div>
+          <div className="sidebar-panel-sub">Threads &amp; Subagents</div>
         </div>
         <button
           type="button"
           className="btn btn-primary btn-sm"
           onClick={() => onNewSession("local")}
         >
-          + New Session
+          <Plus size={12} />
+          <span>New Thread</span>
         </button>
       </div>
 
-      <div className="sidebar-target">
-        <label className="field-label" htmlFor="daemon-target-input">
-          Target Daemon / Cloud Space
-        </label>
-        <div className="target-row">
-          <input
-            id="daemon-target-input"
-            className="text-input"
-            value={targetInput}
-            onChange={(e) => setTargetInput(e.target.value)}
-            placeholder="http://127.0.0.1:18789"
-          />
-          {onSwitchDaemonUrl && (
+      {onSwitchDaemonUrl && (
+        <div className="sidebar-target-compact">
+          <label className="field-label" htmlFor="daemon-target-input">
+            Target Daemon / Cloud Space
+          </label>
+          <div className="target-row">
+            <input
+              id="daemon-target-input"
+              className="text-input text-input-sm"
+              value={targetInput}
+              onChange={(e) => setTargetInput(e.target.value)}
+              placeholder="http://127.0.0.1:18789"
+            />
             <button
               type="button"
               className="btn btn-ghost btn-sm"
@@ -117,11 +119,11 @@ export function Sidebar({
             >
               Connect
             </button>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
-      <div className="sidebar-groups">
+      <div className="panel-scroll">
         {GROUP_LABELS.map(({ key, label }) => {
           const items = grouped[key];
           return (
@@ -141,7 +143,7 @@ export function Sidebar({
                 </div>
               </div>
               {items.length === 0 ? (
-                <div className="empty-muted">No {label.toLowerCase()} sessions</div>
+                <div className="empty-muted">No {label.toLowerCase()} threads</div>
               ) : (
                 <ul className="session-list">
                   {items.map((session) => {
@@ -168,33 +170,33 @@ export function Sidebar({
             </section>
           );
         })}
-      </div>
 
-      <section className="subagent-inbox" aria-label="Subagent Inbox">
-        <div className="session-group-header">
-          <span>Subagent Inbox</span>
-          <span className="badge">{subagentItems.length}</span>
-        </div>
-        {subagentItems.length === 0 ? (
-          <div className="empty-muted">No subagent runs yet</div>
-        ) : (
-          <ul className="subagent-list">
-            {subagentItems.map((item) => (
-              <li key={item.childSessionId} className="subagent-item">
-                <div className="subagent-top">
-                  <strong>{item.role}</strong>
-                  <span className={`status-pill status-${item.status}`}>
-                    {item.status}
-                  </span>
-                </div>
-                {item.summary && (
-                  <div className="subagent-summary">{item.summary}</div>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+        <section className="subagent-inbox" aria-label="Subagent Inbox">
+          <div className="session-group-header">
+            <span>Subagent Inbox</span>
+            <span className="badge">{subagentItems.length}</span>
+          </div>
+          {subagentItems.length === 0 ? (
+            <div className="empty-muted">No active subagent runs</div>
+          ) : (
+            <ul className="subagent-list">
+              {subagentItems.map((item) => (
+                <li key={item.childSessionId} className="subagent-item">
+                  <div className="subagent-top">
+                    <strong>{item.role}</strong>
+                    <span className={`status-pill status-${item.status}`}>
+                      {item.status}
+                    </span>
+                  </div>
+                  {item.summary && (
+                    <div className="subagent-summary">{item.summary}</div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
     </aside>
   );
 }

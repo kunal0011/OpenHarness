@@ -3,25 +3,43 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
+  "main": "dist-electron/main.cjs",
   "scripts": {
-    "dev": "bunx --bun vite --port 1420",
-    "build": "bunx --bun vite build",
+    "dev": "bun scripts/electron-run.ts --dev",
+    "dev:renderer": "bunx --bun vite --port 1420",
+    "build": "bun run build:renderer && bun run build:electron",
+    "build:renderer": "bunx --bun vite build",
+    "build:electron": "bun scripts/build-electron.ts",
+    "start": "bun scripts/electron-run.ts",
+    "package": "bun run build && bunx --bun electron-builder --config electron-builder.yml",
     "typecheck": "bunx --bun tsc --noEmit",
     "test": "bun test"
   },
   "dependencies": {
     "@pierre/diffs": "^1.7.3",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0",
+    "allotment": "^1.20.4",
+    "cmdk": "^1.1.1",
+    "lucide-react": "^0.511.0",
+    "monaco-editor": "^0.52.2",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@harness/core": "workspace:*",
     "@harness/extensibility": "workspace:*",
     "@harness/gateway": "workspace:*",
     "@harness/storage": "workspace:*",
+    "@types/node": "^22.15.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12",
     "vite": "^8.4.2"
   }
 }

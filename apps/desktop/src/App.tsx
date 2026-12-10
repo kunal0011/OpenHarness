@@ -1,42 +1,69 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Allotment } from "allotment";
 import {
   DEFAULT_LOCAL_DAEMON_URL,
   DaemonClient,
   type ConnectionState,
 } from "./lib/daemon-client";
 import {
-  fetchTauriDaemonConnection,
-  listenTauriDeepLinks,
-} from "./lib/tauri-bridge";
+  fetchDesktopDaemonConnection,
+  fetchDesktopWindowInfo,
+  getElectronDesktopBridge,
+  listenDesktopDeepLinks,
+  listenDesktopMenuCommands,
+  pickWorkspaceDirectory,
+} from "./lib/desktop-bridge";
 import type {
+  ActivityView,
   ApprovalMode,
+  BottomTab,
   CanvasSurfaceItem,
+  ChatMessageItem,
+  CronJobRecord,
+  DaemonLogRecord,
   DesktopCheckpointRecord,
   DesktopSessionRecord,
+  GitStatusInfo,
   HarnessEvent,
+  InspectorTab,
   InstallDeepLinkConfirmation,
+  LayoutPreset,
+  MarketplaceCatalogItem,
+  MarketplaceRegistryRecord,
+  McpServerSummary,
+  OpenEditorTab,
   PendingPermissionPrompt,
   PermissionDecision,
   ProposedDiffEntry,
+  RegisteredAgentSummary,
   RewindScope,
+  SkillSummary,
+  SpaceSummary,
   SubagentInboxItem,
   TerminalLogEntry,
+  WorkspaceTreeNode,
 } from "./lib/types";
+import { TitleBar } from "./components/TitleBar";
+import { ActivityBar } from "./components/ActivityBar";
 import { Sidebar, type SessionEnvironment } from "./components/Sidebar";
-import { DiffViewer } from "./components/DiffViewer";
+import { FileExplorer } from "./components/FileExplorer";
+import { GitPanel } from "./components/GitPanel";
+import { MarketplaceView } from "./components/MarketplaceView";
+import { SpacesView } from "./components/SpacesView";
+import { AutomationsView } from "./components/AutomationsView";
+import { SettingsView } from "./components/SettingsView";
+import { AgentChatPane } from "./components/AgentChatPane";
+import { MonacoCodeEditor } from "./components/MonacoCodeEditor";
+import { XtermTerminal } from "./components/XtermTerminal";
+import { DiffViewer, applyHunkResolutions } from "./components/DiffViewer";
 import { CanvasHost } from "./components/CanvasHost";
-import { TerminalPane } from "./components/TerminalPane";
-import { ApprovalModal } from "./components/ApprovalModal";
 import { RewindDrawer } from "./components/RewindDrawer";
+import { ApprovalModal } from "./components/ApprovalModal";
+import { CommandPalette } from "./components/CommandPalette";
+import { StatusBar } from "./components/StatusBar";
 
-export type AuxTab = "diffs" | "canvas" | "terminal" | "checkpoints";
-
-export interface ChatMessageItem {
-  id: string;
-  role: "user" | "assistant" | "system";
-  text: string;
-  turnId?: string;
-}
+export type AuxTab = InspectorTab;
+export type { ChatMessageItem };
 
 export interface AppProps {
   initialDaemonUrl?: string;
@@ -96,11 +123,40 @@ export function App({
     clientRef.current = new DaemonClient({ baseUrl: initialDaemonUrl });
   }
 
+  const [isMac, setIsMac] = useState(true);
   const [daemonUrl, setDaemonUrl] = useState(initialDaemonUrl);
   const [daemonToken, setDaemonToken] = useState<string | undefined>(undefined);
-  const [tauriResolved, setTauriResolved] = useState<boolean>(false);
+  const [daemonManaged, setDaemonManaged] = useState(false);
+  const [bridgeResolved, setBridgeResolved] = useState(false);
   const [connectionState, setConnectionState] =
     useState<ConnectionState>("disconnected");
+
+  const [activityView, setActivityView] = useState<ActivityView>("agent");
+  const [layoutPreset, setLayoutPreset] = useState<LayoutPreset>("agent");
+  const [sidebarVisible, setSidebarVisible] = useState(true);
+  const [bottomVisible, setBottomVisible] = useState(true);
+  const [inspectorVisible, setInspectorVisible] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<AuxTab>("diffs");
+  const [bottomTab, setBottomTab] = useState<BottomTab>("pty");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
+  const [fsTree, setFsTree] = useState<WorkspaceTreeNode[]>([]);
+  const [fsLoading, setFsLoading] = useState(false);
+  const [gitStatus, setGitStatus] = useState<GitStatusInfo>({
+    isGitRepo: false,
+    branch: null,
+    ahead: 0,
+    behind: 0,
+    files: [],
+  });
+  const [openTabs, setOpenTabs] = useState<OpenEditorTab[]>([]);
+  const [activeEditorPath, setActiveEditorPath] = useState<string | undefined>();
+  const [cursorPos, setCursorPos] = useState<{ line: number; column: number }>({
+    line: 1,
+    column: 1,
+  });
+
   const [sessions, setSessions] = useState<DesktopSessionRecord[]>([
     {
       id: initialSessionId,
@@ -119,14 +175,16 @@ export function App({
   const [availableModels, setAvailableModels] = useState<string[]>([
     ...DEFAULT_MODELS,
   ]);
-  const [activeTab, setActiveTab] = useState<AuxTab>("diffs");
+  const [queueMode, setQueueMode] = useState<"followUp" | "steer">("followUp");
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [promptDraft, setPromptDraft] = useState("");
+  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
   const [diffs, setDiffs] = useState<ProposedDiffEntry[]>([]);
   const [canvases, setCanvases] = useState<CanvasSurfaceItem[]>([]);
   const [activeCanvasId, setActiveCanvasId] = useState<string | undefined>();
   const [terminalEntries, setTerminalEntries] = useState<TerminalLogEntry[]>([]);
+  const [daemonLogs, setDaemonLogs] = useState<DaemonLogRecord[]>([]);
   const [checkpoints, setCheckpoints] = useState<DesktopCheckpointRecord[]>([]);
   const [rewindScope, setRewindScope] = useState<RewindScope>("both");
   const [canRedo, setCanRedo] = useState(false);
@@ -137,239 +195,351 @@ export function App({
     useState<InstallDeepLinkConfirmation | null>(null);
   const [statusNote, setStatusNote] = useState<string>("");
 
-  const handleHarnessEvent = useCallback((ev: HarnessEvent) => {
-    switch (ev.type) {
-      case "turn.started": {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `asst-${ev.turnId}`,
-            role: "assistant",
-            text: "",
-            turnId: ev.turnId,
-          },
-        ]);
-        break;
+  const [catalog, setCatalog] = useState<MarketplaceCatalogItem[]>([]);
+  const [registries, setRegistries] = useState<MarketplaceRegistryRecord[]>([]);
+  const [registeredAgents, setRegisteredAgents] = useState<
+    RegisteredAgentSummary[]
+  >([]);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerSummary[]>([]);
+  const [spaces, setSpaces] = useState<SpaceSummary[]>([]);
+  const [cronJobs, setCronJobs] = useState<CronJobRecord[]>([]);
+
+  const refreshWorkspaceData = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    setFsLoading(true);
+    try {
+      const [wsInfo, tree] = await Promise.all([
+        client.getWorkspace().catch(() => null),
+        client.listFsTree(".", 3).catch(() => []),
+      ]);
+      if (wsInfo) {
+        setWorkspaceDir(wsInfo.workspaceDir);
+        setGitStatus(wsInfo.git);
       }
-      case "text.delta": {
-        setMessages((prev) => {
-          const idx = prev.findIndex((m) => m.id === `asst-${ev.turnId}`);
-          if (idx === -1) {
-            return [
-              ...prev,
-              {
-                id: `asst-${ev.turnId}`,
-                role: "assistant",
-                text: ev.delta,
-                turnId: ev.turnId,
-              },
-            ];
-          }
-          const copy = [...prev];
-          const existing = copy[idx]!;
-          copy[idx] = { ...existing, text: existing.text + ev.delta };
-          return copy;
-        });
-        break;
-      }
-      case "turn.failed": {
-        setMessages((prev) => [
-          ...prev.filter(
-            (m) => !(m.id === `asst-${ev.turnId}` && m.text.length === 0),
-          ),
-          {
-            id: `err-${ev.turnId}-${ev.timestamp}`,
-            role: "system",
-            text: `Turn failed: ${ev.error}`,
-          },
-        ]);
-        break;
-      }
-      case "tool.call_started": {
-        setTerminalEntries((prev) => [
-          ...prev,
-          {
-            id: ev.toolCallId,
-            toolName: ev.toolName,
-            status: "running",
-            argsPreview: JSON.stringify(ev.args),
-            timestamp: ev.timestamp,
-          },
-        ]);
-        break;
-      }
-      case "tool.call_completed": {
-        setTerminalEntries((prev) => {
-          const idx = prev.findIndex((item) => item.id === ev.toolCallId);
-          const updated: TerminalLogEntry = {
-            id: ev.toolCallId,
-            toolName: ev.toolName,
-            status: ev.ok ? "completed" : "failed",
-            output: ev.error ?? ev.resultPreview,
-            durationMs: ev.durationMs,
-            timestamp: ev.timestamp,
-            argsPreview: idx >= 0 ? prev[idx]?.argsPreview : undefined,
-          };
-          if (idx === -1) return [...prev, updated];
-          const copy = [...prev];
-          copy[idx] = updated;
-          return copy;
-        });
-        break;
-      }
-      case "diff.proposed": {
-        setDiffs((prev) => {
-          const entry: ProposedDiffEntry = {
-            path: ev.path,
-            before: ev.before,
-            after: ev.after,
-            unifiedDiff: ev.unifiedDiff,
-            hunks: ev.hunks,
-          };
-          const idx = prev.findIndex((d) => d.path === ev.path);
-          if (idx === -1) return [...prev, entry];
-          const copy = [...prev];
-          copy[idx] = entry;
-          return copy;
-        });
-        setActiveTab("diffs");
-        break;
-      }
-      case "diff.hunk_resolved": {
-        setDiffs((prev) =>
-          prev.map((d) => {
-            if (d.path !== ev.path) return d;
-            const nextHunks = d.hunks.map((h) =>
-              h.id === ev.hunkId ? { ...h, status: ev.resolution } : h,
-            );
-            const nextComments = ev.comment
-              ? {
-                  ...(d.comments ?? {}),
-                  [ev.hunkId]: [...(d.comments?.[ev.hunkId] ?? []), ev.comment],
-                }
-              : d.comments;
-            return { ...d, hunks: nextHunks, comments: nextComments };
-          }),
-        );
-        break;
-      }
-      case "canvas.render": {
-        setCanvases((prev) => {
-          const item: CanvasSurfaceItem = {
-            canvasId: ev.canvasId,
-            sessionId: ev.sessionId,
-            kind: ev.kind,
-            entrypoint: ev.entrypoint,
-            title: ev.title,
-            resourceUri: ev.resourceUri,
-            serverName: ev.serverName,
-            html: ev.html,
-            metadata: ev.metadata,
-          };
-          const idx = prev.findIndex((c) => c.canvasId === ev.canvasId);
-          if (idx === -1) return [...prev, item];
-          const copy = [...prev];
-          copy[idx] = item;
-          return copy;
-        });
-        setActiveCanvasId(ev.canvasId);
-        if (ev.entrypoint !== "inline") {
-          setActiveTab("canvas");
-        }
-        break;
-      }
-      case "canvas.update": {
-        setCanvases((prev) =>
-          prev.map((c) => {
-            if (c.canvasId !== ev.canvasId) return c;
-            const html =
-              typeof ev.payload.html === "string" ? ev.payload.html : c.html;
-            return { ...c, html };
-          }),
-        );
-        break;
-      }
-      case "mode.changed": {
-        setMode(ev.mode);
-        break;
-      }
-      case "model.changed": {
-        setModelId(ev.modelId);
-        break;
-      }
-      case "checkpoint.created": {
-        void clientRef.current
-          ?.listCheckpoints(ev.sessionId)
-          .then(setCheckpoints)
-          .catch(() => {});
-        break;
-      }
-      case "session.rewound": {
-        setCanRedo(true);
-        void clientRef.current
-          ?.listCheckpoints(ev.sessionId)
-          .then(setCheckpoints)
-          .catch(() => {});
-        break;
-      }
-      case "subagent.spawned": {
-        setSubagents((prev) => [
-          ...prev.filter((s) => s.childSessionId !== ev.childSessionId),
-          {
-            childSessionId: ev.childSessionId,
-            role: ev.role,
-            status: "running",
-            depth: ev.depth,
-          },
-        ]);
-        break;
-      }
-      case "subagent.completed": {
-        setSubagents((prev) =>
-          prev.map((s) =>
-            s.childSessionId === ev.childSessionId
-              ? {
-                  ...s,
-                  status: ev.ok ? "completed" : "failed",
-                  summary: ev.summary,
-                }
-              : s,
-          ),
-        );
-        break;
-      }
-      case "permission.requested": {
-        setPendingPermission({
-          requestId: ev.requestId,
-          sessionId: ev.sessionId,
-          turnId: ev.turnId,
-          toolName: ev.toolName,
-          args: ev.args,
-          reason: ev.reason,
-        });
-        break;
-      }
-      case "permission.resolved": {
-        setPendingPermission((curr) =>
-          curr?.requestId === ev.requestId ? null : curr,
-        );
-        break;
-      }
-      case "mode.changed": {
-        setMode(ev.mode);
-        break;
-      }
-      case "model.changed": {
-        setModelId(ev.modelId);
-        setAvailableModels((prev) =>
-          mergeAvailableModels(ev.modelId, [], prev),
-        );
-        break;
-      }
-      default:
-        break;
+      setFsTree(tree);
+    } finally {
+      setFsLoading(false);
     }
   }, []);
+
+  const refreshExtensionsData = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    const [cat, regs, ags, sks, mcps, sp, cron] = await Promise.all([
+      client.listMarketplaceCatalog().catch(() => []),
+      client.listRegistries().catch(() => []),
+      client.listAgents().catch(() => []),
+      client.listSkills().catch(() => []),
+      client.listMcpServers().catch(() => []),
+      client.listSpaces().catch(() => []),
+      client.listCronJobs().catch(() => ({ jobs: [] })),
+    ]);
+    setCatalog(cat);
+    setRegistries(regs);
+    setRegisteredAgents(ags);
+    setSkills(sks);
+    setMcpServers(mcps);
+    setSpaces(sp);
+    setCronJobs(cron.jobs ?? []);
+  }, []);
+
+  const handleHarnessEvent = useCallback(
+    (ev: HarnessEvent) => {
+      switch (ev.type) {
+        case "turn.started": {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `asst-${ev.turnId}`,
+              role: "assistant",
+              text: "",
+              turnId: ev.turnId,
+              toolCalls: [],
+              timestamp: ev.timestamp,
+            },
+          ]);
+          break;
+        }
+        case "thinking.delta": {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === `asst-${ev.turnId}`
+                ? { ...m, thinking: (m.thinking ?? "") + ev.delta }
+                : m,
+            ),
+          );
+          break;
+        }
+        case "text.delta": {
+          setMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === `asst-${ev.turnId}`);
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  id: `asst-${ev.turnId}`,
+                  role: "assistant",
+                  text: ev.delta,
+                  turnId: ev.turnId,
+                },
+              ];
+            }
+            const copy = [...prev];
+            const existing = copy[idx]!;
+            copy[idx] = { ...existing, text: existing.text + ev.delta };
+            return copy;
+          });
+          break;
+        }
+        case "turn.completed": {
+          if (ev.usage) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === `asst-${ev.turnId}` ? { ...m, usage: ev.usage } : m,
+              ),
+            );
+          }
+          void refreshWorkspaceData();
+          break;
+        }
+        case "turn.failed": {
+          setMessages((prev) => [
+            ...prev.filter(
+              (m) => !(m.id === `asst-${ev.turnId}` && m.text.length === 0),
+            ),
+            {
+              id: `err-${ev.turnId}-${ev.timestamp}`,
+              role: "system",
+              text: `Turn failed: ${ev.error}`,
+            },
+          ]);
+          break;
+        }
+        case "tool.call_started": {
+          const argsPreview = JSON.stringify(ev.args);
+          setTerminalEntries((prev) => [
+            ...prev,
+            {
+              id: ev.toolCallId,
+              toolName: ev.toolName,
+              status: "running",
+              argsPreview,
+              timestamp: ev.timestamp,
+            },
+          ]);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === `asst-${ev.turnId}`
+                ? {
+                    ...m,
+                    toolCalls: [
+                      ...(m.toolCalls ?? []),
+                      {
+                        id: ev.toolCallId,
+                        turnId: ev.turnId,
+                        toolName: ev.toolName,
+                        argsPreview,
+                        status: "running",
+                      },
+                    ],
+                  }
+                : m,
+            ),
+          );
+          break;
+        }
+        case "tool.call_completed": {
+          const output = ev.error ?? ev.resultPreview;
+          setTerminalEntries((prev) => {
+            const idx = prev.findIndex((item) => item.id === ev.toolCallId);
+            const updated: TerminalLogEntry = {
+              id: ev.toolCallId,
+              toolName: ev.toolName,
+              status: ev.ok ? "completed" : "failed",
+              output,
+              durationMs: ev.durationMs,
+              timestamp: ev.timestamp,
+              argsPreview: idx >= 0 ? prev[idx]?.argsPreview : undefined,
+            };
+            if (idx === -1) return [...prev, updated];
+            const copy = [...prev];
+            copy[idx] = updated;
+            return copy;
+          });
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === `asst-${ev.turnId}`
+                ? {
+                    ...m,
+                    toolCalls: (m.toolCalls ?? []).map((card) =>
+                      card.id === ev.toolCallId
+                        ? {
+                            ...card,
+                            status: ev.ok ? "completed" : "failed",
+                            output,
+                            durationMs: ev.durationMs,
+                          }
+                        : card,
+                    ),
+                  }
+                : m,
+            ),
+          );
+          break;
+        }
+        case "diff.proposed": {
+          setDiffs((prev) => {
+            const entry: ProposedDiffEntry = {
+              path: ev.path,
+              before: ev.before,
+              after: ev.after,
+              unifiedDiff: ev.unifiedDiff,
+              hunks: ev.hunks,
+            };
+            const idx = prev.findIndex((d) => d.path === ev.path);
+            if (idx === -1) return [...prev, entry];
+            const copy = [...prev];
+            copy[idx] = entry;
+            return copy;
+          });
+          setInspectorTab("diffs");
+          setInspectorVisible(true);
+          break;
+        }
+        case "diff.hunk_resolved": {
+          setDiffs((prev) =>
+            prev.map((d) => {
+              if (d.path !== ev.path) return d;
+              const nextHunks = d.hunks.map((h) =>
+                h.id === ev.hunkId ? { ...h, status: ev.resolution } : h,
+              );
+              const nextComments = ev.comment
+                ? {
+                    ...(d.comments ?? {}),
+                    [ev.hunkId]: [
+                      ...(d.comments?.[ev.hunkId] ?? []),
+                      ev.comment,
+                    ],
+                  }
+                : d.comments;
+              return { ...d, hunks: nextHunks, comments: nextComments };
+            }),
+          );
+          break;
+        }
+        case "canvas.render": {
+          setCanvases((prev) => {
+            const item: CanvasSurfaceItem = {
+              canvasId: ev.canvasId,
+              sessionId: ev.sessionId,
+              kind: ev.kind,
+              entrypoint: ev.entrypoint,
+              title: ev.title,
+              resourceUri: ev.resourceUri,
+              serverName: ev.serverName,
+              html: ev.html,
+              metadata: ev.metadata,
+            };
+            const idx = prev.findIndex((c) => c.canvasId === ev.canvasId);
+            if (idx === -1) return [...prev, item];
+            const copy = [...prev];
+            copy[idx] = item;
+            return copy;
+          });
+          setActiveCanvasId(ev.canvasId);
+          setInspectorTab("canvas");
+          setInspectorVisible(true);
+          break;
+        }
+        case "canvas.update": {
+          setCanvases((prev) =>
+            prev.map((c) => {
+              if (c.canvasId !== ev.canvasId) return c;
+              const html =
+                typeof ev.payload.html === "string" ? ev.payload.html : c.html;
+              return { ...c, html };
+            }),
+          );
+          break;
+        }
+        case "mode.changed": {
+          setMode(ev.mode);
+          break;
+        }
+        case "model.changed": {
+          setModelId(ev.modelId);
+          setAvailableModels((prev) =>
+            mergeAvailableModels(ev.modelId, [], prev),
+          );
+          break;
+        }
+        case "checkpoint.created": {
+          void clientRef.current
+            ?.listCheckpoints(ev.sessionId)
+            .then(setCheckpoints)
+            .catch(() => {});
+          break;
+        }
+        case "session.rewound": {
+          setCanRedo(true);
+          void clientRef.current
+            ?.listCheckpoints(ev.sessionId)
+            .then(setCheckpoints)
+            .catch(() => {});
+          void refreshWorkspaceData();
+          break;
+        }
+        case "subagent.spawned": {
+          setSubagents((prev) => [
+            ...prev.filter((s) => s.childSessionId !== ev.childSessionId),
+            {
+              childSessionId: ev.childSessionId,
+              role: ev.role,
+              status: "running",
+              depth: ev.depth,
+            },
+          ]);
+          break;
+        }
+        case "subagent.completed": {
+          setSubagents((prev) =>
+            prev.map((s) =>
+              s.childSessionId === ev.childSessionId
+                ? {
+                    ...s,
+                    status: ev.ok ? "completed" : "failed",
+                    summary: ev.summary,
+                  }
+                : s,
+            ),
+          );
+          break;
+        }
+        case "permission.requested": {
+          setPendingPermission({
+            requestId: ev.requestId,
+            sessionId: ev.sessionId,
+            turnId: ev.turnId,
+            toolName: ev.toolName,
+            args: ev.args,
+            reason: ev.reason,
+          });
+          break;
+        }
+        case "permission.resolved": {
+          setPendingPermission((curr) =>
+            curr?.requestId === ev.requestId ? null : curr,
+          );
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    [refreshWorkspaceData],
+  );
 
   const connectAndHydrate = useCallback(
     async (targetUrl: string, sessionId: string, token?: string) => {
@@ -403,181 +573,375 @@ export function App({
           );
         }
         setStatusNote("");
+        await Promise.all([refreshWorkspaceData(), refreshExtensionsData()]);
       } catch (err) {
         setStatusNote(
-          err instanceof Error ? err.message : "Daemon offline — awaiting connection",
+          err instanceof Error
+            ? err.message
+            : "Daemon offline — awaiting connection",
         );
       }
     },
-    [],
+    [refreshExtensionsData, refreshWorkspaceData],
   );
 
   useEffect(() => {
     let active = true;
-    void fetchTauriDaemonConnection().then((conn) => {
-      if (!active) return;
-      if (conn) {
-        setDaemonUrl(conn.url);
-        setDaemonToken(conn.token);
+    const bridge = getElectronDesktopBridge();
+
+    void fetchDesktopWindowInfo(bridge).then((info) => {
+      if (active) {
+        setIsMac(info.platform === "darwin");
       }
-      setTauriResolved(true);
     });
 
-    const unlistenDeepLinks = listenTauriDeepLinks((payload) => {
-      if (payload.intent === "install") {
-        const scope =
-          payload.scope === "user" ||
-          payload.scope === "project" ||
-          payload.scope === "local" ||
-          payload.scope === "managed"
-            ? payload.scope
-            : undefined;
-        const params = new URLSearchParams({
-          type: payload.kind,
-          id: payload.id,
-        });
-        if (payload.source) params.set("source", payload.source);
-        if (scope) params.set("scope", scope);
-        setInstallConfirm({
-          type: payload.kind,
-          id: payload.id,
-          ...(payload.source ? { source: payload.source } : {}),
-          ...(scope ? { scope } : {}),
-          rawUri: `harness://install?${params.toString()}`,
-        });
+    void fetchDesktopDaemonConnection(bridge).then((conn) => {
+      if (!active) return;
+      if (conn) {
+        setDaemonUrl(conn.daemonUrl);
+        setDaemonToken(conn.daemonToken);
+        setDaemonManaged(conn.managed);
+        if (conn.workspaceDir) {
+          setWorkspaceDir(conn.workspaceDir);
+        }
       }
+      setBridgeResolved(true);
     });
+
+    if (bridge?.getDaemonLogs) {
+      void bridge.getDaemonLogs().then((logs) => {
+        if (active) setDaemonLogs(logs);
+      });
+    }
+
+    const unlistenLogs = bridge?.onDaemonLog
+      ? bridge.onDaemonLog((entry) => {
+          setDaemonLogs((prev) => [...prev.slice(-249), entry]);
+        })
+      : () => {};
+
+    const unlistenDeepLinks = listenDesktopDeepLinks((payload) => {
+      setInstallConfirm(payload);
+    }, bridge);
 
     return () => {
       active = false;
+      unlistenLogs();
       unlistenDeepLinks();
     };
   }, []);
 
   useEffect(() => {
-    if (!tauriResolved) {
-      return;
-    }
     const client = clientRef.current!;
     const unsubEvent = client.onEvent(handleHarnessEvent);
-    const unsubPerm = client.onPermissionRequest((req) =>
-      setPendingPermission(req),
-    );
-    const unsubConn = client.onConnectionChange(setConnectionState);
+    const unsubState = client.onConnectionChange(setConnectionState);
+    const unsubPerm = client.onPermissionRequest(setPendingPermission);
 
-    void connectAndHydrate(daemonUrl, activeSessionId, daemonToken);
+    if (bridgeResolved) {
+      void connectAndHydrate(daemonUrl, activeSessionId, daemonToken);
+    }
 
     return () => {
       unsubEvent();
+      unsubState();
       unsubPerm();
-      unsubConn();
       client.disconnect();
     };
-  }, [connectAndHydrate, daemonUrl, daemonToken, tauriResolved, activeSessionId, handleHarnessEvent]);
+  }, [
+    activeSessionId,
+    bridgeResolved,
+    connectAndHydrate,
+    daemonToken,
+    daemonUrl,
+    handleHarnessEvent,
+  ]);
 
-  const inlineCanvases = useMemo(
-    () => canvases.filter((c) => c.entrypoint === "inline"),
-    [canvases],
+  const applyLayoutPreset = useCallback((preset: LayoutPreset) => {
+    setLayoutPreset(preset);
+    if (preset === "agent") {
+      setInspectorVisible(false);
+    } else if (preset === "ide") {
+      setSidebarVisible(true);
+      setBottomVisible(true);
+    } else if (preset === "review") {
+      setInspectorVisible(true);
+      setInspectorTab("diffs");
+    }
+  }, []);
+
+  const handleOpenFile = useCallback(async (relPath: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    try {
+      const file = await client.readFsFile(relPath);
+      const name = file.path.split("/").pop() ?? file.path;
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((t) => t.path === file.path);
+        const tab: OpenEditorTab = {
+          path: file.path,
+          name,
+          content: file.content,
+          savedContent: file.content,
+          language: file.language,
+          binary: file.binary,
+          dirty: false,
+        };
+        if (idx === -1) return [...prev, tab];
+        return prev;
+      });
+      setActiveEditorPath(file.path);
+      setLayoutPreset((curr) => (curr === "agent" ? "ide" : curr));
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleSaveEditorTab = useCallback(async (relPath: string) => {
+    const tab = openTabs.find((t) => t.path === relPath);
+    if (!tab || !tab.dirty) return;
+    try {
+      await clientRef.current?.writeFsFile(tab.path, tab.content);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === tab.path
+            ? { ...t, savedContent: t.content, dirty: false }
+            : t,
+        ),
+      );
+      void refreshWorkspaceData();
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  }, [openTabs, refreshWorkspaceData]);
+
+  const handlePickWorkspace = useCallback(async () => {
+    const selected = await pickWorkspaceDirectory();
+    if (!selected) return;
+    try {
+      const info = await clientRef.current?.setWorkspace(selected);
+      if (info) {
+        setWorkspaceDir(info.workspaceDir);
+        setGitStatus(info.git);
+        setOpenTabs([]);
+        setActiveEditorPath(undefined);
+        await refreshWorkspaceData();
+      }
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  }, [refreshWorkspaceData]);
+
+  const handleNewSession = useCallback(
+    async (environment: SessionEnvironment = "local") => {
+      const client = clientRef.current!;
+      try {
+        const created = await client.createSession({
+          title: `${environment.toUpperCase()} Thread`,
+          channel: "web",
+          workspaceDir: workspaceDir ?? undefined,
+          metadata: { environment },
+        });
+        setSessions((prev) => [created, ...prev]);
+        setActiveSessionId(created.id);
+        setMessages([]);
+        setActivityView("agent");
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [workspaceDir],
   );
 
-  const handleSubmitPrompt = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const input = promptDraft.trim();
-    if (!input) return;
-    setPromptDraft("");
+  // Keyboard shortcuts + Electron native menu commands
+  useEffect(() => {
+    const handleMenuCommand = (cmd: string) => {
+      switch (cmd) {
+        case "command-palette":
+          setPaletteOpen((v) => !v);
+          break;
+        case "new-thread":
+          void handleNewSession("local");
+          break;
+        case "open-workspace":
+          void handlePickWorkspace();
+          break;
+        case "save-file":
+          if (activeEditorPath) void handleSaveEditorTab(activeEditorPath);
+          break;
+        case "close-tab":
+          if (activeEditorPath) {
+            setOpenTabs((prev) => prev.filter((t) => t.path !== activeEditorPath));
+            setActiveEditorPath(undefined);
+          }
+          break;
+        case "toggle-sidebar":
+          setSidebarVisible((v) => !v);
+          break;
+        case "toggle-terminal":
+          setBottomVisible((v) => !v);
+          break;
+        case "toggle-inspector":
+          setInspectorVisible((v) => !v);
+          break;
+        case "layout-agent":
+          applyLayoutPreset("agent");
+          break;
+        case "layout-ide":
+          applyLayoutPreset("ide");
+          break;
+        case "layout-review":
+          applyLayoutPreset("review");
+          break;
+        case "view-agent":
+          setActivityView("agent");
+          setSidebarVisible(true);
+          break;
+        case "view-explorer":
+          setActivityView("explorer");
+          setSidebarVisible(true);
+          break;
+        case "view-git":
+          setActivityView("git");
+          setSidebarVisible(true);
+          break;
+        case "view-marketplace":
+          setActivityView("marketplace");
+          setSidebarVisible(true);
+          break;
+        case "view-spaces":
+          setActivityView("spaces");
+          setSidebarVisible(true);
+          break;
+        case "view-automations":
+          setActivityView("automations");
+          setSidebarVisible(true);
+          break;
+        case "view-settings":
+          setActivityView("settings");
+          setSidebarVisible(true);
+          break;
+      }
+    };
+
+    const unlistenMenu = listenDesktopMenuCommands(handleMenuCommand);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const meta = e.metaKey || e.ctrlKey;
+      if (meta && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (meta && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarVisible((v) => !v);
+      } else if ((meta && e.key.toLowerCase() === "j") || (e.ctrlKey && e.key === "`")) {
+        e.preventDefault();
+        setBottomVisible((v) => !v);
+      } else if (meta && e.shiftKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        setInspectorVisible((v) => !v);
+      } else if (e.key === "Escape" && paletteOpen) {
+        setPaletteOpen(false);
+      }
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("keydown", onKeyDown);
+    }
+    return () => {
+      unlistenMenu();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("keydown", onKeyDown);
+      }
+    };
+  }, [
+    activeEditorPath,
+    applyLayoutPreset,
+    handleNewSession,
+    handlePickWorkspace,
+    handleSaveEditorTab,
+    paletteOpen,
+  ]);
+
+  const handleSendPrompt = async (overridePrompt?: string) => {
+    const rawText = (overridePrompt ?? promptDraft).trim();
+    if (!rawText) return;
+    if (!overridePrompt) setPromptDraft("");
+
+    const filesPrefix =
+      attachedFiles.length > 0
+        ? `[Attached workspace files: ${attachedFiles.join(", ")}]\n\n`
+        : "";
+    const finalInput = `${filesPrefix}${rawText}`;
+    const usedAttachments = [...attachedFiles];
+    setAttachedFiles([]);
 
     setMessages((prev) => [
       ...prev,
-      { id: `user-${Date.now()}`, role: "user", text: input },
+      {
+        id: `usr-${Date.now()}`,
+        role: "user",
+        text: rawText,
+        attachedFiles: usedAttachments,
+        timestamp: Date.now(),
+      },
     ]);
 
-    if (input.startsWith("/mode ")) {
-      const next = input.slice("/mode ".length).trim() as ApprovalMode;
-      if (APPROVAL_MODES.includes(next)) {
-        await handleModeChange(next);
-      }
-      return;
-    }
-    if (input.startsWith("/model ")) {
-      const nextModel = input.slice("/model ".length).trim();
-      if (nextModel) {
-        await handleModelChange(nextModel);
-      }
-      return;
-    }
-
     try {
-      await clientRef.current?.submitTurn(activeSessionId, input);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setMessages((prev) => {
-        const last = prev[prev.length - 1];
-        if (last?.role === "system" && last.text.includes(message)) {
-          return prev;
-        }
-        return [
-          ...prev,
-          {
-            id: `sys-${Date.now()}`,
-            role: "system",
-            text: message,
-          },
-        ];
+      await clientRef.current!.submitTurn(activeSessionId, finalInput, {
+        mode: queueMode,
+        workspaceDir: workspaceDir ?? undefined,
       });
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `sys-${Date.now()}`,
+          role: "system",
+          text: `Failed to submit turn: ${err instanceof Error ? err.message : String(err)}`,
+        },
+      ]);
     }
   };
 
   const handleModeChange = async (nextMode: ApprovalMode) => {
     setMode(nextMode);
     try {
-      await clientRef.current?.setMode(activeSessionId, nextMode);
+      await clientRef.current!.setMode(activeSessionId, nextMode);
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleModelChange = async (nextModelId: string) => {
-    setModelId(nextModelId);
+  const handleModelChange = async (nextModel: string) => {
+    setModelId(nextModel);
     try {
-      const res = await clientRef.current?.setModel(activeSessionId, nextModelId);
-      if (res?.modelId) setModelId(res.modelId);
+      await clientRef.current!.setModel(activeSessionId, nextModel);
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleNewSession = async (environment: SessionEnvironment) => {
-    const title =
-      environment === "worktree"
-        ? "Worktree Session"
-        : environment === "cloud"
-          ? "Cloud Space Session"
-          : "Local Session";
+  const handleInspectGitDiff = async (filePath: string) => {
     try {
-      const created = await clientRef.current?.createSession({
-        title,
-        metadata: { environment },
-      });
-      if (created) {
-        setSessions((prev) => [created, ...prev]);
-        setActiveSessionId(created.id);
-        setMessages([]);
-        clientRef.current?.subscribeSession(created.id);
-      }
-    } catch {
-      const localFallback: DesktopSessionRecord = {
-        id: `local-${Date.now()}`,
-        title,
-        channel: "web",
-        workspaceDir: null,
-        headEntryId: null,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        metadata: { environment },
+      const diff = await clientRef.current!.getGitDiff(filePath);
+      const entry: ProposedDiffEntry = {
+        path: diff.path ?? filePath,
+        before: diff.before,
+        after: diff.after,
+        unifiedDiff: diff.unifiedDiff,
+        hunks: [],
       };
-      setSessions((prev) => [localFallback, ...prev]);
-      setActiveSessionId(localFallback.id);
-      setMessages([]);
+      setDiffs((prev) => {
+        const idx = prev.findIndex((d) => d.path === entry.path);
+        if (idx === -1) return [entry, ...prev];
+        const copy = [...prev];
+        copy[idx] = entry;
+        return copy;
+      });
+      setInspectorTab("diffs");
+      setInspectorVisible(true);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -604,8 +968,9 @@ export function App({
         };
       }),
     );
+
     try {
-      await clientRef.current?.resolveDiffHunk({
+      await clientRef.current!.resolveDiffHunk({
         sessionId: activeSessionId,
         path,
         hunkId,
@@ -617,258 +982,538 @@ export function App({
     }
   };
 
-  const handleResolvePermission = async (
-    requestId: string,
-    decision: PermissionDecision,
-  ) => {
+  const handlePermissionDecision = async (decision: PermissionDecision) => {
+    if (!pendingPermission) return;
+    const reqId = pendingPermission.requestId;
     setPendingPermission(null);
     try {
-      await clientRef.current?.respondPermission(requestId, decision);
+      await clientRef.current!.respondPermission(reqId, decision);
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleConfirmInstall = async (
-    confirmation: InstallDeepLinkConfirmation,
-  ) => {
+  const handleRewind = async (checkpointId: string) => {
+    try {
+      const res = await clientRef.current!.rewindCheckpoint(
+        activeSessionId,
+        checkpointId,
+        rewindScope,
+      );
+      setCanRedo(res.canRedo);
+      const updated = await clientRef.current!.listCheckpoints(activeSessionId);
+      setCheckpoints(updated);
+      void refreshWorkspaceData();
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRedo = async () => {
+    const latest = checkpoints[checkpoints.length - 1];
+    if (!latest) return;
+    await handleRewind(latest.id);
+    setCanRedo(false);
+  };
+
+  const handleConfirmInstall = async () => {
+    if (!installConfirm) return;
+    const item = installConfirm;
     setInstallConfirm(null);
     try {
       const scope =
-        confirmation.scope === "project" ||
-        confirmation.scope === "local" ||
-        confirmation.scope === "managed"
-          ? confirmation.scope
+        item.scope === "user" ||
+        item.scope === "project" ||
+        item.scope === "local" ||
+        item.scope === "managed"
+          ? item.scope
           : "user";
-      await clientRef.current?.installPlugin({
-        id: confirmation.id,
-        scope,
-      });
-      setStatusNote(`Installed ${confirmation.id}`);
+      await clientRef.current!.installPlugin({ id: item.id, scope });
+      setStatusNote(`Installed ${item.id} (${scope})`);
+      await refreshExtensionsData();
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const activeTab =
+    openTabs.find((t) => t.path === activeEditorPath) ?? openTabs[0];
+
+  const renderLeftSidebar = () => {
+    switch (activityView) {
+      case "explorer":
+        return (
+          <FileExplorer
+            workspaceDir={workspaceDir}
+            nodes={fsTree}
+            gitFiles={gitStatus.files}
+            activeFilePath={activeTab?.path}
+            loading={fsLoading}
+            onRefresh={() => void refreshWorkspaceData()}
+            onOpenFolder={() => void handlePickWorkspace()}
+            onOpenFile={(p) => void handleOpenFile(p)}
+            onAttachFile={(p) =>
+              setAttachedFiles((prev) =>
+                prev.includes(p) ? prev : [...prev, p],
+              )
+            }
+          />
+        );
+      case "git":
+        return (
+          <GitPanel
+            gitStatus={gitStatus}
+            onRefresh={() => void refreshWorkspaceData()}
+            onInspectDiff={(p) => void handleInspectGitDiff(p)}
+            onOpenFile={(p) => void handleOpenFile(p)}
+          />
+        );
+      case "marketplace":
+        return (
+          <MarketplaceView
+            catalog={catalog}
+            registries={registries}
+            agents={registeredAgents}
+            skills={skills}
+            onRefresh={() => void refreshExtensionsData()}
+            onInstallPlugin={(id) =>
+              void clientRef.current
+                ?.installPlugin({ id, scope: "user" })
+                .then(() => refreshExtensionsData())
+            }
+            onRemovePlugin={(id) =>
+              void clientRef.current
+                ?.removePlugin(id, "user")
+                .then(() => refreshExtensionsData())
+            }
+            onAddRegistry={(name, pathOrUrl) =>
+              void clientRef.current
+                ?.addRegistry(
+                  name,
+                  pathOrUrl.startsWith("http") || pathOrUrl.startsWith("git@")
+                    ? { source: "git", url: pathOrUrl }
+                    : { source: "directory", path: pathOrUrl },
+                )
+                .then(() => refreshExtensionsData())
+            }
+          />
+        );
+      case "spaces":
+        return (
+          <SpacesView
+            spaces={spaces}
+            onRefresh={() => void refreshExtensionsData()}
+            onCreateSpace={(input) =>
+              void clientRef.current
+                ?.createSpace(input)
+                .then(() => refreshExtensionsData())
+            }
+            onDeleteSpace={(spaceId) =>
+              void clientRef.current
+                ?.deleteSpace(spaceId)
+                .then(() => refreshExtensionsData())
+            }
+            onSelectSpaceSession={(space) => {
+              setActiveSessionId(`space:${space.spaceId}`);
+              setActivityView("agent");
+            }}
+          />
+        );
+      case "automations":
+        return (
+          <AutomationsView
+            jobs={cronJobs}
+            onRefresh={() => void refreshExtensionsData()}
+            onCreateJob={(job) =>
+              void clientRef.current
+                ?.createCronJob(job)
+                .then(() => refreshExtensionsData())
+            }
+            onRunJob={(id) =>
+              void clientRef.current
+                ?.runCronJob(id)
+                .then(() => setStatusNote(`Triggered automation "${id}"`))
+            }
+            onDeleteJob={(id) =>
+              void clientRef.current
+                ?.deleteCronJob(id)
+                .then(() => refreshExtensionsData())
+            }
+          />
+        );
+      case "settings":
+        return (
+          <SettingsView
+            daemonUrl={daemonUrl}
+            daemonManaged={daemonManaged}
+            mode={mode}
+            approvalModes={APPROVAL_MODES}
+            modelId={modelId}
+            availableModels={availableModels}
+            mcpServers={mcpServers}
+            onSwitchDaemonTarget={(url, tok) => {
+              setDaemonUrl(url);
+              if (tok !== undefined) setDaemonToken(tok);
+              setDaemonManaged(false);
+            }}
+            onRestartManagedDaemon={() => {
+              const bridge = getElectronDesktopBridge();
+              if (!bridge?.restartDaemon) return;
+              void bridge.restartDaemon(workspaceDir ?? undefined).then((conn) => {
+                setDaemonUrl(conn.daemonUrl);
+                setDaemonToken(conn.daemonToken);
+                setDaemonManaged(conn.managed);
+              });
+            }}
+            onModeChange={(m) => void handleModeChange(m)}
+            onModelChange={(m) => void handleModelChange(m)}
+          />
+        );
+      case "agent":
+      default:
+        return (
+          <Sidebar
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            subagentItems={subagents}
+            daemonUrl={daemonUrl}
+            onSelectSession={setActiveSessionId}
+            onNewSession={(env) => void handleNewSession(env)}
+            onSwitchDaemonUrl={(nextUrl) => {
+              setDaemonUrl(nextUrl);
+              setDaemonManaged(false);
+            }}
+          />
+        );
     }
   };
 
   return (
-    <div className="workbench-shell">
-      <Sidebar
-        sessions={sessions}
-        activeSessionId={activeSessionId}
-        subagentItems={subagents}
+    <div className="workbench-root">
+      <TitleBar
+        isMac={isMac}
+        workspaceDir={workspaceDir}
+        gitStatus={gitStatus}
+        connectionState={connectionState}
         daemonUrl={daemonUrl}
-        onSelectSession={(id) => {
-          setActiveSessionId(id);
-          clientRef.current?.subscribeSession(id);
-        }}
-        onNewSession={(env) => void handleNewSession(env)}
-        onSwitchDaemonUrl={(nextUrl) => setDaemonUrl(nextUrl)}
+        layoutPreset={layoutPreset}
+        sidebarVisible={sidebarVisible}
+        bottomVisible={bottomVisible}
+        inspectorVisible={inspectorVisible}
+        onPickWorkspace={() => void handlePickWorkspace()}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+        onSelectLayout={applyLayoutPreset}
+        onToggleSidebar={() => setSidebarVisible((v) => !v)}
+        onToggleBottom={() => setBottomVisible((v) => !v)}
+        onToggleInspector={() => setInspectorVisible((v) => !v)}
       />
 
-      <main className="workbench-main">
-        <header className="workbench-header">
-          <div className="header-left">
-            <span
-              className={`conn-dot conn-${connectionState}`}
-              title={`Connection: ${connectionState}`}
-            />
-            <span className="session-pill">{activeSessionId}</span>
-            {statusNote && <span className="status-note">{statusNote}</span>}
-          </div>
+      <div className="workbench-body">
+        <ActivityBar
+          activeView={activityView}
+          gitChangesCount={gitStatus.files.length}
+          spacesCount={spaces.length}
+          cronCount={cronJobs.length}
+          onSelectView={(view) => {
+            if (view === activityView && sidebarVisible) {
+              setSidebarVisible(false);
+            } else {
+              setActivityView(view);
+              setSidebarVisible(true);
+            }
+          }}
+        />
 
-          <div className="header-controls">
-            <label className="inline-select-label">
-              <span>/mode</span>
-              <select
-                aria-label="Approval Mode"
-                className="select-input"
-                value={mode}
-                onChange={(e) =>
-                  void handleModeChange(e.target.value as ApprovalMode)
-                }
-              >
-                {APPROVAL_MODES.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </label>
+        <div className="workbench-split-host">
+          <Allotment>
+            {sidebarVisible && (
+              <Allotment.Pane preferredSize={276} minSize={210} maxSize={460}>
+                {renderLeftSidebar()}
+              </Allotment.Pane>
+            )}
 
-            <label className="inline-select-label">
-              <span>/model</span>
-              <select
-                aria-label="Model Selector"
-                className="select-input"
-                value={modelId}
-                onChange={(e) => void handleModelChange(e.target.value)}
-              >
-                {availableModels.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-        </header>
+            <Allotment.Pane>
+              <Allotment vertical>
+                <Allotment.Pane>
+                  {layoutPreset === "ide" ? (
+                    <Allotment>
+                      <Allotment.Pane minSize={280}>
+                        <MonacoCodeEditor
+                          tabs={openTabs}
+                          activePath={activeTab?.path}
+                          onSelectTab={setActiveEditorPath}
+                          onCloseTab={(p) =>
+                            setOpenTabs((prev) =>
+                              prev.filter((t) => t.path !== p),
+                            )
+                          }
+                          onChangeContent={(p, content) =>
+                            setOpenTabs((prev) =>
+                              prev.map((t) =>
+                                t.path === p
+                                  ? {
+                                      ...t,
+                                      content,
+                                      dirty: content !== t.savedContent,
+                                    }
+                                  : t,
+                              ),
+                            )
+                          }
+                          onSaveFile={(p) => void handleSaveEditorTab(p)}
+                          onAttachToAgent={(p) =>
+                            setAttachedFiles((prev) =>
+                              prev.includes(p) ? prev : [...prev, p],
+                            )
+                          }
+                          onCursorChange={setCursorPos}
+                        />
+                      </Allotment.Pane>
+                      <Allotment.Pane minSize={320} preferredSize="46%">
+                        <AgentChatPane
+                          session={activeSession}
+                          messages={messages}
+                          promptDraft={promptDraft}
+                          attachedFiles={attachedFiles}
+                          activeEditorPath={activeTab?.path}
+                          workspaceDir={workspaceDir}
+                          mode={mode}
+                          approvalModes={APPROVAL_MODES}
+                          modelId={modelId}
+                          availableModels={availableModels}
+                          queueMode={queueMode}
+                          statusNote={statusNote}
+                          onPromptDraftChange={setPromptDraft}
+                          onSendPrompt={(p) => void handleSendPrompt(p)}
+                          onRemoveAttachment={(p) =>
+                            setAttachedFiles((prev) => prev.filter((x) => x !== p))
+                          }
+                          onAttachActiveFile={() => {
+                            if (activeTab?.path) {
+                              setAttachedFiles((prev) =>
+                                prev.includes(activeTab.path)
+                                  ? prev
+                                  : [...prev, activeTab.path],
+                              );
+                            }
+                          }}
+                          onModeChange={(m) => void handleModeChange(m)}
+                          onModelChange={(m) => void handleModelChange(m)}
+                          onQueueModeChange={setQueueMode}
+                          onNewThread={() => void handleNewSession("local")}
+                          onOpenFilePath={(p) => void handleOpenFile(p)}
+                        />
+                      </Allotment.Pane>
+                    </Allotment>
+                  ) : layoutPreset === "review" && openTabs.length > 0 ? (
+                    <MonacoCodeEditor
+                      tabs={openTabs}
+                      activePath={activeTab?.path}
+                      onSelectTab={setActiveEditorPath}
+                      onCloseTab={(p) =>
+                        setOpenTabs((prev) => prev.filter((t) => t.path !== p))
+                      }
+                      onChangeContent={(p, content) =>
+                        setOpenTabs((prev) =>
+                          prev.map((t) =>
+                            t.path === p
+                              ? {
+                                  ...t,
+                                  content,
+                                  dirty: content !== t.savedContent,
+                                }
+                              : t,
+                          ),
+                        )
+                      }
+                      onSaveFile={(p) => void handleSaveEditorTab(p)}
+                      onAttachToAgent={(p) =>
+                        setAttachedFiles((prev) =>
+                          prev.includes(p) ? prev : [...prev, p],
+                        )
+                      }
+                      onCursorChange={setCursorPos}
+                    />
+                  ) : (
+                    <AgentChatPane
+                      session={activeSession}
+                      messages={messages}
+                      promptDraft={promptDraft}
+                      attachedFiles={attachedFiles}
+                      activeEditorPath={activeTab?.path}
+                      workspaceDir={workspaceDir}
+                      mode={mode}
+                      approvalModes={APPROVAL_MODES}
+                      modelId={modelId}
+                      availableModels={availableModels}
+                      queueMode={queueMode}
+                      statusNote={statusNote}
+                      onPromptDraftChange={setPromptDraft}
+                      onSendPrompt={(p) => void handleSendPrompt(p)}
+                      onRemoveAttachment={(p) =>
+                        setAttachedFiles((prev) => prev.filter((x) => x !== p))
+                      }
+                      onAttachActiveFile={() => {
+                        if (activeTab?.path) {
+                          setAttachedFiles((prev) =>
+                            prev.includes(activeTab.path)
+                              ? prev
+                              : [...prev, activeTab.path],
+                          );
+                        }
+                      }}
+                      onModeChange={(m) => void handleModeChange(m)}
+                      onModelChange={(m) => void handleModelChange(m)}
+                      onQueueModeChange={setQueueMode}
+                      onNewThread={() => void handleNewSession("local")}
+                      onOpenFilePath={(p) => void handleOpenFile(p)}
+                    />
+                  )}
+                </Allotment.Pane>
 
-        <div className="workbench-body">
-          <section className="chat-pane" aria-label="Conversation">
-            <div className="chat-stream">
-              {messages.length === 0 ? (
-                <div className="pane-empty">
-                  Start a turn, use `/mode` or `/model`, or inspect diffs and
-                  Plugin Canvases in the auxiliary pane.
-                </div>
-              ) : (
-                messages.map((msg) => (
-                  <div key={msg.id} className={`chat-msg chat-msg-${msg.role}`}>
-                    <div className="chat-msg-role">{msg.role}</div>
-                    <div className="chat-msg-body">{msg.text}</div>
+                {bottomVisible && (
+                  <Allotment.Pane preferredSize={210} minSize={110} maxSize={480}>
+                    <XtermTerminal
+                      activeTab={bottomTab}
+                      getPtyWsUrl={(cols, rows, cwd) =>
+                        clientRef.current!.getPtyWsUrl(cols, rows, cwd)
+                      }
+                      toolEntries={terminalEntries}
+                      daemonLogs={daemonLogs}
+                      workspaceDir={workspaceDir}
+                      onChangeTab={setBottomTab}
+                    />
+                  </Allotment.Pane>
+                )}
+              </Allotment>
+            </Allotment.Pane>
+
+            {inspectorVisible && (
+              <Allotment.Pane preferredSize={420} minSize={280}>
+                <aside className="aux-pane" aria-label="Workspace Inspector">
+                  <div className="aux-tabs" role="tablist">
+                    {(
+                      [
+                        { id: "diffs", label: `Diffs (${diffs.length})` },
+                        { id: "canvas", label: `Canvas (${canvases.length})` },
+                        {
+                          id: "checkpoints",
+                          label: `Checkpoints (${checkpoints.length})`,
+                        },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={inspectorTab === tab.id}
+                        className={`aux-tab ${inspectorTab === tab.id ? "active" : ""}`}
+                        onClick={() => setInspectorTab(tab.id)}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
                   </div>
-                ))
-              )}
 
-              {inlineCanvases.length > 0 && (
-                <div className="inline-canvas-strip">
-                  <CanvasHost
-                    surfaces={inlineCanvases}
-                    activeCanvasId={activeCanvasId}
-                    onSelectCanvas={setActiveCanvasId}
-                    onCanvasRpc={(canvasId, frame) =>
-                      clientRef.current?.sendCanvasRpc(canvasId, frame)
-                    }
-                    onOpenSidecar={(uri) =>
-                      setStatusNote(`Sidecar requested: ${uri}`)
-                    }
-                  />
-                </div>
-              )}
-            </div>
+                  <div className="aux-content">
+                    {inspectorTab === "diffs" && (
+                      <DiffViewer
+                        diffs={diffs}
+                        onResolveHunk={(p, h, r, c) =>
+                          void handleResolveHunk(p, h, r, c)
+                        }
+                        onSaveFileEdit={(filePath, content) => {
+                          setDiffs((prev) =>
+                            prev.map((d) =>
+                              d.path === filePath
+                                ? { ...d, after: content }
+                                : d,
+                            ),
+                          );
+                        }}
+                      />
+                    )}
 
-            <form className="composer" onSubmit={(e) => void handleSubmitPrompt(e)}>
-              <textarea
-                className="composer-input"
-                rows={2}
-                value={promptDraft}
-                onChange={(e) => setPromptDraft(e.target.value)}
-                placeholder="Ask Harness or type /mode, /model..."
-              />
-              <button type="submit" className="btn btn-primary">
-                Send
-              </button>
-            </form>
-          </section>
+                    {inspectorTab === "canvas" && (
+                      <CanvasHost
+                        surfaces={canvases}
+                        activeCanvasId={activeCanvasId}
+                        onSelectCanvas={setActiveCanvasId}
+                        onCanvasRpc={(canvasId: string, rpcFrame: Record<string, unknown>) =>
+                          clientRef.current!.sendCanvasRpc(canvasId, rpcFrame)
+                        }
+                      />
+                    )}
 
-          <aside className="aux-pane" aria-label="Auxiliary Workbench">
-            <div className="aux-tabs" role="tablist">
-              {(
-                [
-                  { id: "diffs", label: "Diffs", count: diffs.length },
-                  { id: "canvas", label: "Canvas", count: canvases.length },
-                  {
-                    id: "terminal",
-                    label: "Terminal",
-                    count: terminalEntries.length,
-                  },
-                  {
-                    id: "checkpoints",
-                    label: "Checkpoints",
-                    count: checkpoints.length,
-                  },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === tab.id}
-                  className={`aux-tab ${activeTab === tab.id ? "active" : ""}`}
-                  onClick={() => setActiveTab(tab.id)}
-                >
-                  <span>{tab.label}</span>
-                  {tab.count > 0 && <span className="badge">{tab.count}</span>}
-                </button>
-              ))}
-            </div>
-
-            <div className="aux-content">
-              {activeTab === "diffs" && (
-                <DiffViewer
-                  diffs={diffs}
-                  onResolveHunk={(path, hunkId, res, comment) =>
-                    void handleResolveHunk(path, hunkId, res, comment)
-                  }
-                />
-              )}
-              {activeTab === "canvas" && (
-                <CanvasHost
-                  surfaces={canvases}
-                  activeCanvasId={activeCanvasId}
-                  onSelectCanvas={setActiveCanvasId}
-                  onCanvasRpc={(canvasId, frame) =>
-                    clientRef.current?.sendCanvasRpc(canvasId, frame)
-                  }
-                  onOpenSidecar={(uri) =>
-                    setStatusNote(`Sidecar requested: ${uri}`)
-                  }
-                />
-              )}
-              {activeTab === "terminal" && (
-                <TerminalPane
-                  entries={terminalEntries}
-                  onClear={() => setTerminalEntries([])}
-                />
-              )}
-              {activeTab === "checkpoints" && (
-                <RewindDrawer
-                  checkpoints={checkpoints}
-                  scope={rewindScope}
-                  canRedo={canRedo}
-                  onScopeChange={setRewindScope}
-                  onRewind={(cpId, scope) => {
-                    void clientRef.current
-                      ?.rewindCheckpoint(activeSessionId, cpId, scope)
-                      .then((res) => {
-                        setCanRedo(Boolean(res.canRedo));
-                        return clientRef.current?.listCheckpoints(activeSessionId);
-                      })
-                      .then((list) => {
-                        if (list) setCheckpoints(list);
-                      })
-                      .catch((err) =>
-                        setStatusNote(
-                          err instanceof Error ? err.message : String(err),
-                        ),
-                      );
-                  }}
-                  onRedo={() => {
-                    void clientRef.current
-                      ?.submitTurn(activeSessionId, "/rewind redo")
-                      .catch(() => {});
-                  }}
-                  onFork={(cpId) => {
-                    void clientRef.current
-                      ?.submitTurn(activeSessionId, `/fork ${cpId}`)
-                      .catch(() => {});
-                  }}
-                />
-              )}
-            </div>
-          </aside>
+                    {inspectorTab === "checkpoints" && (
+                      <RewindDrawer
+                        checkpoints={checkpoints}
+                        scope={rewindScope}
+                        canRedo={canRedo}
+                        onScopeChange={setRewindScope}
+                        onRewind={(id) => void handleRewind(id)}
+                        onRedo={() => void handleRedo()}
+                        onFork={(checkpointId) => {
+                          setStatusNote(`Forked thread from checkpoint ${checkpointId.slice(0, 8)}`);
+                          void handleNewSession("local");
+                        }}
+                      />
+                    )}
+                  </div>
+                </aside>
+              </Allotment.Pane>
+            )}
+          </Allotment>
         </div>
-      </main>
+      </div>
+
+      <StatusBar
+        connectionState={connectionState}
+        gitStatus={gitStatus}
+        modelId={modelId}
+        mode={mode}
+        activeFilePath={activeTab?.path}
+        activeLanguage={activeTab?.language}
+        cursor={cursorPos}
+        onToggleTerminal={() => setBottomVisible((v) => !v)}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        files={fsTree}
+        sessions={sessions}
+        models={availableModels}
+        approvalModes={APPROVAL_MODES}
+        onClose={() => setPaletteOpen(false)}
+        onNewThread={() => void handleNewSession("local")}
+        onPickWorkspace={() => void handlePickWorkspace()}
+        onToggleSidebar={() => setSidebarVisible((v) => !v)}
+        onToggleBottom={() => setBottomVisible((v) => !v)}
+        onToggleInspector={() => setInspectorVisible((v) => !v)}
+        onSelectLayout={applyLayoutPreset}
+        onSelectView={(v) => {
+          setActivityView(v);
+          setSidebarVisible(true);
+        }}
+        onSelectSession={setActiveSessionId}
+        onOpenFile={(p) => void handleOpenFile(p)}
+        onSelectModel={(m) => void handleModelChange(m)}
+        onSelectMode={(m) => void handleModeChange(m)}
+      />
 
       <ApprovalModal
         permissionRequest={pendingPermission}
         installConfirmation={installConfirm}
-        onResolvePermission={(reqId, decision) =>
-          void handleResolvePermission(reqId, decision)
+        onResolvePermission={(_reqId, decision) =>
+          void handlePermissionDecision(decision)
         }
-        onConfirmInstall={(conf) => void handleConfirmInstall(conf)}
+        onConfirmInstall={() => void handleConfirmInstall()}
         onCancelInstall={() => setInstallConfirm(null)}
       />
     </div>
   );
 }
+
+export { applyHunkResolutions };

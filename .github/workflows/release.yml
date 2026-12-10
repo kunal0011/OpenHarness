@@ -169,24 +169,24 @@ jobs:
         include:
           - platform: darwin-arm64
             os: macos-latest
-            rust_target: aarch64-apple-darwin
             cli_asset: harness-darwin-arm64
-            sidecar_name: harness-daemon-aarch64-apple-darwin
+            sidecar_name: harness-daemon
+            eb_flags: --mac dmg zip --arm64
           - platform: darwin-x64
             os: macos-latest
-            rust_target: x86_64-apple-darwin
             cli_asset: harness-darwin-x64
-            sidecar_name: harness-daemon-x86_64-apple-darwin
+            sidecar_name: harness-daemon
+            eb_flags: --mac dmg zip --x64
           - platform: linux-x64
             os: ubuntu-latest
-            rust_target: x86_64-unknown-linux-gnu
             cli_asset: harness-linux-x64
-            sidecar_name: harness-daemon-x86_64-unknown-linux-gnu
+            sidecar_name: harness-daemon
+            eb_flags: --linux AppImage --x64
           - platform: windows-x64
             os: windows-latest
-            rust_target: x86_64-pc-windows-msvc
             cli_asset: harness-windows-x64.exe
-            sidecar_name: harness-daemon-x86_64-pc-windows-msvc.exe
+            sidecar_name: harness-daemon.exe
+            eb_flags: --win nsis msi --x64
 
     steps:
       - name: Checkout repository
@@ -197,36 +197,20 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
-
-      - name: Install Linux Tauri system dependencies
-        if: ${{ matrix.os == 'ubuntu-latest' }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev
-
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
-      - name: Download compiled CLI sidecar for externalBin
+      - name: Download compiled CLI sidecar for Electron resources
         uses: actions/download-artifact@v4
         with:
           name: cli-${{ matrix.cli_asset }}
-          path: apps/desktop/src-tauri/binaries
+          path: apps/desktop/resources/bin
 
-      - name: Stage CLI sidecar binary for Tauri externalBin
+      - name: Stage CLI sidecar binary for Electron extraResources
         shell: bash
         run: |
-          SRC="apps/desktop/src-tauri/binaries/${{ matrix.cli_asset }}"
-          DST="apps/desktop/src-tauri/binaries/${{ matrix.sidecar_name }}"
+          SRC="apps/desktop/resources/bin/${{ matrix.cli_asset }}"
+          DST="apps/desktop/resources/bin/${{ matrix.sidecar_name }}"
           mv "$SRC" "$DST"
           chmod +x "$DST" || true
 
@@ -246,43 +230,16 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${RUNNER_TEMP}" "$KEYCHAIN_PATH"
 
-      - name: Build Tauri v2 Desktop bundle
+      - name: Build Electron Desktop Workbench & installers
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID }}
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           bun run --cwd apps/desktop build
-          bunx --cwd apps/desktop @tauri-apps/cli@2 build --target "${{ matrix.rust_target }}"
-
-      - name: Sign, notarize, and staple macOS .app and .dmg bundles
-        if: ${{ matrix.os == 'macos-latest' && secrets.APPLE_DEVELOPER_ID != '' }}
-        env:
-          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
-          for app in "$BUNDLE_DIR"/macos/*.app; do
-            [ -d "$app" ] || continue
-            codesign --options runtime --timestamp \
-              --entitlements deploy/signing/entitlements.plist \
-              --deep --force --sign "$APPLE_DEVELOPER_ID" "$app"
-          done
-          for dmg in "$BUNDLE_DIR"/dmg/*.dmg; do
-            [ -f "$dmg" ] || continue
-            codesign --options runtime --timestamp --force --sign "$APPLE_DEVELOPER_ID" "$dmg"
-            xcrun notarytool submit "$dmg" \
-              --apple-id "$APPLE_ID" \
-              --password "$APPLE_APP_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" \
-              --wait
-            xcrun stapler staple "$dmg"
-          done
+          bunx --bun --cwd apps/desktop electron-builder --config electron-builder.yml ${{ matrix.eb_flags }} --publish never
 
       - name: Authenticode sign Windows Desktop installers (.msi / NSIS .exe)
         if: ${{ matrix.os == 'windows-latest' && secrets.WINDOWS_CERT_BASE64 != '' }}
@@ -296,11 +253,7 @@ jobs:
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
             Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) { throw "signtool.exe not found" }
-          $bundleRoot = "apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
-          $installers = @()
-          $installers += Get-ChildItem "$bundleRoot\msi\*.msi" -ErrorAction SilentlyContinue
-          $installers += Get-ChildItem "$bundleRoot\nsis\*.exe" -ErrorAction SilentlyContinue
-          foreach ($file in $installers) {
+          foreach ($file in Get-ChildItem "apps\desktop\dist-pack\Harness-*.exe", "apps\desktop\dist-pack\Harness-*.msi" -ErrorAction SilentlyContinue) {
             & $signtool sign /f $certPath /p $env:WINDOWS_CERT_PASSWORD `
               /fd sha256 /tr "http://timestamp.digicert.com" /td sha256 $file.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -311,16 +264,12 @@ jobs:
         with:
           name: desktop-${{ matrix.platform }}
           path: |
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/macos/*.app.tar.gz
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/macos/*.app.tar.gz.sig
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/msi/*.msi
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/msi/*.msi.sig
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe.sig
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/appimage/*.AppImage
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/appimage/*.AppImage.sig
-            apps/desktop/src-tauri/target/${{ matrix.rust_target }}/release/bundle/deb/*.deb
+            apps/desktop/dist-pack/*.dmg
+            apps/desktop/dist-pack/*.zip
+            apps/desktop/dist-pack/*.AppImage
+            apps/desktop/dist-pack/*.msi
+            apps/desktop/dist-pack/*.exe
+            apps/desktop/dist-pack/*.blockmap
           if-no-files-found: warn
 
   release:
@@ -368,7 +317,7 @@ jobs:
           shasum -a 256 harness-* *.dmg *.msi *.exe *.AppImage *.deb *.app.tar.gz 2>/dev/null | sort -k2 > SHA256SUMS.txt || true
           cat SHA256SUMS.txt
 
-      - name: Generate signed Tauri updater latest.json
+      - name: Generate release latest.json manifest
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
@@ -384,20 +333,17 @@ jobs:
 
           platforms = {}
           patterns = {
-              "darwin-aarch64": "release-assets/*aarch64*.app.tar.gz",
-              "darwin-x86_64": "release-assets/*x64*.app.tar.gz",
-              "linux-x86_64": "release-assets/*.AppImage",
-              "windows-x86_64": "release-assets/*-setup.exe",
+              "darwin-arm64": "release-assets/Harness-darwin-arm64.dmg",
+              "darwin-x64": "release-assets/Harness-darwin-x64.dmg",
+              "linux-x64": "release-assets/Harness-linux-x64.AppImage",
+              "windows-x64": "release-assets/Harness-windows-x64.msi",
           }
           for plat, pat in patterns.items():
               matches = sorted(glob.glob(pat))
               if not matches:
                   continue
               artifact = matches[0]
-              sig_path = artifact + ".sig"
-              signature = open(sig_path, "r", encoding="utf-8").read().strip() if os.path.exists(sig_path) else ""
               platforms[plat] = {
-                  "signature": signature,
                   "url": f"{base_url}/{os.path.basename(artifact)}",
               }
 

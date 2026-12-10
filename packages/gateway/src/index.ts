@@ -76,3 +76,20 @@ export {
   createCloudGatewayFromEnv,
   type CloudGatewayRuntime,
 } from "./cloud-entry";
+
+export {
+  WorkspaceAccessError,
+  detectMonacoLanguage,
+  getWorkspaceGitDiff,
+  getWorkspaceGitStatus,
+  listWorkspaceTree,
+  readWorkspaceFile,
+  resolveWorkspacePath,
+  writeWorkspaceFile,
+  type GitFileStatusEntry,
+  type WorkspaceFileReadResult,
+  type WorkspaceFileWriteResult,
+  type WorkspaceGitDiffResult,
+  type WorkspaceGitStatusResult,
+  type WorkspaceTreeNode,
+} from "./workspace-api";

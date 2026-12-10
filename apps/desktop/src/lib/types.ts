@@ -24,6 +24,21 @@ export type {
   TurnId,
 };
 
+export type ActivityView =
+  | "agent"
+  | "explorer"
+  | "git"
+  | "marketplace"
+  | "spaces"
+  | "automations"
+  | "settings";
+
+export type LayoutPreset = "agent" | "ide" | "review";
+
+export type BottomTab = "pty" | "tools" | "logs";
+
+export type InspectorTab = "diffs" | "canvas" | "checkpoints";
+
 export interface DesktopSessionRecord {
   id: SessionId;
   title: string | null;
@@ -100,5 +115,146 @@ export interface TerminalLogEntry {
   argsPreview?: string;
   output?: string;
   durationMs?: number;
+  timestamp: number;
+}
+
+export interface ToolCallCardItem {
+  id: string;
+  turnId?: string;
+  toolName: string;
+  argsPreview: string;
+  status: "running" | "completed" | "failed";
+  output?: string;
+  durationMs?: number;
+}
+
+export interface ChatMessageItem {
+  id: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  thinking?: string;
+  turnId?: string;
+  toolCalls?: ToolCallCardItem[];
+  attachedFiles?: string[];
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    costUsd?: number;
+  };
+  timestamp?: number;
+}
+
+export interface WorkspaceTreeNode {
+  name: string;
+  path: string;
+  type: "file" | "dir";
+  size?: number;
+  extension?: string;
+  children?: WorkspaceTreeNode[];
+}
+
+export interface GitFileStatusEntry {
+  path: string;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+}
+
+export interface GitStatusInfo {
+  isGitRepo: boolean;
+  branch: string | null;
+  ahead: number;
+  behind: number;
+  files: GitFileStatusEntry[];
+}
+
+export interface WorkspaceInfo {
+  workspaceDir: string;
+  git: GitStatusInfo;
+}
+
+export interface OpenEditorTab {
+  path: string;
+  name: string;
+  content: string;
+  savedContent: string;
+  language: string;
+  binary: boolean;
+  dirty: boolean;
+}
+
+export interface MarketplaceCatalogItem {
+  pluginId: string;
+  marketplace: string;
+  installed: boolean;
+  scope?: string;
+  entry: {
+    name: string;
+    version?: string;
+    description?: string;
+    author?: string;
+    source?: unknown;
+  };
+}
+
+export interface MarketplaceRegistryRecord {
+  name: string;
+  source: Record<string, unknown>;
+  scope: string;
+  pluginCount: number;
+}
+
+export interface RegisteredAgentSummary {
+  id: string;
+  name: string;
+  description?: string;
+  model?: string;
+  source?: string;
+  pluginId?: string;
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  filePath: string;
+  license?: string;
+}
+
+export interface McpServerSummary {
+  name: string;
+  tools: Array<{
+    name: string;
+    description?: string;
+    visibility?: string[];
+  }>;
+}
+
+export interface SpaceSummary {
+  spaceId: string;
+  name: string;
+  ownerId: string;
+  description?: string;
+  repoUrl?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  egressPolicy?: Record<string, unknown>;
+  pinnedDocs?: Array<{ docId: string; title: string }>;
+  members?: Array<{ userId: string; role: string }>;
+}
+
+export interface CronJobRecord {
+  id: string;
+  name?: string;
+  schedule?: string;
+  intervalMs?: number;
+  sessionId?: string;
+  prompt: string;
+  noAgent?: boolean;
+  enabled?: boolean;
+}
+
+export interface DaemonLogRecord {
+  stream: "stdout" | "stderr" | "system";
+  line: string;
   timestamp: number;
 }

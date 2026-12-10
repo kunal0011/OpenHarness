@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Hono } from "hono";
 import type { Server, ServerWebSocket } from "bun";
@@ -39,8 +40,10 @@ import {
   isSourceAllowedByPolicy,
   validateOfficialNameSource,
   type MarketplaceSource,
+  type McpManager,
   type PluginScope,
   type RegisteredAgent,
+  type SkillLoader,
 } from "@harness/extensibility";
 import type { ApprovalPolicyEngine } from "@harness/sandbox";
 import type {
@@ -60,8 +63,17 @@ import type {
   InboundMessage,
   OutboundTarget,
 } from "./channel-adapter";
-import type { CronScheduler } from "./cron";
+import type { CronJobDefinition, CronScheduler } from "./cron";
 import { PairingManager } from "./pairing";
+import {
+  WorkspaceAccessError,
+  getWorkspaceGitDiff,
+  getWorkspaceGitStatus,
+  listWorkspaceTree,
+  readWorkspaceFile,
+  resolveWorkspacePath,
+  writeWorkspaceFile,
+} from "./workspace-api";
 import {
   AuthMiddleware,
   ForbiddenError,
@@ -154,6 +166,8 @@ export interface GatewayServerOptions {
   orchestrator?: SubagentOrchestratorLike;
   marketplaceManager?: MarketplaceManager;
   agentRegistry?: AgentRegistry;
+  skillLoader?: SkillLoader;
+  mcpManager?: McpManager;
   tokenVault?: TokenVault;
   appBridgeHost?: AppBridgeHost;
   spaceManager?: SpaceManager;
@@ -192,12 +206,17 @@ export type GatewayServerConfig = GatewayServerOptions;
 
 /** Per-connection metadata attached to Bun WebSocket clients. */
 interface WsClientData {
+  kind?: "control" | "pty";
   clientId: string;
   sessionId?: SessionId;
   lastEventId?: number;
   lastSentEventId?: number;
   roomSpaceId?: string;
   actor?: ActorIdentity;
+  ptyCwd?: string;
+  ptyCols?: number;
+  ptyRows?: number;
+  ptyProc?: ReturnType<typeof Bun.spawn>;
 }
 
 interface PendingPermission {
@@ -400,11 +419,13 @@ export class GatewayServer implements GatewayHandle {
   private readonly approvalPolicyEngine?: ApprovalPolicyEngine;
   private readonly checkpointMgr?: CheckpointManager;
   private readonly shadowGitInstance?: ShadowGit;
-  private readonly workspaceDir?: string;
+  private workspaceDir?: string;
   private readonly modelReg?: ModelRegistry;
   private readonly orchestratorInstance?: SubagentOrchestratorLike;
   private readonly marketplaceMgr?: MarketplaceManager;
   private readonly agentReg?: AgentRegistry;
+  private readonly skillLoaderInstance?: SkillLoader;
+  private readonly mcpManagerInstance?: McpManager;
   private readonly tokenVaultInstance?: TokenVault;
   private readonly appBridgeHostInstance?: AppBridgeHost;
   private readonly spaceMgr?: SpaceManager;
@@ -475,6 +496,8 @@ export class GatewayServer implements GatewayHandle {
     this.orchestratorInstance = options.orchestrator;
     this.marketplaceMgr = options.marketplaceManager;
     this.agentReg = options.agentRegistry;
+    this.skillLoaderInstance = options.skillLoader;
+    this.mcpManagerInstance = options.mcpManager;
     this.tokenVaultInstance = options.tokenVault;
     this.appBridgeHostInstance = options.appBridgeHost;
     this.spaceMgr = options.spaceManager;
@@ -638,6 +661,45 @@ export class GatewayServer implements GatewayHandle {
           }
           return new Response("WebSocket upgrade failed", { status: 400 });
         }
+        if (url.pathname === "/ws/pty") {
+          if (
+            self.daemonToken &&
+            !self.isValidDaemonToken(self.extractDaemonToken(req.headers, url))
+          ) {
+            return new Response("Unauthorized", { status: 401 });
+          }
+          const baseWorkspace = self.workspaceDir ?? process.cwd();
+          let ptyCwd = baseWorkspace;
+          const requestedCwd = url.searchParams.get("cwd");
+          if (requestedCwd && requestedCwd.trim().length > 0) {
+            try {
+              ptyCwd = resolveWorkspacePath(baseWorkspace, requestedCwd);
+            } catch {
+              return new Response("Invalid PTY working directory", { status: 403 });
+            }
+          }
+          const rawCols = Number.parseInt(url.searchParams.get("cols") ?? "80", 10);
+          const rawRows = Number.parseInt(url.searchParams.get("rows") ?? "24", 10);
+          const ptyCols = Number.isFinite(rawCols)
+            ? Math.max(10, Math.min(400, rawCols))
+            : 80;
+          const ptyRows = Number.isFinite(rawRows)
+            ? Math.max(4, Math.min(160, rawRows))
+            : 24;
+          const upgraded = server.upgrade(req, {
+            data: {
+              kind: "pty",
+              clientId: crypto.randomUUID(),
+              ptyCwd,
+              ptyCols,
+              ptyRows,
+            },
+          });
+          if (upgraded) {
+            return undefined;
+          }
+          return new Response("PTY WebSocket upgrade failed", { status: 400 });
+        }
         return self.app.fetch(req);
       },
       websocket: {
@@ -740,8 +802,9 @@ export class GatewayServer implements GatewayHandle {
     }
     this.sseStreams.clear();
 
-    // Close active WS clients
+    // Close active WS clients (and kill any active PTY shells)
     for (const ws of Array.from(this.wsClients)) {
+      this.cleanupPtyClient(ws);
       try {
         ws.close(1001, closeReason);
       } catch {
@@ -1231,16 +1294,29 @@ export class GatewayServer implements GatewayHandle {
     return timingSafeEqual(expectedDigest, candidateDigest);
   }
 
+  private isCorsOriginAllowed(origin: string | undefined): boolean {
+    if (!origin) return false;
+    if (this.corsAllowedOrigins.has(origin) || this.corsAllowedOrigins.has("*")) {
+      return true;
+    }
+    for (const pattern of this.corsAllowedOrigins) {
+      if (pattern.endsWith("*") && pattern.length > 1) {
+        const prefix = pattern.slice(0, -1);
+        if (origin.startsWith(prefix)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private buildApp(): Hono {
     const app = new Hono();
 
     if (this.corsAllowedOrigins.size > 0) {
       app.use("*", async (c, next) => {
         const origin = c.req.header("origin");
-        const isAllowed =
-          origin !== undefined &&
-          (this.corsAllowedOrigins.has(origin) ||
-            this.corsAllowedOrigins.has("*"));
+        const isAllowed = this.isCorsOriginAllowed(origin);
 
         if (c.req.method === "OPTIONS") {
           const headers = new Headers();
@@ -2669,6 +2745,265 @@ export class GatewayServer implements GatewayHandle {
       }
     });
 
+    app.get("/api/workspace", async (c) => {
+      const activeRoot = this.workspaceDir ?? process.cwd();
+      try {
+        const git = await getWorkspaceGitStatus(activeRoot);
+        return c.json({ ok: true, workspaceDir: activeRoot, git });
+      } catch (err) {
+        return c.json(
+          {
+            ok: true,
+            workspaceDir: activeRoot,
+            git: { isGitRepo: false, branch: null, ahead: 0, behind: 0, files: [] },
+            warning: err instanceof Error ? err.message : String(err),
+          },
+        );
+      }
+    });
+
+    app.post("/api/workspace", async (c) => {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const nextDir =
+        typeof body.workspaceDir === "string" ? body.workspaceDir.trim() : "";
+      if (!nextDir || !existsSync(nextDir)) {
+        return c.json(
+          { ok: false, error: "Workspace directory does not exist" },
+          400,
+        );
+      }
+      try {
+        if (!statSync(nextDir).isDirectory()) {
+          return c.json(
+            { ok: false, error: "Workspace path must be a directory" },
+            400,
+          );
+        }
+      } catch {
+        return c.json(
+          { ok: false, error: "Unable to inspect workspace directory" },
+          400,
+        );
+      }
+      this.workspaceDir = nextDir;
+      const git = await getWorkspaceGitStatus(nextDir);
+      return c.json({ ok: true, workspaceDir: nextDir, git });
+    });
+
+    app.get("/api/fs/tree", (c) => {
+      const activeRoot = this.workspaceDir ?? process.cwd();
+      const relPath = c.req.query("path") ?? ".";
+      const rawDepth = Number.parseInt(c.req.query("depth") ?? "3", 10);
+      const depth = Number.isFinite(rawDepth) ? rawDepth : 3;
+      try {
+        const nodes = listWorkspaceTree(activeRoot, relPath, depth);
+        return c.json({ ok: true, workspaceDir: activeRoot, path: relPath, nodes });
+      } catch (err) {
+        if (err instanceof WorkspaceAccessError) {
+          return c.json(
+            { ok: false, error: err.message },
+            err.status as 400 | 403 | 404,
+          );
+        }
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
+    });
+
+    app.get("/api/fs/read", (c) => {
+      const activeRoot = this.workspaceDir ?? process.cwd();
+      const relPath = c.req.query("path") ?? "";
+      try {
+        const file = readWorkspaceFile(activeRoot, relPath);
+        return c.json({ ok: true, file });
+      } catch (err) {
+        if (err instanceof WorkspaceAccessError) {
+          return c.json(
+            { ok: false, error: err.message },
+            err.status as 400 | 403 | 404 | 413,
+          );
+        }
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
+    });
+
+    app.post("/api/fs/write", async (c) => {
+      const activeRoot = this.workspaceDir ?? process.cwd();
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const relPath = typeof body.path === "string" ? body.path : "";
+      const content = typeof body.content === "string" ? body.content : null;
+      if (content === null) {
+        return c.json({ ok: false, error: "Field 'content' must be a string" }, 400);
+      }
+      try {
+        const saved = writeWorkspaceFile(activeRoot, relPath, content);
+        return c.json({ ok: true, file: saved });
+      } catch (err) {
+        if (err instanceof WorkspaceAccessError) {
+          return c.json(
+            { ok: false, error: err.message },
+            err.status as 400 | 403 | 404,
+          );
+        }
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
+    });
+
+    app.get("/api/git/status", async (c) => {
+      const activeRoot = this.workspaceDir ?? process.cwd();
+      try {
+        const status = await getWorkspaceGitStatus(activeRoot);
+        return c.json({ ok: true, ...status });
+      } catch (err) {
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
+    });
+
+    app.get("/api/git/diff", async (c) => {
+      const activeRoot = this.workspaceDir ?? process.cwd();
+      const relPath = c.req.query("path") ?? undefined;
+      try {
+        const diff = await getWorkspaceGitDiff(activeRoot, relPath);
+        return c.json({ ok: true, ...diff });
+      } catch (err) {
+        if (err instanceof WorkspaceAccessError) {
+          return c.json(
+            { ok: false, error: err.message },
+            err.status as 400 | 403 | 404,
+          );
+        }
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500,
+        );
+      }
+    });
+
+    app.get("/api/cron", (c) => {
+      return c.json({
+        ok: true,
+        configured: Boolean(this.cron),
+        running: this.cron?.isRunning() ?? false,
+        jobs: this.cron ? this.cron.listJobs() : [],
+      });
+    });
+
+    app.post("/api/cron", async (c) => {
+      if (!this.cron) {
+        return c.json({ ok: false, error: "CronScheduler is not configured" }, 503);
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const id =
+        typeof body.id === "string" && body.id.trim().length > 0
+          ? body.id.trim()
+          : crypto.randomUUID().slice(0, 8);
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        return c.json({ ok: false, error: "Field 'prompt' is required" }, 400);
+      }
+      const job: CronJobDefinition = {
+        id,
+        ...(typeof body.name === "string" && body.name.trim()
+          ? { name: body.name.trim() }
+          : {}),
+        ...(typeof body.schedule === "string" && body.schedule.trim()
+          ? { schedule: body.schedule.trim() }
+          : {}),
+        ...(typeof body.intervalMs === "number" && body.intervalMs > 0
+          ? { intervalMs: body.intervalMs }
+          : {}),
+        ...(typeof body.sessionId === "string" && body.sessionId.trim()
+          ? { sessionId: body.sessionId.trim() }
+          : {}),
+        prompt,
+        enabled: body.enabled !== false,
+        ...(body.noAgent === true ? { noAgent: true } : {}),
+      };
+      try {
+        this.cron.register(job);
+        return c.json({ ok: true, job: this.cron.getJob(id) ?? job }, 201);
+      } catch (err) {
+        return c.json(
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          400,
+        );
+      }
+    });
+
+    app.delete("/api/cron/:id", (c) => {
+      if (!this.cron) {
+        return c.json({ ok: false, error: "CronScheduler is not configured" }, 503);
+      }
+      const id = c.req.param("id");
+      const removed = this.cron.unregister(id);
+      return c.json({ ok: removed, id }, removed ? 200 : 404);
+    });
+
+    app.post("/api/cron/:id/run", async (c) => {
+      if (!this.cron) {
+        return c.json({ ok: false, error: "CronScheduler is not configured" }, 503);
+      }
+      const id = c.req.param("id");
+      const result = await this.cron.triggerNow(id);
+      return c.json({ ok: !result.skipped, result });
+    });
+
+    app.get("/api/skills", (c) => {
+      const skills = this.skillLoaderInstance
+        ? this.skillLoaderInstance.discover().map((s) => ({
+            name: s.name,
+            description: s.description,
+            filePath: s.filePath,
+            license: s.license,
+          }))
+        : [];
+      return c.json({
+        ok: true,
+        roots: this.skillLoaderInstance ? this.skillLoaderInstance.getRoots() : [],
+        skills,
+      });
+    });
+
+    app.get("/api/mcp", (c) => {
+      const servers = this.mcpManagerInstance
+        ? this.mcpManagerInstance.listServers().map((name) => ({
+            name,
+            tools: this.mcpManagerInstance!.listRemoteTools(name).map((t) => ({
+              name: t.name,
+              description: t.description,
+              visibility: t.visibility,
+            })),
+          }))
+        : [];
+      return c.json({ ok: true, servers });
+    });
+
     return app;
   }
 
@@ -2894,8 +3229,91 @@ export class GatewayServer implements GatewayHandle {
     }
   }
 
+  private cleanupPtyClient(ws: ServerWebSocket<WsClientData>): void {
+    const proc = ws.data.ptyProc;
+    ws.data.ptyProc = undefined;
+    if (!proc) return;
+    try {
+      proc.terminal?.close();
+    } catch {
+      // Ignore terminal close errors
+    }
+    try {
+      proc.kill();
+    } catch {
+      // Ignore already-exited subprocess
+    }
+  }
+
+  private openPtySession(ws: ServerWebSocket<WsClientData>): void {
+    const shell =
+      process.env.SHELL ||
+      (process.platform === "win32" ? "powershell.exe" : "/bin/zsh");
+    const cwd = ws.data.ptyCwd ?? this.workspaceDir ?? process.cwd();
+    const cols = ws.data.ptyCols ?? 80;
+    const rows = ws.data.ptyRows ?? 24;
+    const decoder = new TextDecoder();
+
+    try {
+      const proc = Bun.spawn([shell], {
+        cwd,
+        env: {
+          ...process.env,
+          TERM: "xterm-256color",
+          COLORTERM: "truecolor",
+        },
+        terminal: {
+          cols,
+          rows,
+          name: "xterm-256color",
+          data: (_terminal, chunk) => {
+            const text =
+              typeof chunk === "string"
+                ? chunk
+                : decoder.decode(chunk, { stream: true });
+            if (text.length > 0) {
+              this.safeWsSend(ws, { type: "output", data: text });
+            }
+          },
+        },
+      });
+      ws.data.ptyProc = proc;
+      this.safeWsSend(ws, {
+        type: "ready",
+        clientId: ws.data.clientId,
+        cwd,
+        shell,
+        cols,
+        rows,
+      });
+      void proc.exited.then((code) => {
+        ws.data.ptyProc = undefined;
+        this.safeWsSend(ws, { type: "exit", exitCode: code });
+        try {
+          ws.close(1000, "PTY exited");
+        } catch {
+          // Ignore closed socket
+        }
+      });
+    } catch (err) {
+      this.safeWsSend(ws, {
+        type: "error",
+        message: `Failed to spawn PTY: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      try {
+        ws.close(1011, "PTY spawn failed");
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
   private handleWsOpen(ws: ServerWebSocket<WsClientData>): void {
     this.wsClients.add(ws);
+    if (ws.data.kind === "pty") {
+      this.openPtySession(ws);
+      return;
+    }
     if (ws.data.lastEventId === undefined) {
       ws.data.lastSentEventId = this.nextEventId - 1;
     } else {
@@ -2935,6 +3353,36 @@ export class GatewayServer implements GatewayHandle {
     ws: ServerWebSocket<WsClientData>,
     raw: string | Buffer,
   ): Promise<void> {
+    if (ws.data.kind === "pty") {
+      const rawText = typeof raw === "string" ? raw : raw.toString("utf8");
+      try {
+        const frame = JSON.parse(rawText) as Record<string, unknown>;
+        if (frame && typeof frame === "object" && !Array.isArray(frame)) {
+          if (frame.type === "input" && typeof frame.data === "string") {
+            ws.data.ptyProc?.terminal?.write(frame.data);
+            return;
+          }
+          if (
+            frame.type === "resize" &&
+            typeof frame.cols === "number" &&
+            typeof frame.rows === "number"
+          ) {
+            const cols = Math.max(10, Math.min(400, Math.floor(frame.cols)));
+            const rows = Math.max(4, Math.min(160, Math.floor(frame.rows)));
+            ws.data.ptyProc?.terminal?.resize(cols, rows);
+            return;
+          }
+          if (frame.type === "kill") {
+            this.cleanupPtyClient(ws);
+            return;
+          }
+        }
+      } catch {
+        // Fallback: allow writing raw stdin text if non-JSON
+        ws.data.ptyProc?.terminal?.write(rawText);
+      }
+      return;
+    }
     let frame: Record<string, unknown>;
     try {
       const text = typeof raw === "string" ? raw : raw.toString("utf8");
@@ -3584,6 +4032,7 @@ export class GatewayServer implements GatewayHandle {
   }
 
   private handleWsClose(ws: ServerWebSocket<WsClientData>): void {
+    this.cleanupPtyClient(ws);
     this.wsClients.delete(ws);
   }
 
