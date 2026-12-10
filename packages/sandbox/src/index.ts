@@ -55,3 +55,22 @@ export {
   type CreateSandboxBackendOptions,
   type MicroVmProvider,
 } from "./backends/microvm";
+export {
+  GceSpotGvisorProvider,
+  createEnvdWssExecClient,
+  type EnvdExecClient,
+  type GceSpotClient,
+  type GceSpotGvisorProviderOptions,
+  type GceSpotMachineType,
+  type GceSpotStartConfig,
+  type GceSpotStopConfig,
+  type GceSpotVmState,
+  type GcsSyncClient,
+  type GcsSyncOptions,
+} from "./backends/gce-spot";
+export {
+  CloudRunJobProvider,
+  type CloudRunJobClient,
+  type CloudRunJobExecutionRequest,
+  type CloudRunJobProviderOptions,
+} from "./backends/cloud-run-job";

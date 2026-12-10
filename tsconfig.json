@@ -5,6 +5,8 @@
     "packages/*/src/**/*.tsx",
     "packages/*/tests/**/*.ts",
     "packages/*/tests/**/*.tsx",
+    "apps/envd/src/**/*.ts",
+    "apps/envd/tests/**/*.ts",
     "tests/**/*.ts"
   ]
 }

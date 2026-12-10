@@ -6,6 +6,7 @@ export * from "./acp/ide-bridge";
 export * from "./acp/lsp-client";
 export * from "./web/web-ui";
 export * from "./messaging/chunker";
+export * from "./messaging/coalescer";
 export * from "./messaging/telegram";
 export * from "./messaging/slack";
 export * from "./messaging/discord";
