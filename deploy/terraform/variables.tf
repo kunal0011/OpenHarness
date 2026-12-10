@@ -1,0 +1,64 @@
+variable "project_id" {
+  description = "GCP project ID for Harness production infrastructure."
+  type        = string
+}
+
+variable "billing_account_id" {
+  description = "GCP billing account ID (format: 012345-6789AB-CDEF01)."
+  type        = string
+}
+
+variable "region" {
+  description = "GCP region (us-central1 recommended for Always Free tiers)."
+  type        = string
+  default     = "us-central1"
+}
+
+variable "zone" {
+  description = "GCP zone for zonal Compute Engine resources."
+  type        = string
+  default     = "us-central1-a"
+}
+
+variable "monthly_budget_usd" {
+  description = "Hard monthly GCP credit budget cap in USD."
+  type        = number
+  default     = 40
+
+  validation {
+    condition     = var.monthly_budget_usd > 0 && var.monthly_budget_usd <= 40
+    error_message = "monthly_budget_usd must be between 1 and 40 to enforce the <$40/mo credit guardrail."
+  }
+}
+
+variable "enable_billing_killswitch" {
+  description = "When true, Tier 3 ($40) budget-guard detaches the billing account as a last-resort overage stop."
+  type        = bool
+  default     = false
+}
+
+variable "enable_e2_micro_solo" {
+  description = "When true, provisions the $0/mo Always Free e2-micro solo Gateway node with Cloudflare Tunnel."
+  type        = bool
+  default     = false
+}
+
+variable "gateway_image" {
+  description = "Artifact Registry container image URI for @harness/gateway."
+  type        = string
+}
+
+variable "sandbox_image" {
+  description = "Artifact Registry container image URI for Remote Space gVisor sandboxes."
+  type        = string
+}
+
+variable "budget_guard_source_bucket" {
+  description = "GCS bucket holding the zipped budget-guard Cloud Function source archive."
+  type        = string
+}
+
+variable "budget_guard_source_object" {
+  description = "GCS object path to the zipped budget-guard Cloud Function source archive."
+  type        = string
+}

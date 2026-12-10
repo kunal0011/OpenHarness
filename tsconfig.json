@@ -7,6 +7,7 @@
     "packages/*/tests/**/*.tsx",
     "apps/envd/src/**/*.ts",
     "apps/envd/tests/**/*.ts",
-    "tests/**/*.ts"
+    "tests/**/*.ts",
+    "deploy/budget-guard/**/*.ts"
   ]
 }
