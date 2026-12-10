@@ -1,0 +1,455 @@
+import type { ModelMessage } from "ai";
+import {
+  CompactionPipeline,
+  estimateMessageTokens,
+  type CompactionBudget,
+  type CompactionResult,
+  type EventBus,
+  type SessionId,
+  type SessionStoreLike,
+  type TranscriptTreeLike,
+} from "@harness/core";
+import type { ShadowGit, UndoRedoResult } from "@harness/storage";
+
+/** Supported interactive and RPC slash commands. */
+export type SlashCommandName =
+  | "/undo"
+  | "/redo"
+  | "/compact"
+  | "/handoff"
+  | "/help"
+  | "/clear"
+  | "/exit"
+  | "/quit";
+
+/** Shared execution context for slash commands in TUI and JSON-RPC modes. */
+export interface SlashCommandContext {
+  sessionId: SessionId;
+  workspaceDir: string;
+  shadowGit?: ShadowGit;
+  store?: SessionStoreLike;
+  tree?: TranscriptTreeLike;
+  getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  compaction?: CompactionPipeline;
+  eventBus?: EventBus;
+  contextBudget?: CompactionBudget;
+  onSessionChange?: (newSessionId: SessionId) => void;
+}
+
+/** Structured outcome returned by {@link executeSlashCommand}. */
+export interface SlashCommandResult {
+  handled: boolean;
+  command?: string;
+  ok: boolean;
+  message: string;
+  newSessionId?: SessionId;
+  handoffSummary?: string;
+  undoRedo?: UndoRedoResult;
+  compaction?: CompactionResult;
+  shouldExit?: boolean;
+  shouldClear?: boolean;
+}
+
+const KNOWN_COMMANDS = new Set<string>([
+  "/undo",
+  "/redo",
+  "/compact",
+  "/handoff",
+  "/help",
+  "/clear",
+  "/exit",
+  "/quit",
+]);
+
+/** Returns true when `input` starts with a recognized slash command. */
+export function isSlashCommand(input: string): boolean {
+  const token = input.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  return KNOWN_COMMANDS.has(token);
+}
+
+function resolveSessionTree(
+  ctx: SlashCommandContext,
+  sessionId: SessionId,
+): TranscriptTreeLike | undefined {
+  if (ctx.getTree) {
+    return ctx.getTree(sessionId);
+  }
+  return ctx.tree;
+}
+
+interface TreeWithLeaves extends TranscriptTreeLike {
+  getLeaves?: () => Array<{ id: string }>;
+}
+
+function loadSessionBranch(
+  ctx: SlashCommandContext,
+  sessionId: SessionId,
+): {
+  tree: TranscriptTreeLike | undefined;
+  headEntryId: string | null;
+  messages: ModelMessage[];
+} {
+  const tree = resolveSessionTree(ctx, sessionId);
+  let headEntryId = ctx.store?.getSession(sessionId)?.headEntryId ?? null;
+
+  if (!headEntryId && tree) {
+    const maybeLeaves = (tree as TreeWithLeaves).getLeaves?.();
+    if (maybeLeaves && maybeLeaves.length > 0) {
+      headEntryId = maybeLeaves[maybeLeaves.length - 1]?.id ?? null;
+    }
+  }
+
+  if (!tree || !headEntryId) {
+    return { tree, headEntryId, messages: [] };
+  }
+
+  const branch = tree.getBranch(headEntryId);
+  let startIndex = 0;
+  let messages: ModelMessage[] = [];
+
+  for (let i = branch.length - 1; i >= 0; i -= 1) {
+    const entry = branch[i];
+    if (
+      entry?.data.type === "compaction" &&
+      Array.isArray(entry.data.messages)
+    ) {
+      messages = [...(entry.data.messages as ModelMessage[])];
+      startIndex = i + 1;
+      break;
+    }
+  }
+
+  for (let i = startIndex; i < branch.length; i += 1) {
+    const entry = branch[i];
+    if (
+      entry?.data.type === "message" &&
+      entry.data.message &&
+      typeof entry.data.message === "object"
+    ) {
+      messages.push(entry.data.message as ModelMessage);
+    }
+  }
+
+  return { tree, headEntryId, messages };
+}
+
+function persistCompactionEntry(
+  ctx: SlashCommandContext,
+  sessionId: SessionId,
+  tree: TranscriptTreeLike | undefined,
+  headEntryId: string | null,
+  result: CompactionResult,
+): string | null {
+  if (!tree) {
+    return headEntryId;
+  }
+  const entry = tree.appendEntry(headEntryId, {
+    type: "compaction",
+    tier: result.tier,
+    tokensBefore: result.tokensBefore,
+    tokensAfter: result.tokensAfter,
+    handoffSummary: result.handoffSummary,
+    messages: result.messages,
+  });
+  ctx.store?.updateSession(sessionId, { headEntryId: entry.id });
+  if (result.handoffSummary) {
+    ctx.store?.indexMessage({
+      sessionId,
+      entryId: entry.id,
+      role: "system",
+      content: result.handoffSummary,
+      createdAt: entry.timestamp,
+    });
+  }
+  return entry.id;
+}
+
+/**
+ * Ensures an initial baseline ShadowGit snapshot exists before a turn mutates files.
+ */
+export async function ensureBaselineSnapshot(
+  shadowGit: ShadowGit | undefined,
+  workspaceDir: string,
+): Promise<void> {
+  if (!shadowGit) return;
+  const history = await shadowGit.getHistory();
+  if (history.commits.length === 0) {
+    await shadowGit.captureSnapshot(workspaceDir, "baseline");
+  }
+}
+
+/**
+ * Captures a post-turn ShadowGit snapshot so `/undo` can restore pre-turn state.
+ */
+export async function capturePostTurnSnapshot(
+  shadowGit: ShadowGit | undefined,
+  workspaceDir: string,
+  turnId: string,
+): Promise<void> {
+  if (!shadowGit) return;
+  await shadowGit.captureSnapshot(workspaceDir, `turn:${turnId}`);
+}
+
+/**
+ * Executes a slash command (`/undo`, `/redo`, `/compact`, `/handoff`, `/help`, `/clear`, `/exit`).
+ */
+export async function executeSlashCommand(
+  rawInput: string,
+  ctx: SlashCommandContext,
+): Promise<SlashCommandResult> {
+  const trimmed = rawInput.trim();
+  const cmd = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
+
+  if (!cmd.startsWith("/")) {
+    return {
+      handled: false,
+      ok: false,
+      message: "Not a slash command.",
+    };
+  }
+
+  switch (cmd) {
+    case "/help": {
+      return {
+        handled: true,
+        command: "/help",
+        ok: true,
+        message: [
+          "Available commands:",
+          "  /undo     Restore workspace to previous ShadowGit snapshot",
+          "  /redo     Re-apply undone ShadowGit snapshot",
+          "  /compact  Run context compaction on the active session",
+          "  /handoff  Summarize current session and hand off to a fresh session",
+          "  /clear    Clear transcript view",
+          "  /help     Show this help message",
+          "  /exit     Exit the CLI",
+        ].join("\n"),
+      };
+    }
+
+    case "/clear": {
+      return {
+        handled: true,
+        command: "/clear",
+        ok: true,
+        shouldClear: true,
+        message: "Cleared transcript view.",
+      };
+    }
+
+    case "/exit":
+    case "/quit": {
+      return {
+        handled: true,
+        command: "/exit",
+        ok: true,
+        shouldExit: true,
+        message: "Exiting.",
+      };
+    }
+
+    case "/undo": {
+      if (!ctx.shadowGit) {
+        return {
+          handled: true,
+          command: "/undo",
+          ok: false,
+          message: "ShadowGit is not configured for this session.",
+        };
+      }
+      const res = await ctx.shadowGit.undo();
+      if (!res.ok) {
+        return {
+          handled: true,
+          command: "/undo",
+          ok: false,
+          undoRedo: res,
+          message: `Undo skipped: ${res.reason ?? "unknown reason"}`,
+        };
+      }
+      const shortHash = res.commitHash ? ` (${res.commitHash.slice(0, 7)})` : "";
+      return {
+        handled: true,
+        command: "/undo",
+        ok: true,
+        undoRedo: res,
+        message: `Undid workspace to snapshot ${res.index + 1}/${res.total}${shortHash}.`,
+      };
+    }
+
+    case "/redo": {
+      if (!ctx.shadowGit) {
+        return {
+          handled: true,
+          command: "/redo",
+          ok: false,
+          message: "ShadowGit is not configured for this session.",
+        };
+      }
+      const res = await ctx.shadowGit.redo();
+      if (!res.ok) {
+        return {
+          handled: true,
+          command: "/redo",
+          ok: false,
+          undoRedo: res,
+          message: `Redo skipped: ${res.reason ?? "unknown reason"}`,
+        };
+      }
+      const shortHash = res.commitHash ? ` (${res.commitHash.slice(0, 7)})` : "";
+      return {
+        handled: true,
+        command: "/redo",
+        ok: true,
+        undoRedo: res,
+        message: `Redid workspace to snapshot ${res.index + 1}/${res.total}${shortHash}.`,
+      };
+    }
+
+    case "/compact": {
+      const { tree, headEntryId, messages } = loadSessionBranch(ctx, ctx.sessionId);
+      if (messages.length === 0) {
+        return {
+          handled: true,
+          command: "/compact",
+          ok: true,
+          message: "No messages to compact in this session.",
+        };
+      }
+
+      const tokensBefore = estimateMessageTokens(messages);
+      const targetTokens = Math.max(1, Math.floor(tokensBefore * 0.5));
+      const compaction = ctx.compaction;
+      const budget: CompactionBudget = {
+        ...ctx.contextBudget,
+        maxTokens: 0,
+        targetTokens,
+        keepRecentMessages: ctx.contextBudget?.keepRecentMessages ?? 2,
+      };
+      const result = compaction
+        ? await compaction.compactIfNeeded(messages, budget)
+        : await CompactionPipeline.compactIfNeeded(messages, budget);
+
+      persistCompactionEntry(ctx, ctx.sessionId, tree, headEntryId, result);
+      if (result.tier !== "none") {
+        ctx.eventBus?.emit({
+          type: "compaction.triggered",
+          sessionId: ctx.sessionId,
+          tier: result.tier,
+          tokensBefore: result.tokensBefore,
+          tokensAfter: result.tokensAfter,
+          timestamp: Date.now(),
+        });
+      }
+
+      return {
+        handled: true,
+        command: "/compact",
+        ok: true,
+        compaction: result,
+        message: `Compacted session (${result.tier}): ${result.tokensBefore} -> ${result.tokensAfter} tokens.`,
+      };
+    }
+
+    case "/handoff": {
+      const { tree, headEntryId, messages } = loadSessionBranch(ctx, ctx.sessionId);
+      const compaction = ctx.compaction;
+      const result: CompactionResult =
+        messages.length === 0
+          ? {
+              messages: [
+                {
+                  role: "user",
+                  content:
+                    "[Session Handoff Summary]\nFresh session handoff: no prior messages.",
+                },
+              ],
+              compacted: true,
+              tier: "handoff",
+              tokensBefore: 0,
+              tokensAfter: 14,
+              handoffSummary: "Fresh session handoff: no prior messages.",
+            }
+          : await (compaction
+              ? compaction.compactIfNeeded(messages, {
+                  ...ctx.contextBudget,
+                  maxTokens: 0,
+                  targetTokens: 0,
+                  keepRecentMessages: 1,
+                })
+              : CompactionPipeline.compactIfNeeded(messages, {
+                  ...ctx.contextBudget,
+                  maxTokens: 0,
+                  targetTokens: 0,
+                  keepRecentMessages: 1,
+                }));
+
+      const handoffSummary =
+        result.handoffSummary ?? "Fresh session handoff: continue from prior context.";
+
+      persistCompactionEntry(ctx, ctx.sessionId, tree, headEntryId, result);
+      ctx.eventBus?.emit({
+        type: "compaction.triggered",
+        sessionId: ctx.sessionId,
+        tier: "handoff",
+        tokensBefore: result.tokensBefore,
+        tokensAfter: result.tokensAfter,
+        timestamp: Date.now(),
+      });
+
+      const newSessionId = crypto.randomUUID();
+      const newTree = resolveSessionTree(ctx, newSessionId);
+      let newHeadId: string | null = null;
+
+      if (ctx.store && !ctx.store.getSession(newSessionId)) {
+        ctx.store.createSession({
+          id: newSessionId,
+          workspaceDir: ctx.workspaceDir,
+          channel: "cli",
+        });
+      }
+
+      if (newTree) {
+        const seedMsg: ModelMessage = {
+          role: "user",
+          content: `[Session Handoff Summary]\n${handoffSummary}`,
+        };
+        const entry = newTree.appendEntry(null, {
+          type: "message",
+          role: "user",
+          message: seedMsg,
+        });
+        newHeadId = entry.id;
+        ctx.store?.updateSession(newSessionId, { headEntryId: newHeadId });
+        ctx.store?.indexMessage({
+          sessionId: newSessionId,
+          entryId: entry.id,
+          role: "user",
+          content: handoffSummary,
+          createdAt: entry.timestamp,
+        });
+      }
+
+      ctx.onSessionChange?.(newSessionId);
+
+      return {
+        handled: true,
+        command: "/handoff",
+        ok: true,
+        newSessionId,
+        handoffSummary,
+        compaction: result,
+        message: `Handed off to new session ${newSessionId}:\n${handoffSummary}`,
+      };
+    }
+
+    default: {
+      return {
+        handled: false,
+        command: cmd,
+        ok: false,
+        message: `Unknown command "${cmd}". Type /help for available commands.`,
+      };
+    }
+  }
+}
