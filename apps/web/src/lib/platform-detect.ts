@@ -21,7 +21,7 @@ export interface PlatformTarget {
   wingetCmd: string;
 }
 
-const RELEASE_BASE = "https://github.com/harness/harness/releases/latest/download";
+const RELEASE_BASE = "https://github.com/kunal0011/harness/releases/latest/download";
 
 export const PLATFORM_TARGETS: readonly PlatformTarget[] = [
   {

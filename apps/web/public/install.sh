@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${HARNESS_REPO:-harness/harness}"
+REPO="${HARNESS_REPO:-kunal0011/harness}"
 INSTALL_DIR="${HARNESS_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${HARNESS_VERSION:-}"
 

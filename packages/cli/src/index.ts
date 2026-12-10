@@ -83,7 +83,7 @@ import {
   type PerformUpgradeOptions,
 } from "./upgrade";
 
-const CLI_VERSION = "0.1.0";
+const CLI_VERSION = "0.2.0";
 const DEFAULT_MODEL = "anthropic/claude-sonnet-4-5";
 
 export const DEFAULT_DESKTOP_CORS_ORIGINS: readonly string[] = [

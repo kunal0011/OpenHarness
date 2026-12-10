@@ -222,7 +222,7 @@ export async function performUpgrade(
 ): Promise<PerformUpgradeResult> {
   const fetchFn = options.fetchFn ?? fetch;
   const repo =
-    options.repo ?? process.env.HARNESS_RELEASE_REPO ?? "harness/harness";
+    options.repo ?? process.env.HARNESS_RELEASE_REPO ?? "kunal0011/harness";
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const assetName = resolveTargetAssetName(platform, arch, options.isMusl);

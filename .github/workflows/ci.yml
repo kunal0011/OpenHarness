@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.3.14"
+
+jobs:
+  test-and-build:
+    name: Tests, Typecheck & App Builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run monorepo tests
+        run: NO_PROXY=localhost,127.0.0.1 bun test
+
+      - name: Run budget-guard tests
+        run: bun test deploy/budget-guard
+
+      - name: Run monorepo typecheck
+        run: bun run typecheck
+
+      - name: Typecheck & build Desktop workbench
+        run: |
+          bun run --cwd apps/desktop typecheck
+          bun run --cwd apps/desktop build
+
+      - name: Typecheck & build Launch Website
+        run: |
+          bun run --cwd apps/web typecheck
+          bun run --cwd apps/web build
+
+      - name: Verify standalone CLI binary compilation
+        run: |
+          bun run build:binary --outfile /tmp/harness-ci
+          chmod +x /tmp/harness-ci
+          /tmp/harness-ci --version
+
+  rust-and-scripts:
+    name: Rust Sidecar Tests & Deploy Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run sidecar.rs unit tests
+        run: |
+          rustc --test apps/desktop/src-tauri/src/sidecar.rs -o /tmp/sidecar_test
+          /tmp/sidecar_test
+
+      - name: Syntax check deploy and install scripts
+        run: bash -n deploy/gcloud/bootstrap.sh deploy/sandbox/netns-ebpf.sh apps/web/public/install.sh

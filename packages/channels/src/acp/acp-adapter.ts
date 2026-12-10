@@ -320,7 +320,7 @@ export class AcpAdapter {
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.agentName = options.agentName ?? "harness";
-    this.agentVersion = options.agentVersion ?? "0.1.0";
+    this.agentVersion = options.agentVersion ?? "0.2.0";
     this.onShutdown = options.onShutdown;
   }
 
@@ -766,8 +766,8 @@ export class AcpAdapter {
             loadSession: true,
             promptCapabilities: {
               embeddedContext: true,
-              image: false,
-              audio: false,
+              image: true,
+              audio: true,
             },
             checkpointCapabilities: {
               turnSnapshots: true,

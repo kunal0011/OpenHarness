@@ -337,7 +337,7 @@ describe("harness upgrade (E10-S3)", () => {
       ok: true,
       upgraded: false,
       upToDate: false,
-      currentVersion: "0.1.0",
+      currentVersion: "0.2.0",
       latestVersion: "0.9.0",
       assetName: "harness-darwin-arm64",
     });

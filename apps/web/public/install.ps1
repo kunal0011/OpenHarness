@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:HARNESS_REPO) { $env:HARNESS_REPO } else { "harness/harness" }
+$Repo = if ($env:HARNESS_REPO) { $env:HARNESS_REPO } else { "kunal0011/harness" }
 $Version = if ($env:HARNESS_VERSION) { $env:HARNESS_VERSION } else { "" }
 $InstallDir = if ($env:HARNESS_INSTALL_DIR) {
   $env:HARNESS_INSTALL_DIR
