@@ -334,9 +334,15 @@ describe("CostTracker", () => {
 
   test("supports ollama/<model> shorthand, OLLAMA_HOST normalization, and /api/tags discovery", async () => {
     expect(resolveOllamaBaseUrl({})).toBe("http://127.0.0.1:11434/v1");
-    expect(resolveOllamaBaseUrl({ OLLAMA_HOST: "127.0.0.1:11435" })).toBe(
-      "http://127.0.0.1:11435/v1",
+    expect(resolveOllamaBaseUrl({ OLLAMA_API_KEY: "test-ollama-cloud-key" })).toBe(
+      "https://ollama.com/v1",
     );
+    expect(
+      resolveOllamaBaseUrl({
+        OLLAMA_HOST: "127.0.0.1:11435",
+        OLLAMA_API_KEY: "test-ollama-cloud-key",
+      }),
+    ).toBe("http://127.0.0.1:11435/v1");
     expect(resolveOllamaBaseUrl({ OLLAMA_BASE_URL: "https://ollama.internal/v1/" })).toBe(
       "https://ollama.internal/v1",
     );

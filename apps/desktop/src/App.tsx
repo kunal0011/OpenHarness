@@ -174,7 +174,9 @@ export function App({
       }
       case "turn.failed": {
         setMessages((prev) => [
-          ...prev,
+          ...prev.filter(
+            (m) => !(m.id === `asst-${ev.turnId}` && m.text.length === 0),
+          ),
           {
             id: `err-${ev.turnId}-${ev.timestamp}`,
             role: "system",
@@ -507,14 +509,21 @@ export function App({
     try {
       await clientRef.current?.submitTurn(activeSessionId, input);
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `sys-${Date.now()}`,
-          role: "system",
-          text: err instanceof Error ? err.message : String(err),
-        },
-      ]);
+      const message = err instanceof Error ? err.message : String(err);
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        if (last?.role === "system" && last.text.includes(message)) {
+          return prev;
+        }
+        return [
+          ...prev,
+          {
+            id: `sys-${Date.now()}`,
+            role: "system",
+            text: message,
+          },
+        ];
+      });
     }
   };
 

@@ -354,8 +354,45 @@ export function sanitizeMessagesForFallback(
   });
 }
 
-function formatErrorMessage(error: unknown): string {
+function extractResponseBodyDetail(candidate: unknown): string | undefined {
+  if (!candidate || typeof candidate !== "object") {
+    return undefined;
+  }
+  const record = candidate as {
+    responseBody?: unknown;
+    lastError?: unknown;
+    errors?: unknown[];
+  };
+  if (typeof record.responseBody === "string" && record.responseBody.trim()) {
+    const raw = record.responseBody.trim();
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return parsed.error.trim().slice(0, 300);
+      }
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return parsed.message.trim().slice(0, 300);
+      }
+    } catch {
+      // Fall through to raw body slice
+    }
+    return raw.slice(0, 300);
+  }
+  if (record.lastError) {
+    return extractResponseBodyDetail(record.lastError);
+  }
+  if (Array.isArray(record.errors) && record.errors.length > 0) {
+    return extractResponseBodyDetail(record.errors[record.errors.length - 1]);
+  }
+  return undefined;
+}
+
+export function formatErrorMessage(error: unknown): string {
   if (error instanceof Error) {
+    const detail = extractResponseBodyDetail(error);
+    if (detail && !error.message.includes(detail)) {
+      return `${error.message} (${detail})`;
+    }
     return error.message;
   }
   if (typeof error === "string") {

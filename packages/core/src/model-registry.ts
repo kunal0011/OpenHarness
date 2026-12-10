@@ -327,6 +327,7 @@ export const BUILTIN_MODELS: readonly ModelCapabilities[] = [
 const DEFAULT_MODEL_ID = "anthropic/claude-sonnet-4-6";
 const DEFAULT_COOLDOWN_MS = 60_000;
 const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1";
+const DEFAULT_OLLAMA_CLOUD_BASE_URL = "https://ollama.com/v1";
 const KNOWN_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
   "anthropic",
   "openai",
@@ -337,7 +338,8 @@ const KNOWN_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
 
 /**
  * Resolves the OpenAI-compatible base URL for local/remote Ollama instances from
- * `OLLAMA_BASE_URL`, `OLLAMA_HOST`, `OPENAI_COMPATIBLE_BASE_URL`, or loopback default.
+ * `OLLAMA_BASE_URL`, `OLLAMA_HOST`, `OPENAI_COMPATIBLE_BASE_URL`, `OLLAMA_API_KEY`
+ * (`https://ollama.com/v1`), or loopback default (`http://127.0.0.1:11434/v1`).
  */
 export function resolveOllamaBaseUrl(
   env: Record<string, string | undefined> = process.env,
@@ -357,6 +359,9 @@ export function resolveOllamaBaseUrl(
   if (compat) {
     return compat.replace(/\/+$/, "");
   }
+  if (env.OLLAMA_API_KEY?.trim()) {
+    return DEFAULT_OLLAMA_CLOUD_BASE_URL;
+  }
   return DEFAULT_OLLAMA_BASE_URL;
 }
 
@@ -364,6 +369,7 @@ export interface DiscoverOllamaOptions {
   baseUrl?: string;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
+  apiKey?: string;
 }
 
 /**
@@ -378,6 +384,12 @@ export async function discoverOllamaModels(
   const tagsUrl = `${origin}/api/tags`;
   const timeoutMs = options.timeoutMs ?? 300;
   const fetchImpl = options.fetchFn ?? fetch;
+  const apiKey = options.apiKey?.trim() ?? process.env.OLLAMA_API_KEY?.trim();
+
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -385,7 +397,7 @@ export async function discoverOllamaModels(
     const res = await fetchImpl(tagsUrl, {
       method: "GET",
       signal: controller.signal,
-      headers: { Accept: "application/json" },
+      headers,
     });
     if (!res.ok) {
       return [];
@@ -1026,8 +1038,11 @@ export class ModelRegistry {
                 DEFAULT_OLLAMA_BASE_URL),
           apiKey:
             compat?.apiKey ??
-            process.env.OPENAI_COMPATIBLE_API_KEY ??
-            (isOllama ? "ollama" : undefined),
+            (isOllama
+              ? process.env.OLLAMA_API_KEY?.trim() ||
+                process.env.OPENAI_COMPATIBLE_API_KEY ||
+                "ollama"
+              : process.env.OPENAI_COMPATIBLE_API_KEY),
           headers: compat?.headers,
         });
         return provider(capabilities.modelName);

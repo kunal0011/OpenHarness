@@ -1197,4 +1197,37 @@ describe("AgentEngine", () => {
     // No orphaned tool result from tc-orphan in final messages
     expect(JSON.stringify(result.messages)).not.toContain("tc-orphan");
   });
+
+  test("unwraps nested AI SDK lastError.responseBody JSON detail into turn.failed error message", async () => {
+    const events: HarnessEvent[] = [];
+    const bus = new EventBus();
+    bus.subscribe({ type: "turn.failed" }, (ev) => {
+      events.push(ev);
+    });
+
+    const upstreamErr = Object.assign(new Error("Failed after 3 attempts. Last error: AI_APICallError: Bad Gateway"), {
+      lastError: Object.assign(new Error("Bad Gateway"), {
+        responseBody: JSON.stringify({
+          error: 'Post "https://ollama.com:443/v1/chat/completions": tls: failed to verify certificate',
+        }),
+      }),
+    });
+
+    const failingModel = new MockLanguageModelV3({
+      doStream: async () => {
+        throw upstreamErr;
+      },
+    });
+
+    const engine = new AgentEngine({
+      model: failingModel,
+      toolRegistry: new ToolRegistry(),
+      eventBus: bus,
+    });
+
+    await expect(engine.runTurn("sess-err", "Hello")).rejects.toThrow("Bad Gateway");
+    expect(events).toHaveLength(1);
+    const failedEv = events[0] as Extract<HarnessEvent, { type: "turn.failed" }>;
+    expect(failedEv.error).toContain("tls: failed to verify certificate");
+  });
 });
