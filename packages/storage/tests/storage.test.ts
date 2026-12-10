@@ -203,6 +203,84 @@ describe("SqliteStore", () => {
       store.close();
     }
   });
+
+  it("manages scoped permission_grants (upsert, filter, revoke, clearSessionGrants)", () => {
+    const dir = makeTempDir("harness-grants-");
+    const store = new SqliteStore(join(dir, "grants.db"));
+
+    try {
+      const g1 = store.upsertPermissionGrant({
+        id: "grant-1",
+        sessionId: "s1",
+        agentId: "agent-a",
+        toolPattern: "Bash",
+        scope: "allow_session",
+        decision: "allow",
+      });
+      expect(g1.id).toBe("grant-1");
+      expect(g1.scope).toBe("allow_session");
+      expect(g1.decision).toBe("allow");
+
+      store.upsertPermissionGrant({
+        id: "grant-2",
+        sessionId: "s1",
+        agentId: "agent-b",
+        toolPattern: "mcp__github",
+        scope: "allow_tool_prefix",
+        decision: "allow",
+      });
+
+      store.upsertPermissionGrant({
+        id: "grant-3",
+        sessionId: "s2",
+        agentId: null,
+        toolPattern: "write",
+        scope: "allow_once",
+        decision: "allow",
+      });
+
+      store.upsertPermissionGrant({
+        id: "grant-4",
+        sessionId: null,
+        agentId: null,
+        toolPattern: "rm_rf",
+        scope: "always_deny",
+        decision: "deny",
+      });
+
+      expect(store.listPermissionGrants()).toHaveLength(4);
+      expect(store.listPermissionGrants({ sessionId: "s1" })).toHaveLength(2);
+      expect(
+        store.listPermissionGrants({ sessionId: "s1", agentId: "agent-a" }).map((g) => g.id),
+      ).toEqual(["grant-1"]);
+      expect(
+        store.listPermissionGrants({ agentId: "agent-b" }).map((g) => g.id),
+      ).toEqual(["grant-2"]);
+
+      // Upsert on existing ID updates record in place
+      const updated = store.upsertPermissionGrant({
+        id: "grant-1",
+        sessionId: "s1",
+        agentId: "agent-a",
+        toolPattern: "Bash",
+        scope: "always_deny",
+        decision: "deny",
+      });
+      expect(updated.scope).toBe("always_deny");
+      expect(updated.decision).toBe("deny");
+
+      // Revoke individual grant
+      expect(store.revokePermissionGrant("grant-3")).toBe(true);
+      expect(store.revokePermissionGrant("missing-grant")).toBe(false);
+      expect(store.listPermissionGrants()).toHaveLength(3);
+
+      // Clear session grants removes s1 grants while preserving global grant-4
+      expect(store.clearSessionGrants("s1")).toBe(2);
+      expect(store.listPermissionGrants().map((g) => g.id)).toEqual(["grant-4"]);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("JsonlTree", () => {

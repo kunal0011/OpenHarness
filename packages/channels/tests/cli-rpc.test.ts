@@ -1260,4 +1260,187 @@ describe("CLI & Headless JSON-RPC", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("executeSlashCommand handles /mode and /model callbacks and validation", async () => {
+    const dir = createTempDir("harness-slash-mode-");
+    const modes: string[] = [];
+    const models: string[] = [];
+
+    try {
+      const invalidMode = await executeSlashCommand("/mode bogus", {
+        sessionId: "s-mode",
+        workspaceDir: dir,
+      });
+      expect(invalidMode.handled).toBe(true);
+      expect(invalidMode.ok).toBe(false);
+
+      const okMode = await executeSlashCommand("/mode classifier_auto", {
+        sessionId: "s-mode",
+        workspaceDir: dir,
+        onModeChange: (mode) => {
+          modes.push(mode);
+        },
+      });
+      expect(okMode.handled).toBe(true);
+      expect(okMode.ok).toBe(true);
+      expect(modes).toEqual(["classifier_auto"]);
+
+      const deniedMode = await executeSlashCommand("/mode full_auto", {
+        sessionId: "s-mode",
+        workspaceDir: dir,
+        onModeChange: () => {
+          throw new Error("full_auto requires active sandbox");
+        },
+      });
+      expect(deniedMode.handled).toBe(true);
+      expect(deniedMode.ok).toBe(false);
+      expect(deniedMode.message).toContain("sandbox");
+
+      const okModel = await executeSlashCommand("/model claude-sonnet-4-6", {
+        sessionId: "s-mode",
+        workspaceDir: dir,
+        onModelChange: (modelId) => {
+          models.push(modelId);
+        },
+      });
+      expect(okModel.handled).toBe(true);
+      expect(okModel.ok).toBe(true);
+      expect(models).toEqual(["claude-sonnet-4-6"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("App.tsx displays [mode]/[model], cycles modes on Shift+Tab, and handles interactive permission.requested prompts", async () => {
+    const dir = createTempDir("harness-tui-approval-");
+    const workspace = join(dir, "ws");
+    mkdirSync(workspace, { recursive: true });
+
+    const eventBus = new EventBus();
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: makeTextStream([
+          { type: "stream-start", warnings: [] },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: usageV3(1, 1),
+          },
+        ]),
+      }),
+    });
+
+    const engine = new AgentEngine({
+      model,
+      modelId: "claude-sonnet-4-6",
+      eventBus,
+      workspaceDir: workspace,
+    });
+
+    const stdout = new MemoryWritable() as unknown as NodeJS.WriteStream &
+      MemoryWritable;
+    const stderr = new MemoryWritable() as unknown as NodeJS.WriteStream &
+      MemoryWritable;
+    const stdin = new PassThrough() as unknown as NodeJS.ReadStream &
+      PassThrough;
+    Object.assign(stdout, { columns: 120, rows: 30, isTTY: true });
+    Object.assign(stdin, { isTTY: true, setRawMode: () => {} });
+
+    const modeTransitions: string[] = [];
+    const modelTransitions: string[] = [];
+    const permissionResponses: Array<{ requestId: string; choice: string }> = [];
+    const resolvedEvents: Array<{ requestId: string; decision: string }> = [];
+    eventBus.subscribe("permission.resolved", (ev) => {
+      resolvedEvents.push({ requestId: ev.requestId, decision: ev.decision });
+    });
+
+    const instance = render(
+      React.createElement(App, {
+        engine,
+        eventBus,
+        sessionId: "sess-tui-approval",
+        workspaceDir: workspace,
+        initialMode: "manual",
+        initialModelId: "claude-sonnet-4-6",
+        onModeChange: (nextMode) => {
+          if (nextMode === "full_auto") {
+            throw new Error("full_auto requires active sandbox");
+          }
+          modeTransitions.push(nextMode);
+        },
+        onModelChange: (nextModelId) => {
+          modelTransitions.push(nextModelId);
+        },
+        onPermissionResponse: (req, choice) => {
+          permissionResponses.push({ requestId: req.requestId, choice });
+        },
+      }),
+      {
+        stdout,
+        stderr,
+        stdin,
+        patchConsole: false,
+        debug: true,
+      },
+    );
+
+    try {
+      await waitFor(
+        () =>
+          stdout.getText().includes("[manual]") &&
+          stdout.getText().includes("[claude-sonnet-4-6]"),
+      );
+
+      // Shift+Tab cycles manual -> agent_auto -> classifier_auto -> catches full_auto error
+      stdin.write("\x1b[Z");
+      await waitFor(() => stdout.getText().includes("[agent_auto]"));
+
+      stdin.write("\x1b[Z");
+      await waitFor(() => stdout.getText().includes("[classifier_auto]"));
+
+      stdin.write("\x1b[Z");
+      await waitFor(() =>
+        stdout.getText().includes("full_auto requires active sandbox"),
+      );
+      expect(modeTransitions).toEqual(["agent_auto", "classifier_auto"]);
+
+      // /model switches displayed model in status bar
+      stdin.write("/model gpt-5.4\r");
+      await waitFor(() => stdout.getText().includes("[gpt-5.4]"));
+      expect(modelTransitions).toEqual(["gpt-5.4"]);
+
+      // Emit permission.requested -> renders interactive prompt -> user responds 's' (Allow session)
+      eventBus.emit({
+        type: "permission.requested",
+        sessionId: "sess-tui-approval",
+        turnId: "t-perm-1",
+        requestId: "req-perm-1",
+        toolName: "Bash",
+        args: { command: "bun test" },
+        reason: "Requires approval",
+        timestamp: Date.now(),
+      });
+
+      await waitFor(
+        () =>
+          stdout.getText().includes("[y] Allow once") &&
+          stdout.getText().includes("[s] Allow session") &&
+          stdout.getText().includes("[n] Deny"),
+      );
+
+      stdin.write("s");
+      await waitFor(() => permissionResponses.length === 1);
+      expect(permissionResponses[0]).toEqual({
+        requestId: "req-perm-1",
+        choice: "allow_session",
+      });
+      expect(resolvedEvents).toEqual([
+        { requestId: "req-perm-1", decision: "allow" },
+      ]);
+
+      instance.unmount();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

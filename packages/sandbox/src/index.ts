@@ -1,20 +1,39 @@
 export {
+  ApprovalPolicyEngine,
+  ApprovalPolicyError,
   PermissionEngine,
   clampPermission,
+  type ApprovalDecisionSource,
+  type ApprovalEvaluateInput,
+  type ApprovalPolicyEngineOptions,
+  type ApprovalPolicyEvaluation,
   type PermissionArgPattern,
   type PermissionEngineOptions,
   type PermissionEvaluation,
+  type PermissionGrantRecord,
+  type PermissionGrantScope,
+  type PermissionGrantStoreLike,
   type PermissionRule,
   type PermissionToolTarget,
+  type UpsertPermissionGrantInput,
 } from "./permission-engine";
 
 export {
+  DENIAL_LIMITS,
+  DenialCircuitBreaker,
   SafetyReviewer,
+  TwoStageXmlSafetyClassifier,
+  type CircuitBreakerStatus,
+  type ClassifierModelCaller,
+  type DenialCircuitBreakerOptions,
   type SafetyModelReviewer,
   type SafetyPattern,
   type SafetyReviewMode,
   type SafetyReviewResult,
   type SafetyReviewerOptions,
+  type TwoStageXmlSafetyClassifierOptions,
+  type XmlClassifierInput,
+  type XmlClassifierResult,
 } from "./safety-reviewer";
 
 export {

@@ -2,6 +2,7 @@ import type { ModelMessage } from "ai";
 import {
   CompactionPipeline,
   estimateMessageTokens,
+  type ApprovalMode,
   type CompactionBudget,
   type CompactionResult,
   type EventBus,
@@ -17,6 +18,8 @@ export type SlashCommandName =
   | "/redo"
   | "/compact"
   | "/handoff"
+  | "/mode"
+  | "/model"
   | "/help"
   | "/clear"
   | "/exit"
@@ -33,7 +36,21 @@ export interface SlashCommandContext {
   compaction?: CompactionPipeline;
   eventBus?: EventBus;
   contextBudget?: CompactionBudget;
+  currentMode?: ApprovalMode;
+  currentModelId?: string;
   onSessionChange?: (newSessionId: SessionId) => void;
+  onModeChange?: (
+    mode: ApprovalMode,
+  ) =>
+    | Promise<void | { ok: boolean; message?: string }>
+    | void
+    | { ok: boolean; message?: string };
+  onModelChange?: (
+    modelId: string,
+  ) =>
+    | Promise<void | { ok: boolean; message?: string }>
+    | void
+    | { ok: boolean; message?: string };
 }
 
 /** Structured outcome returned by {@link executeSlashCommand}. */
@@ -46,15 +63,26 @@ export interface SlashCommandResult {
   handoffSummary?: string;
   undoRedo?: UndoRedoResult;
   compaction?: CompactionResult;
+  mode?: ApprovalMode;
+  modelId?: string;
   shouldExit?: boolean;
   shouldClear?: boolean;
 }
+
+const VALID_APPROVAL_MODES: readonly ApprovalMode[] = [
+  "manual",
+  "agent_auto",
+  "classifier_auto",
+  "full_auto",
+];
 
 const KNOWN_COMMANDS = new Set<string>([
   "/undo",
   "/redo",
   "/compact",
   "/handoff",
+  "/mode",
+  "/model",
   "/help",
   "/clear",
   "/exit",
@@ -264,6 +292,8 @@ export async function executeSlashCommand(
           "  /redo     Re-apply undone ShadowGit snapshot",
           "  /compact  Run context compaction on the active session",
           "  /handoff  Summarize current session and hand off to a fresh session",
+          "  /mode     Inspect or switch approval mode (manual|agent_auto|classifier_auto|full_auto)",
+          "  /model    Inspect or switch active model ID",
           "  /clear    Clear transcript view",
           "  /help     Show this help message",
           "  /exit     Exit the CLI",
@@ -487,6 +517,102 @@ export async function executeSlashCommand(
         compaction: result,
         message: `Handed off to new session ${newSessionId}:\n${handoffSummary}`,
       };
+    }
+
+    case "/mode": {
+      const arg = trimmed.slice(cmd.length).trim();
+      if (!arg) {
+        return {
+          handled: true,
+          command: "/mode",
+          ok: true,
+          mode: ctx.currentMode,
+          message: ctx.currentMode
+            ? `Current approval mode: ${ctx.currentMode}. Usage: /mode <${VALID_APPROVAL_MODES.join("|")}>`
+            : `Usage: /mode <${VALID_APPROVAL_MODES.join("|")}>`,
+        };
+      }
+
+      if (!VALID_APPROVAL_MODES.includes(arg as ApprovalMode)) {
+        return {
+          handled: true,
+          command: "/mode",
+          ok: false,
+          message: `Invalid approval mode "${arg}". Expected one of: ${VALID_APPROVAL_MODES.join(", ")}.`,
+        };
+      }
+
+      const nextMode = arg as ApprovalMode;
+      try {
+        const res = await ctx.onModeChange?.(nextMode);
+        if (res && typeof res === "object" && res.ok === false) {
+          return {
+            handled: true,
+            command: "/mode",
+            ok: false,
+            message: res.message ?? `Failed to switch approval mode to ${nextMode}.`,
+          };
+        }
+        return {
+          handled: true,
+          command: "/mode",
+          ok: true,
+          mode: nextMode,
+          message:
+            (res && typeof res === "object" && res.message) ||
+            `Approval mode set to ${nextMode}.`,
+        };
+      } catch (err) {
+        return {
+          handled: true,
+          command: "/mode",
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    case "/model": {
+      const arg = trimmed.slice(cmd.length).trim();
+      if (!arg) {
+        return {
+          handled: true,
+          command: "/model",
+          ok: true,
+          modelId: ctx.currentModelId,
+          message: ctx.currentModelId
+            ? `Current model: ${ctx.currentModelId}. Usage: /model <id>`
+            : "Usage: /model <id>",
+        };
+      }
+
+      try {
+        const res = await ctx.onModelChange?.(arg);
+        if (res && typeof res === "object" && res.ok === false) {
+          return {
+            handled: true,
+            command: "/model",
+            ok: false,
+            message: res.message ?? `Failed to switch model to ${arg}.`,
+          };
+        }
+        return {
+          handled: true,
+          command: "/model",
+          ok: true,
+          modelId: arg,
+          message:
+            (res && typeof res === "object" && res.message) ||
+            `Switched model to ${arg}.`,
+        };
+      } catch (err) {
+        return {
+          handled: true,
+          command: "/model",
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
     }
 
     default: {

@@ -1,8 +1,10 @@
 import type {
   AgentEngine,
+  ApprovalMode,
   EventBus,
   HarnessEvent,
   LaneScheduler,
+  PermissionDecision,
   SessionId,
   TokenUsage,
   Unsubscribe,
@@ -31,13 +33,48 @@ export interface AcpPromptResult {
   usage?: TokenUsage;
 }
 
+export interface AcpRequestPermissionOption {
+  optionId: string;
+  name: string;
+  kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always";
+}
+
+export interface AcpRequestPermissionParams {
+  sessionId: SessionId;
+  toolCallId?: string;
+  toolName: string;
+  args?: Record<string, unknown>;
+  reason?: string;
+  options?: AcpRequestPermissionOption[];
+  timeoutMs?: number;
+}
+
+export interface AcpRequestPermissionResult {
+  decision: PermissionDecision;
+  optionId?: string;
+  scope?: "allow_once" | "allow_session" | "deny";
+  reason?: string;
+  timedOut?: boolean;
+  disconnected?: boolean;
+}
+
 export interface AcpAdapterOptions {
   eventBus: EventBus;
   workspaceDir: string;
-  engine?: Pick<AgentEngine, "runTurn">;
+  engine?: Pick<AgentEngine, "runTurn"> &
+    Partial<Pick<AgentEngine, "setApprovalMode" | "setModel">>;
   laneScheduler?: LaneScheduler;
   lspClient?: LspClient;
   onPrompt?: (ctx: AcpPromptContext) => Promise<AcpPromptResult>;
+  onSetMode?: (ctx: {
+    sessionId: SessionId;
+    mode: ApprovalMode;
+  }) => Promise<void> | void;
+  onSetModel?: (ctx: {
+    sessionId: SessionId;
+    modelId: string;
+  }) => Promise<void> | void;
+  permissionTimeoutMs?: number;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   agentName?: string;
@@ -49,7 +86,21 @@ interface AcpSessionState {
   sessionId: SessionId;
   workspaceDir: string;
   createdAt: number;
+  mode?: ApprovalMode;
+  modelId?: string;
 }
+
+interface PendingClientPermission {
+  resolve: (result: AcpRequestPermissionResult) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const VALID_MODES = new Set<ApprovalMode>([
+  "manual",
+  "agent_auto",
+  "classifier_auto",
+  "full_auto",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -112,10 +163,20 @@ function extractPromptBlocks(raw: unknown): {
 export class AcpAdapter {
   private readonly eventBus: EventBus;
   private readonly workspaceDir: string;
-  private readonly engine?: Pick<AgentEngine, "runTurn">;
+  private readonly engine?: Pick<AgentEngine, "runTurn"> &
+    Partial<Pick<AgentEngine, "setApprovalMode" | "setModel">>;
   private readonly laneScheduler?: LaneScheduler;
   private readonly lspClient?: LspClient;
   private readonly onPrompt?: (ctx: AcpPromptContext) => Promise<AcpPromptResult>;
+  private readonly onSetMode?: (ctx: {
+    sessionId: SessionId;
+    mode: ApprovalMode;
+  }) => Promise<void> | void;
+  private readonly onSetModel?: (ctx: {
+    sessionId: SessionId;
+    modelId: string;
+  }) => Promise<void> | void;
+  private readonly permissionTimeoutMs: number;
   private readonly input: NodeJS.ReadableStream;
   private readonly output: NodeJS.WritableStream;
   private readonly agentName: string;
@@ -125,8 +186,13 @@ export class AcpAdapter {
   private started = false;
   private closed = false;
   private buffer = "";
+  private nextOutboundId = 1;
   private readonly sessions = new Map<SessionId, AcpSessionState>();
   private readonly activeControllers = new Map<SessionId, Set<AbortController>>();
+  private readonly pendingClientPermissions = new Map<
+    string | number,
+    PendingClientPermission
+  >();
   private readonly pendingTasks = new Set<Promise<void>>();
   private readonly closeResolvers: Array<() => void> = [];
   private onDataHandler: ((chunk: Buffer | string) => void) | null = null;
@@ -139,6 +205,9 @@ export class AcpAdapter {
     this.laneScheduler = options.laneScheduler;
     this.lspClient = options.lspClient;
     this.onPrompt = options.onPrompt;
+    this.onSetMode = options.onSetMode;
+    this.onSetModel = options.onSetModel;
+    this.permissionTimeoutMs = options.permissionTimeoutMs ?? 30_000;
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.agentName = options.agentName ?? "harness";
@@ -208,6 +277,16 @@ export class AcpAdapter {
     }
     this.activeControllers.clear();
 
+    for (const [id, pending] of this.pendingClientPermissions.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingClientPermissions.delete(id);
+      pending.resolve({
+        decision: "deny",
+        disconnected: true,
+        reason: "ACP client disconnected before permission response",
+      });
+    }
+
     if (this.lspClient) {
       await this.lspClient.shutdown();
     }
@@ -232,12 +311,152 @@ export class AcpAdapter {
     this.pendingTasks.add(task);
   }
 
+  /**
+   * Sends a bidirectional `session/request_permission` JSON-RPC 2.0 request to
+   * the connected ACP client and awaits its decision. Fails closed to `"deny"`
+   * on timeout, client disconnect, malformed response, or RPC error.
+   */
+  requestPermission(
+    params: AcpRequestPermissionParams,
+  ): Promise<AcpRequestPermissionResult> {
+    if (this.closed) {
+      return Promise.resolve({
+        decision: "deny",
+        disconnected: true,
+        reason: "ACP adapter is closed",
+      });
+    }
+
+    const requestId = `acp-perm-${this.nextOutboundId++}`;
+    const timeoutMs = params.timeoutMs ?? this.permissionTimeoutMs;
+
+    return new Promise<AcpRequestPermissionResult>((resolve) => {
+      const timer = setTimeout(() => {
+        const pending = this.pendingClientPermissions.get(requestId);
+        if (!pending) return;
+        this.pendingClientPermissions.delete(requestId);
+        pending.resolve({
+          decision: "deny",
+          timedOut: true,
+          reason: `ACP permission request timed out after ${timeoutMs}ms`,
+        });
+      }, timeoutMs);
+
+      this.pendingClientPermissions.set(requestId, { resolve, timer });
+
+      this.writeLine({
+        jsonrpc: "2.0",
+        id: requestId,
+        method: "session/request_permission",
+        params: {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: params.toolCallId ?? requestId,
+            title: params.toolName,
+            rawInput: params.args ?? {},
+          },
+          toolName: params.toolName,
+          args: params.args ?? {},
+          reason: params.reason,
+          options: params.options ?? [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            {
+              optionId: "allow_session",
+              name: "Allow for session",
+              kind: "allow_always",
+            },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+    });
+  }
+
+  private handleClientResponse(
+    id: string | number,
+    payload: Record<string, unknown>,
+  ): boolean {
+    const pending = this.pendingClientPermissions.get(id);
+    if (!pending) return false;
+
+    clearTimeout(pending.timer);
+    this.pendingClientPermissions.delete(id);
+
+    if (isRecord(payload.error)) {
+      pending.resolve({
+        decision: "deny",
+        reason:
+          typeof payload.error.message === "string"
+            ? payload.error.message
+            : "ACP client returned permission error",
+      });
+      return true;
+    }
+
+    const res = isRecord(payload.result) ? payload.result : {};
+    if (res.decision === "allow") {
+      pending.resolve({ decision: "allow", scope: "allow_once" });
+      return true;
+    }
+    if (res.decision === "deny") {
+      pending.resolve({ decision: "deny", scope: "deny" });
+      return true;
+    }
+
+    if (isRecord(res.outcome)) {
+      if (res.outcome.outcome === "cancelled") {
+        pending.resolve({
+          decision: "deny",
+          scope: "deny",
+          reason: "Permission prompt cancelled by ACP client",
+        });
+        return true;
+      }
+      if (
+        res.outcome.outcome === "selected" &&
+        typeof res.outcome.optionId === "string"
+      ) {
+        const optionId = res.outcome.optionId;
+        if (optionId.startsWith("allow")) {
+          pending.resolve({
+            decision: "allow",
+            optionId,
+            scope:
+              optionId === "allow_always" || optionId === "allow_session"
+                ? "allow_session"
+                : "allow_once",
+          });
+          return true;
+        }
+        pending.resolve({ decision: "deny", optionId, scope: "deny" });
+        return true;
+      }
+    }
+
+    pending.resolve({
+      decision: "deny",
+      reason: "Unrecognized ACP permission response; failing closed",
+    });
+    return true;
+  }
+
   private async handleLine(line: string): Promise<void> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
       this.sendError(null, JSON_RPC_ERRORS.PARSE_ERROR, "Parse error");
+      return;
+    }
+
+    if (
+      isRecord(parsed) &&
+      parsed.jsonrpc === "2.0" &&
+      typeof parsed.method !== "string" &&
+      (typeof parsed.id === "string" || typeof parsed.id === "number") &&
+      ("result" in parsed || "error" in parsed)
+    ) {
+      this.handleClientResponse(parsed.id, parsed);
       return;
     }
 
@@ -364,6 +583,63 @@ export class AcpAdapter {
         }
         const cancelled = this.cancelSession(sessionId);
         return { cancelled };
+      }
+
+      case "session/set_mode": {
+        const sessionId =
+          typeof params.sessionId === "string" ? params.sessionId : "";
+        const rawMode =
+          typeof params.modeId === "string"
+            ? params.modeId
+            : typeof params.mode === "string"
+              ? params.mode
+              : "";
+        if (!sessionId || !VALID_MODES.has(rawMode as ApprovalMode)) {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message:
+              "session/set_mode requires sessionId and valid modeId (manual|agent_auto|classifier_auto|full_auto)",
+          };
+        }
+        const mode = rawMode as ApprovalMode;
+        if (this.onSetMode) {
+          await this.onSetMode({ sessionId, mode });
+        } else {
+          this.engine?.setApprovalMode?.(mode, sessionId);
+        }
+        const session = this.sessions.get(sessionId);
+        if (session) {
+          session.mode = mode;
+        }
+        return { sessionId, mode };
+      }
+
+      case "session/set_model": {
+        const sessionId =
+          typeof params.sessionId === "string" ? params.sessionId : "";
+        const modelId =
+          typeof params.modelId === "string"
+            ? params.modelId
+            : typeof params.model === "string"
+              ? params.model
+              : "";
+        if (!sessionId || !modelId.trim()) {
+          throw {
+            code: JSON_RPC_ERRORS.INVALID_PARAMS,
+            message: "session/set_model requires sessionId and non-empty modelId",
+          };
+        }
+        const trimmedModelId = modelId.trim();
+        if (this.onSetModel) {
+          await this.onSetModel({ sessionId, modelId: trimmedModelId });
+        } else {
+          this.engine?.setModel?.(trimmedModelId, sessionId);
+        }
+        const session = this.sessions.get(sessionId);
+        if (session) {
+          session.modelId = trimmedModelId;
+        }
+        return { sessionId, modelId: trimmedModelId };
       }
 
       case "shutdown":

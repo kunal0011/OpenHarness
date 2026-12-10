@@ -420,6 +420,109 @@ describe("ACP Adapter (JSON-RPC 2.0 stdio)", () => {
     await acp.stop();
     laneScheduler.dispose();
   });
+
+  test("handles session/set_mode, session/set_model, and bidirectional session/request_permission with fail-closed timeout/disconnect", async () => {
+    const eventBus = new EventBus();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const collector = createLineCollector(output);
+
+    const setModes: Array<{ sessionId: string; mode: string }> = [];
+    const setModels: Array<{ sessionId: string; modelId: string }> = [];
+
+    const acp = new AcpAdapter({
+      eventBus,
+      workspaceDir: "/tmp/harness-acp-modes",
+      input,
+      output,
+      onSetMode: async ({ sessionId, mode }) => {
+        setModes.push({ sessionId, mode });
+      },
+      onSetModel: async ({ sessionId, modelId }) => {
+        setModels.push({ sessionId, modelId });
+      },
+    });
+    acp.start();
+
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { sessionId: "acp-s1" } })}\n`,
+    );
+    await collector.waitFor((m) => m.id === 1);
+
+    // 1. session/set_mode (valid & invalid)
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/set_mode", params: { sessionId: "acp-s1", modeId: "classifier_auto" } })}\n`,
+    );
+    const modeRes = await collector.waitFor((m) => m.id === 2);
+    expect(modeRes.error).toBeUndefined();
+    expect((modeRes.result as Record<string, unknown>).mode).toBe("classifier_auto");
+    expect(setModes).toEqual([{ sessionId: "acp-s1", mode: "classifier_auto" }]);
+
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "session/set_mode", params: { sessionId: "acp-s1", modeId: "invalid_mode" } })}\n`,
+    );
+    const badModeRes = await collector.waitFor((m) => m.id === 3);
+    expect((badModeRes.error as { code: number }).code).toBe(-32602);
+
+    // 2. session/set_model
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "session/set_model", params: { sessionId: "acp-s1", modelId: "gpt-5.4" } })}\n`,
+    );
+    const modelRes = await collector.waitFor((m) => m.id === 4);
+    expect(modelRes.error).toBeUndefined();
+    expect((modelRes.result as Record<string, unknown>).modelId).toBe("gpt-5.4");
+    expect(setModels).toEqual([{ sessionId: "acp-s1", modelId: "gpt-5.4" }]);
+
+    // 3. Bidirectional session/request_permission -> client allows
+    const allowPromise = acp.requestPermission({
+      sessionId: "acp-s1",
+      toolName: "Bash",
+      args: { command: "bun test" },
+      reason: "Needs approval",
+      timeoutMs: 2000,
+    });
+    const permReq1 = await collector.waitFor(
+      (m) => m.method === "session/request_permission",
+    );
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: permReq1.id,
+        result: { outcome: { outcome: "selected", optionId: "allow_once" } },
+      })}\n`,
+    );
+    const allowRes = await allowPromise;
+    expect(allowRes.decision).toBe("allow");
+
+    // 4. Timeout fails closed to "deny"
+    const timeoutRes = await acp.requestPermission({
+      sessionId: "acp-s1",
+      toolName: "write",
+      args: { path: "x.ts" },
+      timeoutMs: 30,
+    });
+    expect(timeoutRes.decision).toBe("deny");
+    expect(timeoutRes.timedOut).toBe(true);
+
+    // 5. Client disconnect while pending fails closed to "deny"
+    const disconnectPromise = acp.requestPermission({
+      sessionId: "acp-s1",
+      toolName: "Bash",
+      args: { command: "echo bye" },
+      timeoutMs: 5000,
+    });
+    await collector.waitFor(
+      (m) =>
+        m.method === "session/request_permission" &&
+        ((m.params as Record<string, unknown>).toolName === "Bash" ||
+          ((m.params as Record<string, unknown>).toolCall as Record<string, unknown>)?.title === "Bash") &&
+        m.id !== permReq1.id,
+    );
+    await acp.stop();
+    const disconnectRes = await disconnectPromise;
+    expect(disconnectRes.decision).toBe("deny");
+    expect(disconnectRes.disconnected).toBe(true);
+  });
 });
 
 describe("LSP Client (stdio Content-Length JSON-RPC)", () => {

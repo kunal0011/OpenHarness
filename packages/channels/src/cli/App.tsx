@@ -2,6 +2,7 @@ import { Box, Text, render, useApp, useInput, type RenderOptions } from "ink";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AgentEngine,
+  ApprovalMode,
   CompactionBudget,
   CompactionPipeline,
   EventBus,
@@ -33,6 +34,24 @@ export interface TranscriptItem {
   tools?: ToolActivity[];
 }
 
+export type ApprovalGrantChoice = "allow_once" | "allow_session" | "deny";
+
+export interface PendingApprovalRequest {
+  requestId: string;
+  sessionId: SessionId;
+  turnId?: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  reason?: string;
+}
+
+const APPROVAL_MODE_CYCLE: readonly ApprovalMode[] = [
+  "manual",
+  "agent_auto",
+  "classifier_auto",
+  "full_auto",
+];
+
 export interface AppProps {
   engine: AgentEngine;
   eventBus: EventBus;
@@ -46,6 +65,15 @@ export interface AppProps {
   compaction?: CompactionPipeline;
   contextBudget?: CompactionBudget;
   initialPrompt?: string;
+  initialMode?: ApprovalMode;
+  initialModelId?: string;
+  onModeChange?: (mode: ApprovalMode) => Promise<void> | void;
+  onModelChange?: (modelId: string) => Promise<void> | void;
+  onPermissionResponse?: (
+    request: PendingApprovalRequest,
+    choice: ApprovalGrantChoice,
+  ) => Promise<void> | void;
+  pendingApprovals?: PendingApprovalRequest[];
   onExit?: () => void;
 }
 
@@ -62,6 +90,12 @@ export function App(props: AppProps): React.JSX.Element {
     compaction,
     contextBudget,
     initialPrompt,
+    initialMode,
+    initialModelId,
+    onModeChange,
+    onModelChange,
+    onPermissionResponse,
+    pendingApprovals,
     onExit,
   } = props;
 
@@ -71,6 +105,32 @@ export function App(props: AppProps): React.JSX.Element {
   );
   const activeSessionRef = useRef<SessionId>(props.sessionId);
   activeSessionRef.current = activeSessionId;
+
+  const resolvedInitialMode: ApprovalMode =
+    initialMode ??
+    (typeof (engine as Partial<AgentEngine>).getApprovalMode === "function"
+      ? engine.getApprovalMode()
+      : "manual");
+  const resolvedInitialModelId: string =
+    initialModelId ??
+    (typeof (engine as Partial<AgentEngine>).getModelId === "function"
+      ? engine.getModelId()
+      : "default");
+
+  const [mode, setMode] = useState<ApprovalMode>(resolvedInitialMode);
+  const modeRef = useRef<ApprovalMode>(resolvedInitialMode);
+  modeRef.current = mode;
+
+  const [modelId, setModelId] = useState<string>(resolvedInitialModelId);
+  const modelIdRef = useRef<string>(resolvedInitialModelId);
+  modelIdRef.current = modelId;
+
+  const [approvalQueue, setApprovalQueue] = useState<PendingApprovalRequest[]>(
+    [],
+  );
+  const activeApproval = pendingApprovals?.[0] ?? approvalQueue[0] ?? null;
+  const activeApprovalRef = useRef<PendingApprovalRequest | null>(null);
+  activeApprovalRef.current = activeApproval;
 
   const [items, setItems] = useState<TranscriptItem[]>([]);
   const [status, setStatus] = useState<"idle" | "running" | "error">("idle");
@@ -95,6 +155,42 @@ export function App(props: AppProps): React.JSX.Element {
   const appendItem = useCallback((item: Omit<TranscriptItem, "id">) => {
     setItems((prev) => [...prev, { ...item, id: crypto.randomUUID() }]);
   }, []);
+
+  const applyModeChange = useCallback(
+    async (nextMode: ApprovalMode) => {
+      try {
+        if (onModeChange) {
+          await onModeChange(nextMode);
+        } else if (
+          typeof (engine as Partial<AgentEngine>).setApprovalMode === "function"
+        ) {
+          engine.setApprovalMode(nextMode, activeSessionRef.current);
+        }
+        modeRef.current = nextMode;
+        setMode(nextMode);
+      } catch (err) {
+        appendItem({
+          role: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
+    },
+    [appendItem, engine, onModeChange],
+  );
+
+  const applyModelChange = useCallback(
+    async (nextModelId: string) => {
+      if (onModelChange) {
+        await onModelChange(nextModelId);
+      } else if (typeof (engine as Partial<AgentEngine>).setModel === "function") {
+        engine.setModel(nextModelId, activeSessionRef.current);
+      }
+      modelIdRef.current = nextModelId;
+      setModelId(nextModelId);
+    },
+    [engine, onModelChange],
+  );
 
   useEffect(() => {
     const unsubscribe = eventBus.subscribe("*", (event: HarnessEvent) => {
@@ -210,6 +306,41 @@ export function App(props: AppProps): React.JSX.Element {
           });
           break;
         }
+        case "mode.changed": {
+          modeRef.current = event.mode;
+          setMode(event.mode);
+          break;
+        }
+        case "model.changed": {
+          modelIdRef.current = event.modelId;
+          setModelId(event.modelId);
+          break;
+        }
+        case "permission.requested": {
+          setApprovalQueue((prev) => {
+            if (prev.some((req) => req.requestId === event.requestId)) {
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                requestId: event.requestId,
+                sessionId: event.sessionId,
+                turnId: event.turnId,
+                toolName: event.toolName,
+                args: event.args,
+                reason: event.reason,
+              },
+            ];
+          });
+          break;
+        }
+        case "permission.resolved": {
+          setApprovalQueue((prev) =>
+            prev.filter((req) => req.requestId !== event.requestId),
+          );
+          break;
+        }
       }
     });
 
@@ -234,6 +365,21 @@ export function App(props: AppProps): React.JSX.Element {
           compaction,
           eventBus,
           contextBudget,
+          currentMode: modeRef.current,
+          currentModelId: modelIdRef.current,
+          onModeChange: async (nextMode) => {
+            if (onModeChange) {
+              await onModeChange(nextMode);
+            } else if (
+              typeof (engine as Partial<AgentEngine>).setApprovalMode ===
+              "function"
+            ) {
+              engine.setApprovalMode(nextMode, activeSessionRef.current);
+            }
+            modeRef.current = nextMode;
+            setMode(nextMode);
+          },
+          onModelChange: applyModelChange,
           onSessionChange: (newSessionId) => {
             activeSessionRef.current = newSessionId;
             setActiveSessionId(newSessionId);
@@ -342,6 +488,7 @@ export function App(props: AppProps): React.JSX.Element {
     },
     [
       appendItem,
+      applyModelChange,
       compaction,
       contextBudget,
       engine,
@@ -350,6 +497,7 @@ export function App(props: AppProps): React.JSX.Element {
       getTree,
       laneScheduler,
       onExit,
+      onModeChange,
       shadowGit,
       store,
       tree,
@@ -364,6 +512,32 @@ export function App(props: AppProps): React.JSX.Element {
     }
   }, [initialPrompt, submitLine]);
 
+  const resolveActiveApproval = useCallback(
+    (req: PendingApprovalRequest, choice: ApprovalGrantChoice) => {
+      setApprovalQueue((prev) =>
+        prev.filter((item) => item.requestId !== req.requestId),
+      );
+      const decision = choice === "deny" ? "deny" : "allow";
+      eventBus.emit({
+        type: "permission.resolved",
+        sessionId: req.sessionId,
+        turnId: req.turnId ?? "unknown",
+        requestId: req.requestId,
+        decision,
+        timestamp: Date.now(),
+      });
+      void Promise.resolve(onPermissionResponse?.(req, choice)).catch(
+        (err: unknown) => {
+          appendItem({
+            role: "error",
+            text: err instanceof Error ? err.message : String(err),
+          });
+        },
+      );
+    },
+    [appendItem, eventBus, onPermissionResponse],
+  );
+
   useInput((input, key) => {
     if (key.ctrl && input.toLowerCase() === "c") {
       if (activeControllersRef.current.size > 0) {
@@ -375,6 +549,37 @@ export function App(props: AppProps): React.JSX.Element {
       }
       onExit?.();
       exit();
+      return;
+    }
+
+    const pending = activeApprovalRef.current;
+    if (pending && !key.ctrl && !key.meta) {
+      const normalized = input.toLowerCase();
+      if (normalized === "y") {
+        resolveActiveApproval(pending, "allow_once");
+        return;
+      }
+      if (normalized === "s") {
+        resolveActiveApproval(pending, "allow_session");
+        return;
+      }
+      if (normalized === "n") {
+        resolveActiveApproval(pending, "deny");
+        return;
+      }
+    }
+
+    if (key.tab && key.shift) {
+      const idx = APPROVAL_MODE_CYCLE.indexOf(modeRef.current);
+      const nextMode =
+        APPROVAL_MODE_CYCLE[(idx + 1) % APPROVAL_MODE_CYCLE.length] ?? "manual";
+      void applyModeChange(nextMode).catch(() => {
+        // Error already surfaced to transcript via applyModeChange
+      });
+      return;
+    }
+
+    if (key.tab) {
       return;
     }
 
@@ -421,15 +626,23 @@ export function App(props: AppProps): React.JSX.Element {
 
   return (
     <Box flexDirection="column" paddingX={1}>
-      <Box borderStyle="round" borderColor="cyan" paddingX={1} justifyContent="space-between">
-        <Text bold color="cyan">
-          harness
-        </Text>
-        <Text dimColor>session:{activeSessionId}</Text>
-        <Text dimColor>{workspaceDir}</Text>
-        <Text color={statusColor} bold>
-          [{status}]
-        </Text>
+      <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column">
+        <Box justifyContent="space-between">
+          <Text bold color="cyan">
+            harness
+          </Text>
+          <Text dimColor>session:{activeSessionId}</Text>
+          <Text color={statusColor} bold>
+            [{status}]
+          </Text>
+        </Box>
+        <Box justifyContent="space-between">
+          <Box gap={1}>
+            <Text color="magenta">[{mode}]</Text>
+            <Text color="blue">[{modelId}]</Text>
+          </Box>
+          <Text dimColor>{workspaceDir}</Text>
+        </Box>
       </Box>
 
       <Box flexDirection="column" marginY={1}>
@@ -496,6 +709,25 @@ export function App(props: AppProps): React.JSX.Element {
         )}
       </Box>
 
+      {activeApproval && (
+        <Box
+          borderStyle="round"
+          borderColor="yellow"
+          paddingX={1}
+          marginBottom={1}
+          flexDirection="column"
+        >
+          <Text color="yellow" bold>
+            Permission requested: {activeApproval.toolName}
+          </Text>
+          <Text dimColor>Args: {JSON.stringify(activeApproval.args)}</Text>
+          {activeApproval.reason && <Text>Reason: {activeApproval.reason}</Text>}
+          <Text color="cyan" bold>
+            [y] Allow once / [s] Allow session / [n] Deny
+          </Text>
+        </Box>
+      )}
+
       <Box borderStyle="single" borderColor="gray" paddingX={1} flexDirection="column">
         <Text>
           <Text color="cyan" bold>
@@ -504,7 +736,7 @@ export function App(props: AppProps): React.JSX.Element {
           {inputBuffer}
         </Text>
         <Text dimColor>
-          Enter: send | /undo /redo /compact /handoff /clear /help /exit | Ctrl+C: abort/exit
+          Enter: send | Shift+Tab: mode | /mode /model /undo /redo /compact /handoff /clear /help /exit | Ctrl+C: abort/exit
         </Text>
       </Box>
     </Box>

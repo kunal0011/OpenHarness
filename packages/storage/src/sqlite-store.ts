@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ChannelSource, SessionId } from "@harness/core";
+import type { ChannelSource, PermissionDecision, SessionId } from "@harness/core";
 
 export interface SessionRecord {
   id: SessionId;
@@ -76,6 +76,39 @@ export interface CreatePairingInput {
   metadata?: Record<string, unknown> | null;
 }
 
+export type PermissionGrantScope =
+  | "allow_once"
+  | "allow_session"
+  | "allow_tool_prefix"
+  | "always_deny";
+
+export interface PermissionGrantRecord {
+  id: string;
+  sessionId: string | null;
+  agentId: string | null;
+  toolPattern: string;
+  scope: PermissionGrantScope;
+  decision: PermissionDecision;
+  createdAt: number;
+  expiresAt: number | null;
+}
+
+export interface UpsertPermissionGrantInput {
+  id?: string;
+  sessionId?: string | null;
+  agentId?: string | null;
+  toolPattern: string;
+  scope: PermissionGrantScope;
+  decision: PermissionDecision;
+  createdAt?: number;
+  expiresAt?: number | null;
+}
+
+export interface PermissionGrantFilter {
+  sessionId?: string;
+  agentId?: string;
+}
+
 interface SessionRow {
   id: string;
   title: string | null;
@@ -97,6 +130,17 @@ interface PairingRow {
   created_at: number;
   approved_at: number | null;
   metadata: string | null;
+}
+
+interface PermissionGrantRow {
+  id: string;
+  session_id: string | null;
+  agent_id: string | null;
+  tool_pattern: string;
+  scope: PermissionGrantScope;
+  decision: PermissionDecision;
+  created_at: number;
+  expires_at: number | null;
 }
 
 interface SearchRow {
@@ -146,6 +190,19 @@ function mapPairingRow(row: PairingRow): AuthPairingRecord {
     createdAt: row.created_at,
     approvedAt: row.approved_at,
     metadata: parseMetadata(row.metadata),
+  };
+}
+
+function mapPermissionGrantRow(row: PermissionGrantRow): PermissionGrantRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    agentId: row.agent_id,
+    toolPattern: row.tool_pattern,
+    scope: row.scope,
+    decision: row.decision,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
   };
 }
 
@@ -228,6 +285,20 @@ export class SqliteStore {
 
       CREATE INDEX IF NOT EXISTS idx_auth_pairing_status
         ON auth_pairing(status);
+
+      CREATE TABLE IF NOT EXISTS permission_grants (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        agent_id TEXT,
+        tool_pattern TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('allow_once', 'allow_session', 'allow_tool_prefix', 'always_deny')),
+        decision TEXT NOT NULL CHECK (decision IN ('allow', 'ask', 'deny')),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_permission_grants_session_agent
+        ON permission_grants(session_id, agent_id);
     `);
   }
 
@@ -558,6 +629,87 @@ export class SqliteStore {
           )
           .all();
     return rows.map(mapPairingRow);
+  }
+
+  /** Inserts or updates a scoped permission grant record. */
+  upsertPermissionGrant(input: UpsertPermissionGrantInput): PermissionGrantRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const sessionId = input.sessionId ?? null;
+    const agentId = input.agentId ?? null;
+    const createdAt = input.createdAt ?? Date.now();
+    const expiresAt = input.expiresAt ?? null;
+
+    const row = this.db
+      .query<
+        PermissionGrantRow,
+        [string, string | null, string | null, string, PermissionGrantScope, PermissionDecision, number, number | null]
+      >(
+        `INSERT INTO permission_grants (id, session_id, agent_id, tool_pattern, scope, decision, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           session_id = excluded.session_id,
+           agent_id = excluded.agent_id,
+           tool_pattern = excluded.tool_pattern,
+           scope = excluded.scope,
+           decision = excluded.decision,
+           created_at = excluded.created_at,
+           expires_at = excluded.expires_at
+         RETURNING *`,
+      )
+      .get(
+        id,
+        sessionId,
+        agentId,
+        input.toolPattern,
+        input.scope,
+        input.decision,
+        createdAt,
+        expiresAt,
+      );
+
+    if (!row) {
+      throw new Error("Failed to persist permission grant");
+    }
+    return mapPermissionGrantRow(row);
+  }
+
+  /** Lists permission grants, optionally filtered by sessionId and/or agentId. */
+  listPermissionGrants(filter?: PermissionGrantFilter): PermissionGrantRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+
+    if (filter?.sessionId !== undefined) {
+      clauses.push("session_id = ?");
+      params.push(filter.sessionId);
+    }
+    if (filter?.agentId !== undefined) {
+      clauses.push("agent_id = ?");
+      params.push(filter.agentId);
+    }
+
+    const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query<PermissionGrantRow, string[]>(
+        `SELECT * FROM permission_grants ${whereClause} ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(...params);
+    return rows.map(mapPermissionGrantRow);
+  }
+
+  /** Revokes a permission grant by ID. Returns true if a grant was deleted. */
+  revokePermissionGrant(id: string): boolean {
+    const result = this.db
+      .query("DELETE FROM permission_grants WHERE id = ?")
+      .run(id);
+    return result.changes > 0;
+  }
+
+  /** Removes all permission grants scoped to a session. Returns deleted count. */
+  clearSessionGrants(sessionId: string): number {
+    const result = this.db
+      .query("DELETE FROM permission_grants WHERE session_id = ?")
+      .run(sessionId);
+    return result.changes;
   }
 
   /** Closes the underlying SQLite connection. */
