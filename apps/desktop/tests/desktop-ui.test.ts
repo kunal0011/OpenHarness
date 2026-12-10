@@ -38,6 +38,7 @@ import { GitPanel } from "../src/components/GitPanel";
 import { MonacoCodeEditor } from "../src/components/MonacoCodeEditor";
 import { XtermTerminal } from "../src/components/XtermTerminal";
 import { AgentChatPane } from "../src/components/AgentChatPane";
+import { ConversationTurnRail } from "../src/components/ConversationTurnRail";
 import { MarketplaceView } from "../src/components/MarketplaceView";
 import { SpacesView } from "../src/components/SpacesView";
 import { AutomationsView } from "../src/components/AutomationsView";
@@ -1267,12 +1268,15 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(multiProjectSidebarHtml).toContain("Add Project");
     expect(multiProjectSidebarHtml).toContain("proj-a");
+    expect(multiProjectSidebarHtml).toContain("project-group");
     expect(multiProjectSidebarHtml).toContain("project-row");
+    expect(multiProjectSidebarHtml).toContain("project-new-btn");
+    expect(multiProjectSidebarHtml).toContain("project-session-list");
+    expect(multiProjectSidebarHtml).toContain("session-item");
+    expect(multiProjectSidebarHtml).toContain("Build UI");
     expect(multiProjectSidebarHtml).toContain("state-running");
     expect(multiProjectSidebarHtml).toContain("+14");
-    expect(multiProjectSidebarHtml).not.toContain("sidebar-thread-dots");
-    expect(multiProjectSidebarHtml).not.toContain("chat-thread-rail");
-    expect(multiProjectSidebarHtml).not.toContain("thread-dot-btn");
+    expect(multiProjectSidebarHtml).not.toContain("chat-turn-rail");
     expect(multiProjectSidebarHtml).not.toContain("thread-dot-title");
     expect(multiProjectSidebarHtml).not.toContain("No active subagent runs");
 
@@ -1285,74 +1289,38 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(logoBadgeHtml).toContain("harness-logo-badge");
 
-    const stripHtml = renderToStaticMarkup(
-      React.createElement(ProjectThreadStrip, {
-        projectName: "proj-a",
-        sessions: [
-          {
-            id: "s-1",
-            title: "Refactor",
-            channel: "web",
-            workspaceDir: "/tmp/proj-a",
-            headEntryId: null,
-            createdAt: 1,
-            updatedAt: 2,
-            metadata: { environment: "local" },
-          },
-          {
-            id: "s-2",
-            title: "Tests",
-            channel: "web",
-            workspaceDir: "/tmp/proj-a",
-            headEntryId: null,
-            createdAt: 1,
-            updatedAt: 3,
-            metadata: { environment: "worktree" },
-          },
-        ],
-        activeSessionId: "s-1",
-        sessionStates: { "s-1": "running", "s-2": "unread_done" },
-        onSelectSession: () => {},
-        onNewConversation: () => {},
+    const emptyTurnRailHtml = renderToStaticMarkup(
+      React.createElement(ConversationTurnRail, {
+        turns: [],
+        activeTurnId: "",
+        onSelectTurn: () => {},
       }),
     );
-    expect(stripHtml).toContain("chat-thread-rail");
-    expect(stripHtml).toContain('aria-orientation="vertical"');
-    expect(stripHtml).toContain("chat-thread-rail-dots");
-    expect(stripHtml).toContain("state-running");
-    expect(stripHtml).toContain("state-unread_done");
-    expect(stripHtml).toContain("thread-dot-btn is-running is-active");
-    expect(stripHtml).toContain("thread-dot-btn is-unread_done");
-    expect(stripHtml).not.toContain("thread-dot-title");
+    expect(emptyTurnRailHtml).toBe("");
 
-    const centerChatRailHtml = renderToStaticMarkup(
-      React.createElement(AgentChatPane, {
-        projectName: "proj-a",
-        projectSessions: [
-          {
-            id: "s-1",
-            title: "Refactor",
-            channel: "web",
-            workspaceDir: "/tmp/proj-a",
-            headEntryId: null,
-            createdAt: 1,
-            updatedAt: 2,
-            metadata: { environment: "local" },
-          },
-          {
-            id: "s-2",
-            title: "Tests",
-            channel: "web",
-            workspaceDir: "/tmp/proj-a",
-            headEntryId: null,
-            createdAt: 1,
-            updatedAt: 3,
-            metadata: { environment: "local" },
-          },
+    const turnRailHtml = renderToStaticMarkup(
+      React.createElement(ConversationTurnRail, {
+        turns: [
+          { id: "t-1", index: 0, prompt: "First question?", state: "idle" },
+          { id: "t-2", index: 1, prompt: "Follow-up question?", state: "running" },
         ],
+        activeTurnId: "t-2",
+        onSelectTurn: () => {},
+      }),
+    );
+    expect(turnRailHtml).toContain("chat-turn-rail");
+    expect(turnRailHtml).toContain('aria-orientation="vertical"');
+    expect(turnRailHtml).toContain("chat-turn-rail-dots");
+    expect(turnRailHtml).toContain("Question 1: First question?");
+    expect(turnRailHtml).toContain("Question 2: Follow-up question?");
+    expect(turnRailHtml).toContain("thread-dot-btn is-idle");
+    expect(turnRailHtml).toContain("thread-dot-btn is-running is-active");
+
+    const welcomeChatHtml = renderToStaticMarkup(
+      React.createElement(AgentChatPane, {
         session: {
           id: "s-1",
-          title: "Refactor",
+          title: "New Conversation",
           channel: "web",
           workspaceDir: "/tmp/proj-a",
           headEntryId: null,
@@ -1360,7 +1328,6 @@ describe("Desktop UI Components & DaemonClient", () => {
           updatedAt: 2,
           metadata: { environment: "local" },
         },
-        sessionStates: { "s-1": "running", "s-2": "idle" },
         messages: [],
         promptDraft: "",
         attachedFiles: [],
@@ -1370,7 +1337,6 @@ describe("Desktop UI Components & DaemonClient", () => {
         modelId: "ollama/llama3.2:3b",
         availableModels: ["ollama/llama3.2:3b"],
         queueMode: "followUp",
-        onSelectSession: () => {},
         onPromptDraftChange: () => {},
         onSendPrompt: () => {},
         onRemoveAttachment: () => {},
@@ -1380,9 +1346,49 @@ describe("Desktop UI Components & DaemonClient", () => {
         onNewThread: () => {},
       }),
     );
-    expect(centerChatRailHtml).toContain("chat-pane-body");
-    expect(centerChatRailHtml).toContain("chat-thread-rail");
-    expect(centerChatRailHtml).toContain("thread-dot-btn");
+    expect(welcomeChatHtml).toContain("chat-messages-stage");
+    expect(welcomeChatHtml).not.toContain("chat-turn-rail");
+
+    const activeChatRailHtml = renderToStaticMarkup(
+      React.createElement(AgentChatPane, {
+        session: {
+          id: "s-1",
+          title: "Follow-ups",
+          channel: "web",
+          workspaceDir: "/tmp/proj-a",
+          headEntryId: null,
+          createdAt: 1,
+          updatedAt: 2,
+          metadata: { environment: "local" },
+        },
+        messages: [
+          { id: "u-1", role: "user", text: "Question one", timestamp: 1 },
+          { id: "a-1", role: "assistant", text: "Answer one", timestamp: 2 },
+          { id: "u-2", role: "user", text: "Question two", timestamp: 3 },
+          { id: "a-2", role: "assistant", text: "Answer two", timestamp: 4 },
+        ],
+        promptDraft: "",
+        attachedFiles: [],
+        workspaceDir: "/tmp/proj-a",
+        mode: "manual",
+        approvalModes: ["manual"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        queueMode: "followUp",
+        onPromptDraftChange: () => {},
+        onSendPrompt: () => {},
+        onRemoveAttachment: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+        onQueueModeChange: () => {},
+        onNewThread: () => {},
+      }),
+    );
+    expect(activeChatRailHtml).toContain("chat-messages-stage");
+    expect(activeChatRailHtml).toContain("chat-turn-rail");
+    expect(activeChatRailHtml).toContain("has-turn-rail");
+    expect(activeChatRailHtml).toContain('data-turn-id="u-1"');
+    expect(activeChatRailHtml).toContain('data-turn-id="u-2"');
 
     const rightCodeHtml = renderToStaticMarkup(
       React.createElement(RightCodePane, {
@@ -1652,6 +1658,8 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(css).toContain('"SF Pro Text"');
     expect(css).toContain("@keyframes dotRipple");
     expect(css).toContain(".project-row");
+    expect(css).toContain(".chat-turn-rail");
+    expect(css).toContain("max-height: 50%");
     expect(css).toContain(".thread-dot-btn");
     expect(css).toContain("--font-mono:");
     expect(css).toContain(".starter-list");

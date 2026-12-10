@@ -7,7 +7,6 @@ import {
   FolderPlus,
   GitBranch,
   Inbox,
-  Laptop,
   Plus,
 } from "lucide-react";
 import type {
@@ -166,7 +165,9 @@ export function Sidebar({
   onNewProjectSession,
   onOpenInbox,
 }: SidebarProps): React.JSX.Element {
-  const [newMenuProject, setNewMenuProject] = useState<string | null>(null);
+  const [collapsedProjects, setCollapsedProjects] = useState<
+    Record<string, boolean>
+  >({});
 
   const projectBuckets = useMemo(() => {
     const byPath = new Map<
@@ -331,7 +332,7 @@ export function Sidebar({
               const isActiveProject =
                 activeWorkspaceDir === project.path ||
                 project.sessions.some((s) => s.id === activeSessionId);
-              const menuOpen = newMenuProject === project.path;
+              const isCollapsed = collapsedProjects[project.path] === true;
               const projState = aggregateProjectState(
                 project.sessions,
                 sessionStates,
@@ -347,117 +348,107 @@ export function Sidebar({
               }
 
               return (
-                <div
+                <section
                   key={project.path}
                   role="listitem"
-                  className={`project-row ${isActiveProject ? "is-active" : ""}`}
+                  className={`project-group ${isActiveProject ? "is-active" : ""}`}
                 >
-                  <button
-                    type="button"
-                    className="project-row-btn"
-                    onClick={() => {
-                      if (onSelectProject) {
-                        onSelectProject(project.path);
-                      } else if (project.sessions[0]) {
-                        onSelectSession(project.sessions[0].id);
-                      }
-                    }}
-                    title={`${project.path} (${project.sessions.length} threads · ${sessionStateLabel(projState)})`}
-                  >
-                    <span
-                      className={`progress-dot state-${projState}`}
-                      aria-hidden="true"
-                    />
-                    <span className="sr-only">
-                      {sessionStateLabel(projState)}:{" "}
-                    </span>
-                    <Folder size={13} className="accent-icon" />
-                    <span className="project-name">{project.name}</span>
-                    {(additions > 0 || deletions > 0) && (
-                      <span className="session-diff-pill">
-                        <span className="diff-plus">+{additions}</span>
-                        <span className="diff-minus">-{deletions}</span>
-                      </span>
-                    )}
-                  </button>
-
-                  <div className="project-actions popover-anchor">
-                    <span
-                      className="badge"
-                      title={`${project.sessions.length} threads`}
-                    >
-                      {project.sessions.length}
-                    </span>
+                  <div className={`project-row ${isActiveProject ? "is-active" : ""}`}>
                     <button
                       type="button"
-                      className="icon-btn"
-                      title={`New thread in ${project.name}`}
+                      className="project-chevron-btn"
+                      aria-label={
+                        isCollapsed
+                          ? `Expand ${project.name}`
+                          : `Collapse ${project.name}`
+                      }
+                      aria-expanded={!isCollapsed}
                       onClick={() =>
-                        setNewMenuProject((cur) =>
-                          cur === project.path ? null : project.path,
-                        )
+                        setCollapsedProjects((prev) => ({
+                          ...prev,
+                          [project.path]: !isCollapsed,
+                        }))
                       }
                     >
-                      <Plus size={12} />
+                      {isCollapsed ? (
+                        <ChevronRight size={12} />
+                      ) : (
+                        <ChevronDown size={12} />
+                      )}
                     </button>
 
-                    {menuOpen && (
-                      <div className="popover-surface is-bottom-right project-new-menu">
-                        <button
-                          type="button"
-                          className="popover-item"
-                          onClick={() => {
-                            setNewMenuProject(null);
-                            if (onNewProjectSession) {
-                              onNewProjectSession(project.path, "local");
-                            } else {
-                              onNewSession("local");
-                            }
-                          }}
-                        >
-                          <span className="popover-item-left">
-                            <Laptop size={12} />
-                            <span className="popover-item-label">Local Thread</span>
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="popover-item"
-                          onClick={() => {
-                            setNewMenuProject(null);
-                            if (onNewProjectSession) {
-                              onNewProjectSession(project.path, "worktree");
-                            } else {
-                              onNewSession("worktree");
-                            }
-                          }}
-                        >
-                          <span className="popover-item-left">
-                            <GitBranch size={12} />
-                            <span className="popover-item-label">Git Worktree</span>
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="popover-item"
-                          onClick={() => {
-                            setNewMenuProject(null);
-                            if (onNewProjectSession) {
-                              onNewProjectSession(project.path, "cloud");
-                            } else {
-                              onNewSession("cloud");
-                            }
-                          }}
-                        >
-                          <span className="popover-item-left">
-                            <Cloud size={12} />
-                            <span className="popover-item-label">Cloud Space</span>
-                          </span>
-                        </button>
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      className="project-row-btn"
+                      onClick={() => {
+                        if (onSelectProject) {
+                          onSelectProject(project.path);
+                        } else if (project.sessions[0]) {
+                          onSelectSession(project.sessions[0].id);
+                        }
+                      }}
+                      title={`${project.path} (${project.sessions.length} threads · ${sessionStateLabel(projState)})`}
+                    >
+                      <span
+                        className={`progress-dot state-${projState}`}
+                        aria-hidden="true"
+                      />
+                      <span className="sr-only">
+                        {sessionStateLabel(projState)}:{" "}
+                      </span>
+                      <Folder size={13} className="accent-icon" />
+                      <span className="project-name">{project.name}</span>
+                      {(additions > 0 || deletions > 0) && (
+                        <span className="session-diff-pill">
+                          <span className="diff-plus">+{additions}</span>
+                          <span className="diff-minus">-{deletions}</span>
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="project-actions">
+                      <span
+                        className="badge"
+                        title={`${project.sessions.length} conversations`}
+                      >
+                        {project.sessions.length}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn project-new-btn"
+                        aria-label={`New conversation in ${project.name}`}
+                        title={`New conversation in ${project.name}`}
+                        onClick={() => {
+                          setCollapsedProjects((prev) => ({
+                            ...prev,
+                            [project.path]: false,
+                          }));
+                          if (onNewProjectSession) {
+                            onNewProjectSession(project.path, "local");
+                          } else {
+                            onNewSession("local");
+                          }
+                        }}
+                      >
+                        <Plus size={12} />
+                      </button>
+                    </div>
                   </div>
-                </div>
+
+                  {!isCollapsed &&
+                    (project.sessions.length > 0 ? (
+                      <ul
+                        className="session-list project-session-list"
+                        aria-label={`Conversations in ${project.name}`}
+                      >
+                        {project.sessions.map(renderSessionRow)}
+                      </ul>
+                    ) : (
+                      <div className="empty-muted project-empty">
+                        No conversations yet
+                      </div>
+                    ))}
+                </section>
               );
             })}
           </div>

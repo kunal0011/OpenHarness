@@ -1298,7 +1298,12 @@ export function App({
       try {
         sessionLoadSeqRef.current += 1;
         const created = await client.createSession({
-          title: `${environment === "worktree" ? "Worktree" : environment === "cloud" ? "Cloud" : "Thread"} ${sessions.length + 1}`,
+          title:
+            environment === "worktree"
+              ? `Worktree ${sessions.length + 1}`
+              : environment === "cloud"
+                ? `Cloud ${sessions.length + 1}`
+                : "New Conversation",
           channel: "web",
           workspaceDir: targetDir,
           metadata: { environment },
@@ -1501,6 +1506,21 @@ export function App({
         timestamp: Date.now(),
       },
     ]);
+    const singleLine = rawText.replace(/\s+/g, " ").trim();
+    const autoTitle =
+      singleLine.length > 44 ? `${singleLine.slice(0, 44)}…` : singleLine;
+    if (autoTitle) {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === targetSessionId &&
+          (!s.title ||
+            s.title === "New Conversation" ||
+            /^Thread \d+$/.test(s.title))
+            ? { ...s, title: autoTitle }
+            : s,
+        ),
+      );
+    }
 
     try {
       const resp = (await clientRef.current!.submitTurn(

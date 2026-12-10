@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -30,8 +30,11 @@ import type {
   WorkspaceTreeNode,
 } from "../lib/types";
 import { HarnessLogo } from "./HarnessLogo";
+import {
+  ConversationTurnRail,
+  type ConversationTurnDot,
+} from "./ConversationTurnRail";
 import { PlanProgressCard } from "./PlanProgressCard";
-import { ProjectThreadStrip } from "./ProjectThreadStrip";
 import { SmartComposer } from "./SmartComposer";
 import { ToolActivityGroup } from "./ToolActivityGroup";
 import { WorkingSetBar } from "./WorkingSetBar";
@@ -175,9 +178,6 @@ function ThinkingBlock({ text }: { text: string }): React.JSX.Element {
 
 export function AgentChatPane({
   session,
-  projectName = "Workspace",
-  projectSessions = [],
-  sessionStates = {},
   messages,
   promptDraft,
   attachedFiles,
@@ -199,7 +199,6 @@ export function AgentChatPane({
   showTokenUsage = true,
   showWelcomePrompts = true,
   statusNote,
-  onSelectSession,
   onNewConversation,
   onPromptDraftChange,
   onSendPrompt,
@@ -225,12 +224,95 @@ export function AgentChatPane({
   onDiscardWorktree,
 }: AgentChatPaneProps): React.JSX.Element {
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const ignoreScrollSpyUntilRef = useRef(0);
+
+  const turnDots = useMemo<ConversationTurnDot[]>(() => {
+    const out: ConversationTurnDot[] = [];
+    let userCount = 0;
+    for (let i = 0; i < messages.length; i += 1) {
+      const msg = messages[i]!;
+      if (msg.role !== "user") continue;
+      let hasSystemError = false;
+      for (let j = i + 1; j < messages.length; j += 1) {
+        const next = messages[j]!;
+        if (next.role === "user") break;
+        if (next.role === "system") {
+          hasSystemError = true;
+          break;
+        }
+      }
+      out.push({
+        id: msg.id,
+        index: userCount,
+        prompt: msg.text,
+        state: hasSystemError ? "error" : "idle",
+      });
+      userCount += 1;
+    }
+    if (out.length > 0 && isRunning && out[out.length - 1]!.state !== "error") {
+      const last = out[out.length - 1]!;
+      out[out.length - 1] = { ...last, state: "running" };
+    }
+    return out;
+  }, [messages, isRunning]);
+
+  const [activeTurnId, setActiveTurnId] = useState<string>("");
+
+  useEffect(() => {
+    const latestTurnId = turnDots[turnDots.length - 1]?.id ?? "";
+    setActiveTurnId(latestTurnId);
+  }, [session?.id, turnDots.length]);
 
   useEffect(() => {
     const el = messagesScrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
   }, [messages.length, messages[messages.length - 1]?.text]);
+
+  const handleSelectTurn = useCallback((turnId: string) => {
+    setActiveTurnId(turnId);
+    ignoreScrollSpyUntilRef.current = Date.now() + 400;
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const target = Array.from(
+      el.querySelectorAll<HTMLElement>("[data-turn-id]"),
+    ).find((node) => node.dataset.turnId === turnId);
+    if (!target) return;
+    el.scrollTo({
+      top: Math.max(0, target.offsetTop - 16),
+      behavior: "smooth",
+    });
+  }, []);
+
+  const handleMessagesScroll = useCallback(() => {
+    if (Date.now() < ignoreScrollSpyUntilRef.current) return;
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const turnEls = Array.from(
+      el.querySelectorAll<HTMLElement>("[data-turn-id]"),
+    );
+    if (turnEls.length === 0) return;
+    const nearBottom =
+      el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+    if (nearBottom) {
+      const lastId = turnEls[turnEls.length - 1]?.dataset.turnId ?? "";
+      if (lastId) {
+        setActiveTurnId((cur) => (cur === lastId ? cur : lastId));
+      }
+      return;
+    }
+    let nextActive = turnEls[0]?.dataset.turnId ?? "";
+    for (const node of turnEls) {
+      if (node.offsetTop <= el.scrollTop + 56) {
+        nextActive = node.dataset.turnId ?? nextActive;
+      } else {
+        break;
+      }
+    }
+    if (nextActive) {
+      setActiveTurnId((cur) => (cur === nextActive ? cur : nextActive));
+    }
+  }, []);
 
   const branchName =
     typeof session?.metadata?.branchName === "string"
@@ -331,19 +413,19 @@ export function AgentChatPane({
         </div>
       </header>
 
-      <div className="chat-pane-body">
-        {projectSessions.length > 0 && onSelectSession && (
-          <ProjectThreadStrip
-            projectName={projectName}
-            sessions={projectSessions}
-            activeSessionId={session?.id ?? ""}
-            sessionStates={sessionStates}
-            onSelectSession={onSelectSession}
-            onNewConversation={onNewConversation}
+      <div className="chat-messages-stage">
+        {turnDots.length > 0 && (
+          <ConversationTurnRail
+            turns={turnDots}
+            activeTurnId={activeTurnId || turnDots[turnDots.length - 1]!.id}
+            onSelectTurn={handleSelectTurn}
           />
         )}
-        <div className="chat-pane-main">
-          <div className="messages-scroll" ref={messagesScrollRef}>
+        <div
+          className={`messages-scroll${turnDots.length > 0 ? " has-turn-rail" : ""}`}
+          ref={messagesScrollRef}
+          onScroll={handleMessagesScroll}
+        >
         {planSteps.length > 0 && (
           <div className="pinned-plan-host">
             <PlanProgressCard
@@ -412,6 +494,7 @@ export function AgentChatPane({
             return (
               <article
                 key={msg.id}
+                data-turn-id={msg.role === "user" ? msg.id : undefined}
                 className={`message-card role-${msg.role}${idx < messages.length - 6 ? " is-deferred" : ""}`}
               >
                 <header className="message-head">
@@ -494,6 +577,7 @@ export function AgentChatPane({
             );
           })
         )}
+        </div>
       </div>
 
       <div className="composer-region">
@@ -536,8 +620,6 @@ export function AgentChatPane({
           onCompactContext={onCompactContext}
           onSlashCommand={onSlashCommand}
         />
-          </div>
-        </div>
       </div>
     </section>
   );
