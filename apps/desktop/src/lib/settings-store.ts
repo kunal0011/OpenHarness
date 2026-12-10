@@ -162,7 +162,7 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   terminalCursorStyle: "block",
   terminalScrollback: 5000,
 
-  sidebarWidth: 208,
+  sidebarWidth: 236,
   inspectorWidth: 420,
   bottomHeight: 200,
 };

@@ -2202,9 +2202,9 @@ export function App({
             >
               {sidebarVisible && (
                 <Allotment.Pane
-                  preferredSize={Math.min(Math.max(settings.sidebarWidth, 208), 240)}
-                  minSize={192}
-                  maxSize={320}
+                  preferredSize={Math.min(Math.max(settings.sidebarWidth, 236), 280)}
+                  minSize={216}
+                  maxSize={360}
                   snap
                 >
                   {renderLeftSidebar()}
