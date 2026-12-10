@@ -54,6 +54,16 @@
         "zod": "^3.24.2",
       },
     },
+    "packages/extensibility": {
+      "name": "@harness/extensibility",
+      "version": "0.1.0",
+      "dependencies": {
+        "@harness/core": "workspace:*",
+        "@harness/sandbox": "workspace:*",
+        "@harness/tools": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
     "packages/sandbox": {
       "name": "@harness/sandbox",
       "version": "0.1.0",
@@ -92,6 +102,8 @@
     "@harness/cli": ["@harness/cli@workspace:packages/cli"],
 
     "@harness/core": ["@harness/core@workspace:packages/core"],
+
+    "@harness/extensibility": ["@harness/extensibility@workspace:packages/extensibility"],
 
     "@harness/sandbox": ["@harness/sandbox@workspace:packages/sandbox"],
 
