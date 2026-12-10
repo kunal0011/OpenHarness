@@ -85,6 +85,24 @@ describe("SqliteStore", () => {
       });
       expect(updated?.title).toBe("Alpha Updated");
       expect(updated?.headEntryId).toBe("entry-99");
+
+      // Disjoint concurrent patches from two connections preserve both fields atomically
+      writerA.createSession({
+        id: "session-concurrent-patch",
+        title: "Initial",
+        channel: "cli",
+        headEntryId: "entry-0",
+      });
+      const afterTitle = writerA.updateSession("session-concurrent-patch", {
+        title: "Patched Title",
+      });
+      const afterHead = writerB.updateSession("session-concurrent-patch", {
+        headEntryId: "entry-42",
+      });
+      expect(afterTitle?.title).toBe("Patched Title");
+      expect(afterHead?.title).toBe("Patched Title");
+      expect(afterHead?.headEntryId).toBe("entry-42");
+      expect(writerA.updateSession("missing-session", { title: "Nope" })).toBeNull();
     } finally {
       writerA.close();
       writerB.close();
@@ -390,5 +408,40 @@ describe("ShadowGit", () => {
     const undone = await shadow2.undo();
     expect(undone.ok).toBe(true);
     expect(readFileSync(join(workspace, "note.txt"), "utf8")).toBe("v1\n");
+  });
+
+  it("isolates snapshot directories when one ShadowGit({ baseSnapshotsDir }) instance captures multiple workspaces", async () => {
+    const root = makeTempDir("harness-shadowgit-multi-");
+    const workspaceA = join(root, "ws-a");
+    const workspaceB = join(root, "ws-b");
+    const baseSnapshotsDir = join(root, "snapshots");
+    mkdirSync(workspaceA, { recursive: true });
+    mkdirSync(workspaceB, { recursive: true });
+
+    writeFileSync(join(workspaceA, "a.txt"), "A-v1\n");
+    writeFileSync(join(workspaceB, "b.txt"), "B-v1\n");
+
+    const shadow = new ShadowGit({ baseSnapshotsDir });
+    const snapA1 = await shadow.captureSnapshot(workspaceA, "A1");
+    writeFileSync(join(workspaceA, "a.txt"), "A-v2\n");
+    const snapA2 = await shadow.captureSnapshot(workspaceA, "A2");
+
+    const snapB1 = await shadow.captureSnapshot(workspaceB, "B1");
+    expect(snapB1.snapshotDir).not.toBe(snapA1.snapshotDir);
+    expect(snapB1.index).toBe(0);
+
+    // Workspace A timeline must remain intact and independent of workspace B
+    const shadowA = new ShadowGit({
+      workspaceDir: workspaceA,
+      baseSnapshotsDir,
+    });
+    const historyA = await shadowA.getHistory();
+    expect(historyA.commits).toEqual([snapA1.commitHash, snapA2.commitHash]);
+    expect(historyA.cursor).toBe(1);
+
+    const undoA = await shadowA.undo();
+    expect(undoA.ok).toBe(true);
+    expect(readFileSync(join(workspaceA, "a.txt"), "utf8")).toBe("A-v1\n");
+    expect(readFileSync(join(workspaceB, "b.txt"), "utf8")).toBe("B-v1\n");
   });
 });

@@ -301,51 +301,49 @@ export class SqliteStore {
     return rows.map(mapSessionRow);
   }
 
-  /** Updates mutable fields on an existing session and returns the updated record. */
+  /**
+   * Atomically updates only the fields defined in `patch` (plus `updated_at`)
+   * on an existing session and returns the updated record, or null if not found.
+   */
   updateSession(
     id: SessionId,
     patch: UpdateSessionInput,
   ): SessionRecord | null {
-    const existing = this.getSession(id);
-    if (!existing) return null;
-
     const now = Date.now();
-    const title = patch.title !== undefined ? patch.title : existing.title;
-    const channel = patch.channel !== undefined ? patch.channel : existing.channel;
-    const workspaceDir =
-      patch.workspaceDir !== undefined
-        ? patch.workspaceDir
-        : existing.workspaceDir;
-    const headEntryId =
-      patch.headEntryId !== undefined ? patch.headEntryId : existing.headEntryId;
-    const metadata =
-      patch.metadata !== undefined ? patch.metadata : existing.metadata;
+    const setClauses: string[] = [];
+    const params: (string | number | null)[] = [];
 
-    this.db
-      .query(
-        `UPDATE sessions
-         SET title = ?, channel = ?, workspace_dir = ?, head_entry_id = ?, updated_at = ?, metadata = ?
-         WHERE id = ?`,
+    if (patch.title !== undefined) {
+      setClauses.push("title = ?");
+      params.push(patch.title);
+    }
+    if (patch.channel !== undefined) {
+      setClauses.push("channel = ?");
+      params.push(patch.channel);
+    }
+    if (patch.workspaceDir !== undefined) {
+      setClauses.push("workspace_dir = ?");
+      params.push(patch.workspaceDir);
+    }
+    if (patch.headEntryId !== undefined) {
+      setClauses.push("head_entry_id = ?");
+      params.push(patch.headEntryId);
+    }
+    if (patch.metadata !== undefined) {
+      setClauses.push("metadata = ?");
+      params.push(patch.metadata ? JSON.stringify(patch.metadata) : null);
+    }
+
+    setClauses.push("updated_at = ?");
+    params.push(now, id);
+
+    const row = this.db
+      .query<SessionRow, (string | number | null)[]>(
+        `UPDATE sessions SET ${setClauses.join(", ")} WHERE id = ? RETURNING *`,
       )
-      .run(
-        title,
-        channel,
-        workspaceDir,
-        headEntryId,
-        now,
-        metadata ? JSON.stringify(metadata) : null,
-        id,
-      );
+      .get(...params);
 
-    return {
-      ...existing,
-      title,
-      channel,
-      workspaceDir,
-      headEntryId,
-      updatedAt: now,
-      metadata,
-    };
+    return row ? mapSessionRow(row) : null;
   }
 
   /** Deletes a session record by ID. Returns true if a row was removed. */

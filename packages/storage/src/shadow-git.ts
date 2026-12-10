@@ -103,11 +103,9 @@ export class ShadowGit {
       );
     }
     this.workspaceDir = ws;
-    if (!this.resolvedSnapshotDir) {
-      this.resolvedSnapshotDir =
-        this.explicitSnapshotDir ??
-        deriveSnapshotDir(this.baseSnapshotsDir, ws);
-    }
+    this.resolvedSnapshotDir =
+      this.explicitSnapshotDir ??
+      deriveSnapshotDir(this.baseSnapshotsDir, ws);
     return {
       workspaceDir: ws,
       snapshotDir: this.resolvedSnapshotDir,
