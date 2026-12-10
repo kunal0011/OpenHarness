@@ -379,87 +379,93 @@ export function AgentChatPane({
             </div>
           </div>
         ) : (
-          messages.map((msg, idx) => (
-            <article
-              key={msg.id}
-              className={`message-card role-${msg.role}${idx < messages.length - 6 ? " is-deferred" : ""}`}
-            >
-              <header className="message-head">
-                <span className="message-role">
-                  {msg.role === "user"
-                    ? "You"
-                    : msg.role === "assistant"
-                      ? "Harness"
-                      : "System"}
-                </span>
-                {showTokenUsage && msg.usage && (
-                  <span className="message-usage">
-                    {msg.usage.inputTokens ?? 0} in / {msg.usage.outputTokens ?? 0} out
+          messages.map((msg, idx) => {
+            const isStreamingThisMsg =
+              isRunning && msg.role === "assistant" && idx === messages.length - 1;
+            return (
+              <article
+                key={msg.id}
+                className={`message-card role-${msg.role}${idx < messages.length - 6 ? " is-deferred" : ""}`}
+              >
+                <header className="message-head">
+                  <span className="message-role">
+                    {msg.role === "user"
+                      ? "You"
+                      : msg.role === "assistant"
+                        ? "Harness"
+                        : "System"}
                   </span>
+                  {showTokenUsage && msg.usage && (
+                    <span className="message-usage">
+                      {msg.usage.inputTokens ?? 0} in / {msg.usage.outputTokens ?? 0} out
+                    </span>
+                  )}
+                </header>
+
+                {msg.attachedFiles && msg.attachedFiles.length > 0 && (
+                  <div className="msg-attachments">
+                    {msg.attachedFiles.map((filePath) => (
+                      <button
+                        key={filePath}
+                        type="button"
+                        className="attachment-chip"
+                        onClick={() => onOpenFilePath?.(filePath)}
+                      >
+                        <FileCode2 size={11} />
+                        <span>{filePath}</span>
+                      </button>
+                    ))}
+                  </div>
                 )}
-              </header>
 
-              {msg.attachedFiles && msg.attachedFiles.length > 0 && (
-                <div className="msg-attachments">
-                  {msg.attachedFiles.map((filePath) => (
-                    <button
-                      key={filePath}
-                      type="button"
-                      className="attachment-chip"
-                      onClick={() => onOpenFilePath?.(filePath)}
-                    >
-                      <FileCode2 size={11} />
-                      <span>{filePath}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {showThinkingTraces && msg.thinking && (
-                <ThinkingBlock text={msg.thinking} />
-              )}
-
-              {msg.toolCalls && msg.toolCalls.length > 0 && (
-                <ToolActivityGroup
-                  toolCalls={msg.toolCalls}
-                  onOpenFilePath={onOpenFilePath}
-                />
-              )}
-
-              <div className="message-markdown">
-                {msg.text ? (
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      code({ className, children, ...props }) {
-                        const match = /language-(\w+)/.exec(className || "");
-                        const raw = String(children).replace(/\n$/, "");
-                        if (match || raw.includes("\n")) {
-                          return (
-                            <CodeBlockWithCopy
-                              language={match?.[1]}
-                              code={raw}
-                            />
-                          );
-                        }
-                        return (
-                          <code className="md-inline-code" {...props}>
-                            {children}
-                          </code>
-                        );
-                      },
-                    }}
-                  >
-                    {msg.text}
-                  </ReactMarkdown>
-                ) : (
-                  <span className="streaming-placeholder">
-                    <Loader2 size={13} className="spin" /> Working…
-                  </span>
+                {showThinkingTraces && msg.thinking && (
+                  <ThinkingBlock text={msg.thinking} />
                 )}
-              </div>
-            </article>
-          ))
+
+                {msg.toolCalls && msg.toolCalls.length > 0 && (
+                  <ToolActivityGroup
+                    toolCalls={msg.toolCalls}
+                    onOpenFilePath={onOpenFilePath}
+                  />
+                )}
+
+                {(msg.text || isStreamingThisMsg) && (
+                  <div className="message-markdown">
+                    {msg.text ? (
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        components={{
+                          code({ className, children, ...props }) {
+                            const match = /language-(\w+)/.exec(className || "");
+                            const raw = String(children).replace(/\n$/, "");
+                            if (match || raw.includes("\n")) {
+                              return (
+                                <CodeBlockWithCopy
+                                  language={match?.[1]}
+                                  code={raw}
+                                />
+                              );
+                            }
+                            return (
+                              <code className="md-inline-code" {...props}>
+                                {children}
+                              </code>
+                            );
+                          },
+                        }}
+                      >
+                        {msg.text}
+                      </ReactMarkdown>
+                    ) : (
+                      <span className="streaming-placeholder">
+                        <Loader2 size={13} className="spin" /> Working…
+                      </span>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })
         )}
         <div ref={bottomRef} />
       </div>

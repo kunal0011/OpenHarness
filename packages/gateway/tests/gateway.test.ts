@@ -1691,4 +1691,88 @@ describe("GatewayServer Spaces API", () => {
       store.close();
     }
   });
+
+  test("extractTranscriptMessages merges multi-step assistant entries from a single turn into one bubble", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gw-merge-msg-"));
+    tempDirs.push(dir);
+    const store = new SqliteStore(join(dir, "state.db"));
+    const tree = new JsonlTree(join(dir, "sess-merge.jsonl"));
+    store.createSession({ id: "sess-merge", channel: "web" });
+
+    let head = tree.appendEntry(null, {
+      type: "message",
+      role: "user",
+      message: { role: "user", content: "List workspaces" },
+    }).id;
+    head = tree.appendEntry(head, {
+      type: "message",
+      role: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "tc-1",
+            toolName: "read",
+            input: { path: "package.json" },
+          },
+        ],
+      },
+    }).id;
+    head = tree.appendEntry(head, {
+      type: "message",
+      role: "tool",
+      message: {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc-1",
+            toolName: "read",
+            output: { type: "text", value: '{"workspaces":["packages/*","apps/*"]}' },
+          },
+        ],
+      },
+    }).id;
+    head = tree.appendEntry(head, {
+      type: "message",
+      role: "assistant",
+      message: {
+        role: "assistant",
+        content: "Workspaces are packages/* and apps/*.",
+      },
+    }).id;
+    store.updateSession("sess-merge", { headEntryId: head });
+
+    const gateway = new GatewayServer({
+      port: 0,
+      store,
+      getTree: () => tree,
+    });
+    servers.push(gateway);
+
+    try {
+      const info = await gateway.start();
+      const res = await fetch(`${info.url}/api/sessions/sess-merge/messages`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        messages: Array<{
+          role: string;
+          text: string;
+          toolCalls?: Array<{ id: string; toolName: string; status: string }>;
+        }>;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.messages).toHaveLength(2);
+      expect(body.messages[0]?.role).toBe("user");
+      expect(body.messages[1]?.role).toBe("assistant");
+      expect(body.messages[1]?.text).toBe("Workspaces are packages/* and apps/*.");
+      expect(body.messages[1]?.toolCalls).toHaveLength(1);
+      expect(body.messages[1]?.toolCalls?.[0]?.id).toBe("tc-1");
+      expect(body.messages[1]?.toolCalls?.[0]?.status).toBe("completed");
+    } finally {
+      store.close();
+    }
+  });
 });

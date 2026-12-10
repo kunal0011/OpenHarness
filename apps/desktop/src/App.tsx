@@ -365,6 +365,8 @@ export function App({
   const activeSessionRef = useRef(initialSessionId);
   const [activeSessionId, setActiveSessionId] = useState(initialSessionId);
   activeSessionRef.current = activeSessionId;
+  const sessionLoadSeqRef = useRef(0);
+  const lastTurnFailedAtRef = useRef<Record<string, number>>({});
   const [mode, setMode] = useState<ApprovalMode>("manual");
   const [modelId, setModelId] = useState<string>("anthropic/claude-sonnet-4-6");
   const [availableModels, setAvailableModels] = useState<string[]>([
@@ -414,6 +416,10 @@ export function App({
 
   const notificationsEnabledRef = useRef(settings.enableNotifications);
   notificationsEnabledRef.current = settings.enableNotifications;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const sessionStatesRef = useRef(sessionStates);
+  sessionStatesRef.current = sessionStates;
 
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [promptDraft, setPromptDraft] = useState("");
@@ -505,17 +511,22 @@ export function App({
           setSessionStates((prev) => ({ ...prev, [ev.sessionId]: "running" }));
           if (ev.sessionId === activeSessionRef.current) {
             setPlanSteps([]);
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `asst-${ev.turnId}`,
-                role: "assistant",
-                text: "",
-                turnId: ev.turnId,
-                toolCalls: [],
-                timestamp: ev.timestamp,
-              },
-            ]);
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === `asst-${ev.turnId}`)) {
+                return prev;
+              }
+              return [
+                ...prev,
+                {
+                  id: `asst-${ev.turnId}`,
+                  role: "assistant",
+                  text: "",
+                  turnId: ev.turnId,
+                  toolCalls: [],
+                  timestamp: ev.timestamp,
+                },
+              ];
+            });
           }
           break;
         }
@@ -542,6 +553,7 @@ export function App({
           break;
         }
         case "thinking.delta": {
+          if (ev.sessionId !== activeSessionRef.current) break;
           setMessages((prev) =>
             prev.map((m) =>
               m.id === `asst-${ev.turnId}`
@@ -552,6 +564,7 @@ export function App({
           break;
         }
         case "text.delta": {
+          if (ev.sessionId !== activeSessionRef.current) break;
           setMessages((prev) => {
             const idx = prev.findIndex((m) => m.id === `asst-${ev.turnId}`);
             if (idx === -1) {
@@ -591,11 +604,21 @@ export function App({
               sessionId: ev.sessionId,
             });
           }
-          if (ev.usage) {
+          if (ev.sessionId === activeSessionRef.current) {
             setMessages((prev) =>
-              prev.map((m) =>
-                m.id === `asst-${ev.turnId}` ? { ...m, usage: ev.usage } : m,
-              ),
+              prev.map((m) => {
+                if (m.id !== `asst-${ev.turnId}`) return m;
+                const settledTools = m.toolCalls?.map((card) =>
+                  card.status === "running"
+                    ? { ...card, status: "completed" as const }
+                    : card,
+                );
+                return {
+                  ...m,
+                  ...(ev.usage ? { usage: ev.usage } : {}),
+                  ...(settledTools ? { toolCalls: settledTools } : {}),
+                };
+              }),
             );
           }
           void refreshWorkspaceData();
@@ -607,7 +630,12 @@ export function App({
           if (ev.sessionId === activeSessionRef.current) {
             setMessages((prev) => [
               ...prev.filter(
-                (m) => !(m.id === `asst-${ev.turnId}` && m.text.length === 0),
+                (m) =>
+                  !(
+                    m.id === `asst-${ev.turnId}` &&
+                    m.text.length === 0 &&
+                    (m.toolCalls?.length ?? 0) === 0
+                  ),
               ),
               {
                 id: `cancel-${ev.turnId}-${ev.timestamp}`,
@@ -621,6 +649,7 @@ export function App({
         case "turn.failed": {
           const bridge = getElectronDesktopBridge();
           void bridge?.setProgressBar?.(-1);
+          lastTurnFailedAtRef.current[ev.sessionId] = Date.now();
           setSessionStates((prev) => ({ ...prev, [ev.sessionId]: "error" }));
           if (
             notificationsEnabledRef.current &&
@@ -634,10 +663,29 @@ export function App({
               urgent: true,
             });
           }
+          if (ev.sessionId !== activeSessionRef.current) break;
           setMessages((prev) => [
-            ...prev.filter(
-              (m) => !(m.id === `asst-${ev.turnId}` && m.text.length === 0),
-            ),
+            ...prev
+              .filter(
+                (m) =>
+                  !(
+                    m.id === `asst-${ev.turnId}` &&
+                    m.text.length === 0 &&
+                    (m.toolCalls?.length ?? 0) === 0
+                  ),
+              )
+              .map((m) =>
+                m.id === `asst-${ev.turnId}` && m.toolCalls
+                  ? {
+                      ...m,
+                      toolCalls: m.toolCalls.map((card) =>
+                        card.status === "running"
+                          ? { ...card, status: "failed" as const }
+                          : card,
+                      ),
+                    }
+                  : m,
+              ),
             {
               id: `err-${ev.turnId}-${ev.timestamp}`,
               role: "system",
@@ -647,6 +695,7 @@ export function App({
           break;
         }
         case "tool.call_started": {
+          if (ev.sessionId !== activeSessionRef.current) break;
           const argsPreview = JSON.stringify(ev.args);
           setTerminalEntries((prev) => [
             ...prev,
@@ -658,28 +707,42 @@ export function App({
               timestamp: ev.timestamp,
             },
           ]);
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === `asst-${ev.turnId}`
-                ? {
-                    ...m,
-                    toolCalls: [
-                      ...(m.toolCalls ?? []),
-                      {
-                        id: ev.toolCallId,
-                        turnId: ev.turnId,
-                        toolName: ev.toolName,
-                        argsPreview,
-                        status: "running",
-                      },
-                    ],
-                  }
-                : m,
-            ),
-          );
+          setMessages((prev) => {
+            const targetId = `asst-${ev.turnId}`;
+            const idx = prev.findIndex((m) => m.id === targetId);
+            const newCard = {
+              id: ev.toolCallId,
+              turnId: ev.turnId,
+              toolName: ev.toolName,
+              argsPreview,
+              status: "running" as const,
+            };
+            if (idx === -1) {
+              return [
+                ...prev,
+                {
+                  id: targetId,
+                  role: "assistant",
+                  text: "",
+                  turnId: ev.turnId,
+                  toolCalls: [newCard],
+                  timestamp: ev.timestamp,
+                },
+              ];
+            }
+            const existing = prev[idx]!;
+            const cards = existing.toolCalls ?? [];
+            if (cards.some((c) => c.id === ev.toolCallId)) {
+              return prev;
+            }
+            const copy = [...prev];
+            copy[idx] = { ...existing, toolCalls: [...cards, newCard] };
+            return copy;
+          });
           break;
         }
         case "tool.call_completed": {
+          if (ev.sessionId !== activeSessionRef.current) break;
           const output = ev.error ?? ev.resultPreview;
           setTerminalEntries((prev) => {
             const idx = prev.findIndex((item) => item.id === ev.toolCallId);
@@ -698,23 +761,39 @@ export function App({
             return copy;
           });
           setMessages((prev) =>
-            prev.map((m) =>
-              m.id === `asst-${ev.turnId}`
-                ? {
-                    ...m,
-                    toolCalls: (m.toolCalls ?? []).map((card) =>
-                      card.id === ev.toolCallId
-                        ? {
-                            ...card,
-                            status: ev.ok ? "completed" : "failed",
-                            output,
-                            durationMs: ev.durationMs,
-                          }
-                        : card,
-                    ),
-                  }
-                : m,
-            ),
+            prev.map((m) => {
+              if (m.id !== `asst-${ev.turnId}`) return m;
+              const existingCards = m.toolCalls ?? [];
+              const hasCard = existingCards.some((c) => c.id === ev.toolCallId);
+              const nextCards = hasCard
+                ? existingCards.map((card) =>
+                    card.id === ev.toolCallId
+                      ? {
+                          ...card,
+                          status: (ev.ok ? "completed" : "failed") as
+                            | "completed"
+                            | "failed",
+                          output,
+                          durationMs: ev.durationMs,
+                        }
+                      : card,
+                  )
+                : [
+                    ...existingCards,
+                    {
+                      id: ev.toolCallId,
+                      turnId: ev.turnId,
+                      toolName: ev.toolName,
+                      argsPreview: "{}",
+                      status: (ev.ok ? "completed" : "failed") as
+                        | "completed"
+                        | "failed",
+                      output,
+                      durationMs: ev.durationMs,
+                    },
+                  ];
+              return { ...m, toolCalls: nextCards };
+            }),
           );
           break;
         }
@@ -734,7 +813,7 @@ export function App({
             return copy;
           });
           setInspectorTab("diffs");
-          if (settings.autoOpenDiffOnProposal) {
+          if (settingsRef.current.autoOpenDiffOnProposal) {
             setInspectorVisible(true);
           }
           break;
@@ -893,26 +972,38 @@ export function App({
     [refreshWorkspaceData],
   );
 
+  const handleHarnessEventRef = useRef(handleHarnessEvent);
+  handleHarnessEventRef.current = handleHarnessEvent;
+
   const connectAndHydrate = useCallback(
-    async (targetUrl: string, sessionId: string, token?: string) => {
+    async (targetUrl: string, token?: string) => {
       const client = clientRef.current!;
       client.setTarget(targetUrl, token);
       try {
-        await client.connect(sessionId);
+        // Connect without a session filter so switching/creating threads never tears down WS/SSE.
+        await client.connect();
+        const currentSession = activeSessionRef.current;
+        client.subscribeSession(currentSession);
         const [loadedSessions, loadedCheckpoints, loadedMessages, modeState, modelState] =
           await Promise.all([
             client.listSessions().catch(() => []),
-            client.listCheckpoints(sessionId).catch(() => []),
-            client.getSessionMessages(sessionId).catch(() => []),
+            client.listCheckpoints(currentSession).catch(() => []),
+            client.getSessionMessages(currentSession).catch(() => []),
             client.getModeState().catch(() => null),
             client.getModelState().catch(() => null),
           ]);
         if (loadedSessions.length > 0) {
           setSessions(loadedSessions);
         }
-        setCheckpoints(loadedCheckpoints);
-        if (loadedMessages.length > 0 && !hashState.emptyWelcome) {
-          setMessages(loadedMessages);
+        if (activeSessionRef.current === currentSession) {
+          setCheckpoints(loadedCheckpoints);
+          if (
+            loadedMessages.length > 0 &&
+            !hashState.emptyWelcome &&
+            sessionStatesRef.current[currentSession] !== "running"
+          ) {
+            setMessages(loadedMessages);
+          }
         }
         if (modeState?.mode) {
           setMode(modeState.mode);
@@ -944,8 +1035,10 @@ export function App({
         );
       }
     },
-    [refreshExtensionsData, refreshWorkspaceData],
+    [hashState.emptyWelcome, refreshExtensionsData, refreshWorkspaceData],
   );
+  const connectAndHydrateRef = useRef(connectAndHydrate);
+  connectAndHydrateRef.current = connectAndHydrate;
 
   useEffect(() => {
     let active = true;
@@ -1044,12 +1137,12 @@ export function App({
 
   useEffect(() => {
     const client = clientRef.current!;
-    const unsubEvent = client.onEvent(handleHarnessEvent);
+    const unsubEvent = client.onEvent((ev) => handleHarnessEventRef.current(ev));
     const unsubState = client.onConnectionChange(setConnectionState);
     const unsubPerm = client.onPermissionRequest(setPendingPermission);
 
     if (bridgeResolved) {
-      void connectAndHydrate(daemonUrl, activeSessionId, daemonToken);
+      void connectAndHydrateRef.current(daemonUrl, daemonToken);
     }
 
     return () => {
@@ -1058,14 +1151,26 @@ export function App({
       unsubPerm();
       client.disconnect();
     };
-  }, [
-    activeSessionId,
-    bridgeResolved,
-    connectAndHydrate,
-    daemonToken,
-    daemonUrl,
-    handleHarnessEvent,
-  ]);
+  }, [bridgeResolved, daemonToken, daemonUrl]);
+
+  useEffect(() => {
+    if (connectionState !== "connected") return;
+    const client = clientRef.current;
+    if (!client) return;
+    const seq = (sessionLoadSeqRef.current += 1);
+    client.subscribeSession(activeSessionId);
+    void client
+      .listCheckpoints(activeSessionId)
+      .then((cp) => {
+        if (
+          sessionLoadSeqRef.current === seq &&
+          activeSessionRef.current === activeSessionId
+        ) {
+          setCheckpoints(cp);
+        }
+      })
+      .catch(() => {});
+  }, [activeSessionId, connectionState]);
 
   const applyLayoutPreset = useCallback((preset: LayoutPreset) => {
     setLayoutPreset(preset);
@@ -1190,6 +1295,7 @@ export function App({
       const client = clientRef.current!;
       const targetDir = overrideWorkspaceDir ?? workspaceDir ?? undefined;
       try {
+        sessionLoadSeqRef.current += 1;
         const created = await client.createSession({
           title: `${environment === "worktree" ? "Worktree" : environment === "cloud" ? "Cloud" : "Thread"} ${sessions.length + 1}`,
           channel: "web",
@@ -1197,6 +1303,7 @@ export function App({
           metadata: { environment },
         });
         setSessions((prev) => [created, ...prev]);
+        activeSessionRef.current = created.id;
         setActiveSessionId(created.id);
         setMessages([]);
         setPlanSteps([]);
@@ -1210,6 +1317,8 @@ export function App({
   );
 
   const handleSelectSession = useCallback(async (sessionId: string) => {
+    const seq = (sessionLoadSeqRef.current += 1);
+    activeSessionRef.current = sessionId;
     setActiveSessionId(sessionId);
     setPlanSteps([]);
     setDiffs([]);
@@ -1223,9 +1332,21 @@ export function App({
     }
     try {
       const loaded = await clientRef.current?.getSessionMessages(sessionId);
-      setMessages(loaded ?? []);
+      if (
+        sessionLoadSeqRef.current === seq &&
+        activeSessionRef.current === sessionId &&
+        sessionStatesRef.current[sessionId] !== "running"
+      ) {
+        setMessages(loaded ?? []);
+      }
     } catch {
-      setMessages([]);
+      if (
+        sessionLoadSeqRef.current === seq &&
+        activeSessionRef.current === sessionId &&
+        sessionStatesRef.current[sessionId] !== "running"
+      ) {
+        setMessages([]);
+      }
     }
   }, [sessions, switchToWorkspacePath, workspaceDir]);
 
@@ -1358,6 +1479,7 @@ export function App({
     if (!rawText) return;
     if (!overridePrompt) setPromptDraft("");
 
+    const targetSessionId = activeSessionId;
     const filesPrefix =
       attachedFiles.length > 0
         ? `[Attached workspace files: ${attachedFiles.join(", ")}]\n\n`
@@ -1366,6 +1488,7 @@ export function App({
     const usedAttachments = [...attachedFiles];
     setAttachedFiles([]);
 
+    setSessionStates((prev) => ({ ...prev, [targetSessionId]: "running" }));
     setMessages((prev) => [
       ...prev,
       {
@@ -1378,19 +1501,98 @@ export function App({
     ]);
 
     try {
-      await clientRef.current!.submitTurn(activeSessionId, finalInput, {
-        mode: queueMode,
-        workspaceDir: workspaceDir ?? undefined,
-      });
-    } catch (err) {
-      setMessages((prev) => [
-        ...prev,
+      const resp = (await clientRef.current!.submitTurn(
+        targetSessionId,
+        finalInput,
         {
-          id: `sys-${Date.now()}`,
-          role: "system",
-          text: `Failed to submit turn: ${err instanceof Error ? err.message : String(err)}`,
+          mode: queueMode,
+          workspaceDir: workspaceDir ?? undefined,
         },
-      ]);
+      )) as
+        | {
+            ok?: boolean;
+            result?: {
+              turnId?: string;
+              text?: string;
+              usage?: ChatMessageItem["usage"];
+            };
+          }
+        | undefined;
+
+      setSessionStates((prev) => ({
+        ...prev,
+        [targetSessionId]:
+          activeSessionRef.current === targetSessionId ? "idle" : "unread_done",
+      }));
+
+      if (activeSessionRef.current === targetSessionId && resp?.result) {
+        const resultTurnId = resp.result.turnId;
+        const resultText = resp.result.text ?? "";
+        const resultUsage = resp.result.usage;
+        setMessages((prev) => {
+          const targetMsgId = resultTurnId ? `asst-${resultTurnId}` : undefined;
+          const idx = targetMsgId
+            ? prev.findIndex((m) => m.id === targetMsgId)
+            : -1;
+          if (idx >= 0) {
+            const copy = [...prev];
+            const existing = copy[idx]!;
+            const settledTools = existing.toolCalls?.map((card) =>
+              card.status === "running"
+                ? { ...card, status: "completed" as const }
+                : card,
+            );
+            copy[idx] = {
+              ...existing,
+              text: existing.text.length > 0 ? existing.text : resultText,
+              usage: existing.usage ?? resultUsage,
+              ...(settledTools ? { toolCalls: settledTools } : {}),
+            };
+            return copy;
+          }
+          if (resultText.length > 0) {
+            return [
+              ...prev,
+              {
+                id: targetMsgId ?? `asst-${Date.now()}`,
+                role: "assistant",
+                text: resultText,
+                turnId: resultTurnId,
+                usage: resultUsage,
+                timestamp: Date.now(),
+              },
+            ];
+          }
+          return prev;
+        });
+      }
+    } catch (err) {
+      setSessionStates((prev) => ({ ...prev, [targetSessionId]: "error" }));
+      if (activeSessionRef.current === targetSessionId) {
+        const recentFailure =
+          Date.now() - (lastTurnFailedAtRef.current[targetSessionId] ?? 0) < 3000;
+        setMessages((prev) => {
+          const cleaned = prev.filter(
+            (m) =>
+              !(
+                m.role === "assistant" &&
+                m.text.length === 0 &&
+                (m.toolCalls?.length ?? 0) === 0
+              ),
+          );
+          if (recentFailure) {
+            return cleaned;
+          }
+          return [
+            ...cleaned,
+            {
+              id: `sys-${Date.now()}`,
+              role: "system",
+              text: `Failed to submit turn: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ];
+        });
+      }
     }
   };
 

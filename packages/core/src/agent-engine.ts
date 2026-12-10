@@ -541,7 +541,7 @@ export function buildWorkspaceSnapshot(workspaceDir: string): string {
           pkgMetaParts.push(`name="${pkgName}"`);
         }
         if (workspacePatterns.length > 0) {
-          pkgMetaParts.push(`workspaces=[${workspacePatterns.join(", ")}]`);
+          pkgMetaParts.push(`workspaces=${JSON.stringify(workspacePatterns)}`);
         }
         if (pkgMetaParts.length > 0) {
           lines.push(`Root package.json: ${pkgMetaParts.join(", ")}`);
@@ -648,9 +648,59 @@ export interface LeakedToolCallParseResult {
  * Inspects a buffered text prefix for a raw JSON tool call leaked into
  * assistant plain text (e.g. `{"name": "bash", "parameters": ...}`).
  */
+function repairTruncatedToolCallJson(
+  rawCandidate: string,
+): Record<string, unknown> | null {
+  let text = rawCandidate.trim().replace(/[“”]/g, '"');
+  // Strip dangling trailing comma/quote/brace before balancing braces
+  text = text.replace(/,\s*"?\s*\}?$/, "");
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}" && depth > 0) {
+      depth -= 1;
+    }
+  }
+  if (inString) {
+    text += '"';
+  }
+  while (depth > 0) {
+    text += "}";
+    depth -= 1;
+  }
+
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Unrepairable JSON
+  }
+  return null;
+}
+
 export function extractLeadingLeakedToolCall(
   buffer: string,
   knownToolNames: ReadonlySet<string>,
+  finalize = false,
 ): LeakedToolCallParseResult {
   let idx = 0;
   while (idx < buffer.length && /\s/.test(buffer[idx]!)) {
@@ -662,13 +712,13 @@ export function extractLeadingLeakedToolCall(
       idx += 1;
     }
     if (idx >= buffer.length) {
-      return buffer.length < MAX_LEAKED_TOOL_CALL_CHARS
+      return !finalize && buffer.length < MAX_LEAKED_TOOL_CALL_CHARS
         ? { status: "incomplete" }
         : { status: "none" };
     }
   }
   if (idx >= buffer.length) {
-    return buffer.length < MAX_LEAKED_TOOL_CALL_CHARS
+    return !finalize && buffer.length < MAX_LEAKED_TOOL_CALL_CHARS
       ? { status: "incomplete" }
       : { status: "none" };
   }
@@ -708,15 +758,38 @@ export function extractLeadingLeakedToolCall(
   }
 
   if (endIdx === -1) {
-    if (buffer.length >= MAX_LEAKED_TOOL_CALL_CHARS) {
-      return { status: "none" };
-    }
-    const inside = buffer.slice(openIdx + 1);
+    const rawCandidate = buffer.slice(openIdx);
+    const nameMatch = rawCandidate.match(/"name"\s*:\s*"([^"]+)"/);
     if (
-      inside.includes('"name"') ||
-      LEAKED_NAME_KEY_PREFIX_RE.test(inside)
+      finalize &&
+      nameMatch?.[1] &&
+      knownToolNames.has(nameMatch[1]) &&
+      (rawCandidate.includes('"parameters"') ||
+        rawCandidate.includes('"arguments"'))
     ) {
-      return { status: "incomplete" };
+      const repaired = repairTruncatedToolCallJson(rawCandidate);
+      if (repaired && typeof repaired.name === "string" && knownToolNames.has(repaired.name)) {
+        const rawArgs =
+          "parameters" in repaired ? repaired.parameters : repaired.arguments;
+        if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+          return {
+            status: "matched",
+            toolName: repaired.name,
+            input: normalizeInputRecord(rawArgs),
+            remainder: "",
+          };
+        }
+      }
+      return { status: "matched", malformed: true, remainder: "" };
+    }
+    if (!finalize && buffer.length < MAX_LEAKED_TOOL_CALL_CHARS) {
+      const inside = buffer.slice(openIdx + 1);
+      if (
+        inside.includes('"name"') ||
+        LEAKED_NAME_KEY_PREFIX_RE.test(inside)
+      ) {
+        return { status: "incomplete" };
+      }
     }
     return { status: "none" };
   }
@@ -811,6 +884,65 @@ function shouldIncludeToolForModel(
   return true;
 }
 
+const SMALL_MODEL_CORE_DESCRIPTIONS: Record<string, string> = {
+  read: "Read the text contents of a file (for example package.json or README.md). Use this whenever asked about the contents of a specific file.",
+  glob: 'Find file paths matching a glob pattern (for example "packages/*/package.json"). Searches filenames only, never file contents.',
+  grep: "Search for a text or regex pattern inside workspace files.",
+  bash: "Run a shell command in the workspace directory.",
+  write: "Create or overwrite a file in the workspace.",
+  hashline_edit: "Edit specific lines of a file.",
+};
+
+function getToolDescriptionForModel(t: ToolLike, smallLocal: boolean): string {
+  if (smallLocal) {
+    const concise = SMALL_MODEL_CORE_DESCRIPTIONS[t.name];
+    if (concise) {
+      return concise;
+    }
+  }
+  return t.description;
+}
+
+/**
+ * Formats tool outputs concisely before feeding them back to the model so small
+ * context windows are not wasted on redundant JSON metadata like `read.lines`.
+ */
+export function formatToolOutputForModel(
+  toolName: string,
+  output: unknown,
+): string {
+  if (typeof output === "string") {
+    return output;
+  }
+  if (output && typeof output === "object" && !Array.isArray(output)) {
+    const record = output as Record<string, unknown>;
+    if (
+      toolName === "read" &&
+      typeof record.content === "string" &&
+      typeof record.path === "string"
+    ) {
+      const offset = typeof record.offset === "number" ? record.offset : 1;
+      const limitCount = typeof record.limit === "number" ? record.limit : 0;
+      const endLine = limitCount > 0 ? offset + limitCount - 1 : offset;
+      const totalLines =
+        typeof record.totalLines === "number" ? record.totalLines : endLine;
+      return `File: ${record.path} (lines ${offset}-${endLine} of ${totalLines}${record.truncated ? ", truncated" : ""})\n${record.content}`;
+    }
+    if (toolName === "glob" && Array.isArray(record.files)) {
+      const files = record.files as string[];
+      if (files.length === 0) {
+        return `No files matched glob pattern "${String(record.pattern ?? "")}" in ${String(record.cwd ?? "")}. To inspect a specific file like package.json, use the read tool instead.`;
+      }
+      const maxEntries = 60;
+      const shown = files.slice(0, maxEntries);
+      const overflow =
+        files.length > maxEntries ? `\n... (+${files.length - maxEntries} more)` : "";
+      return `Matched ${Number(record.count ?? files.length)} files for "${String(record.pattern ?? "")}"${record.truncated ? " (truncated)" : ""}:\n${shown.join("\n")}${overflow}`;
+    }
+  }
+  return JSON.stringify(output ?? null);
+}
+
 function buildAiToolSet(
   registry: ToolRegistryLike | undefined,
   sessionId: SessionId,
@@ -833,7 +965,7 @@ function buildAiToolSet(
   const toolSet: ToolSet = {};
   for (const t of activeTools) {
     toolSet[t.name] = tool({
-      description: t.description,
+      description: getToolDescriptionForModel(t, smallLocal),
       inputSchema: t.inputSchema as FlexibleSchema<unknown>,
     });
   }
@@ -864,7 +996,7 @@ function syncActivatedTools(
   for (const t of activeTools) {
     if (!Object.prototype.hasOwnProperty.call(target, t.name)) {
       target[t.name] = tool({
-        description: t.description,
+        description: getToolDescriptionForModel(t, smallLocal),
         inputSchema: t.inputSchema as FlexibleSchema<unknown>,
       });
     }
@@ -1575,6 +1707,7 @@ export class AgentEngine {
 
     let fullText = "";
     let steps = 0;
+    let malformedRetries = 0;
     let compacted = false;
     let compactionTier: CompactionTier = "none";
     let handoffSummary: string | undefined;
@@ -1683,6 +1816,19 @@ export class AgentEngine {
           (stepOutcome.usage.cacheWriteTokens ?? 0);
 
         if (stepOutcome.toolCalls.length === 0) {
+          if (
+            stepOutcome.text.trim().length === 0 &&
+            stepOutcome.strippedMalformedToolCall &&
+            malformedRetries < 1
+          ) {
+            malformedRetries += 1;
+            messages.push({
+              role: "user",
+              content:
+                "Do not print raw JSON tool calls. Answer directly in plain text using the [WORKSPACE] context above.",
+            });
+            continue;
+          }
           const assistantMsg: ModelMessage = {
             role: "assistant",
             content: stepOutcome.text,
@@ -1751,10 +1897,10 @@ export class AgentEngine {
                   res.output,
                 )
               : res.output;
-            const serialized =
-              typeof maybeOffloaded === "string"
-                ? maybeOffloaded
-                : JSON.stringify(maybeOffloaded ?? null);
+            const serialized = formatToolOutputForModel(
+              res.toolName,
+              maybeOffloaded,
+            );
             return {
               type: "tool-result" as const,
               toolCallId: res.toolCallId,
@@ -1886,6 +2032,7 @@ export class AgentEngine {
     toolCalls: PendingToolCall[];
     toolResults: ToolExecutionResultLike[];
     usage: TokenUsage;
+    strippedMalformedToolCall?: boolean;
   }> {
     const candidates = this.resolveStepCandidates(
       params.modelRegistry,
@@ -1961,6 +2108,7 @@ export class AgentEngine {
     toolCalls: PendingToolCall[];
     toolResults: ToolExecutionResultLike[];
     usage: TokenUsage;
+    strippedMalformedToolCall?: boolean;
   }> {
     const executor = this.createToolExecutor
       ? this.createToolExecutor({
@@ -2002,6 +2150,7 @@ export class AgentEngine {
       });
 
       let text = "";
+      let strippedMalformedToolCall = false;
       const toolCalls: PendingToolCall[] = [];
       const recoveredLeakedCalls: Array<{
         toolName: string;
@@ -2062,8 +2211,9 @@ export class AgentEngine {
                 pendingPrefix = "";
                 break;
               }
-              if (
-                !parsed.malformed &&
+              if (parsed.malformed) {
+                strippedMalformedToolCall = true;
+              } else if (
                 parsed.toolName &&
                 parsed.input &&
                 params.tools &&
@@ -2145,10 +2295,12 @@ export class AgentEngine {
           const parsed = extractLeadingLeakedToolCall(
             pendingPrefix,
             knownToolNames,
+            true,
           );
           if (parsed.status === "matched") {
-            if (
-              !parsed.malformed &&
+            if (parsed.malformed) {
+              strippedMalformedToolCall = true;
+            } else if (
               parsed.toolName &&
               parsed.input &&
               params.tools &&
@@ -2195,6 +2347,8 @@ export class AgentEngine {
               toolName: call.toolName,
               args: call.input,
             });
+          } else {
+            strippedMalformedToolCall = true;
           }
         }
       }
@@ -2211,6 +2365,7 @@ export class AgentEngine {
         toolCalls,
         toolResults,
         usage,
+        ...(strippedMalformedToolCall ? { strippedMalformedToolCall: true } : {}),
       };
     } catch (error) {
       executor.abort?.(error);

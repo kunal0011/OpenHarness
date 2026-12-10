@@ -797,6 +797,7 @@ async function createMainWindow(
   });
 
   const smokeScreenshotPath = process.env.HARNESS_ELECTRON_SMOKE_SCREENSHOT;
+  const smokeConvDir = process.env.HARNESS_ELECTRON_SMOKE_CONVERSATIONS_DIR;
   const rendererErrors: string[] = [];
 
   win.webContents.on("console-message", (details) => {
@@ -857,6 +858,178 @@ async function createMainWindow(
           app.exit(1);
         }
       }, 2800);
+    }
+
+    if (smokeConvDir && win === primaryWindow) {
+      void (async () => {
+        const sleep = (ms: number) =>
+          new Promise<void>((r) => setTimeout(r, ms));
+        const prompts = [
+          "List the workspaces in package.json",
+          "What packages exist in this repository",
+          "Read package.json and tell me the repository name",
+          "What is 2 + 2? Answer with just the number.",
+          "What apps exist in the apps directory?",
+        ];
+        const results: Array<Record<string, unknown>> = [];
+        try {
+          mkdirSync(smokeConvDir, { recursive: true });
+          const readyDeadline = Date.now() + 25_000;
+          let ready = false;
+          while (Date.now() < readyDeadline) {
+            ready = (await win.webContents.executeJavaScript(
+              `(() => {
+                const ta = document.querySelector('textarea.composer-textarea');
+                const txt = document.body ? document.body.innerText : '';
+                return Boolean(ta) && txt.includes('ollama/');
+              })()`,
+            )) as boolean;
+            if (ready) break;
+            await sleep(250);
+          }
+          if (!ready) {
+            throw new Error("Renderer did not connect with Ollama model within 25s");
+          }
+
+          for (let idx = 0; idx < prompts.length; idx += 1) {
+            const prompt = prompts[idx]!;
+            const existingCards = (await win.webContents.executeJavaScript(
+              `document.querySelectorAll('.message-card').length`,
+            )) as number;
+            if (idx > 0 || existingCards > 0) {
+              win.webContents.send("menu:command", "new-thread");
+              const emptyDeadline = Date.now() + 8_000;
+              while (Date.now() < emptyDeadline) {
+                const count = (await win.webContents.executeJavaScript(
+                  `document.querySelectorAll('.message-card').length`,
+                )) as number;
+                if (count === 0) break;
+                await sleep(150);
+              }
+              await sleep(250);
+            }
+
+            await win.webContents.executeJavaScript(
+              `(() => {
+                const ta = document.querySelector('textarea.composer-textarea');
+                if (!ta) return false;
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                setter.call(ta, ${JSON.stringify(prompt)});
+                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                return true;
+              })()`,
+            );
+            await sleep(100);
+            const clicked = (await win.webContents.executeJavaScript(
+              `(() => {
+                const btn = document.querySelector('button.btn-send');
+                if (!btn || btn.disabled) return false;
+                btn.click();
+                return true;
+              })()`,
+            )) as boolean;
+            if (!clicked) {
+              throw new Error(`Send button disabled for prompt ${idx + 1}`);
+            }
+
+            const turnDeadline = Date.now() + 45_000;
+            let settled = false;
+            while (Date.now() < turnDeadline) {
+              settled = (await win.webContents.executeJavaScript(
+                `(() => {
+                  const cards = Array.from(document.querySelectorAll('.message-card.role-assistant'));
+                  const spinners = document.querySelectorAll('.streaming-placeholder').length;
+                  const stopBtn = document.querySelectorAll('button.btn-danger').length;
+                  const sysErr = document.querySelectorAll('.message-card.role-system').length;
+                  if (sysErr > 0 && spinners === 0 && stopBtn === 0) return true;
+                  if (cards.length === 0) return false;
+                  const allHaveText = cards.every((c) => {
+                    const md = c.querySelector('.message-markdown');
+                    return md && md.textContent && md.textContent.trim().length > 0;
+                  });
+                  return allHaveText && spinners === 0 && stopBtn === 0;
+                })()`,
+              )) as boolean;
+              if (settled) break;
+              await sleep(250);
+            }
+
+            await sleep(600);
+            const metrics = (await win.webContents.executeJavaScript(
+              `(() => {
+                const cards = Array.from(document.querySelectorAll('.message-card.role-assistant'));
+                const workingSpinnerCount = document.querySelectorAll('.streaming-placeholder').length;
+                const systemErrorCount = document.querySelectorAll('.message-card.role-system').length;
+                const failedToolCount = document.querySelectorAll('.tool-icon-fail').length;
+                const assistantText = cards
+                  .map((c) => (c.querySelector('.message-markdown')?.textContent ?? '').trim())
+                  .join('\\n---\\n');
+                return {
+                  assistantCardCount: cards.length,
+                  workingSpinnerCount,
+                  systemErrorCount,
+                  failedToolCount,
+                  assistantText,
+                };
+              })()`,
+            )) as {
+              assistantCardCount: number;
+              workingSpinnerCount: number;
+              systemErrorCount: number;
+              failedToolCount: number;
+              assistantText: string;
+            };
+
+            const shotPath = path.join(smokeConvDir, `desktop_conv_${idx + 1}.png`);
+            const image = await win.webContents.capturePage();
+            writeFileSync(shotPath, image.toPNG());
+            results.push({
+              index: idx + 1,
+              prompt,
+              ...metrics,
+              settled,
+              screenshot: shotPath,
+            });
+          }
+
+          const allOk =
+            rendererErrors.length === 0 &&
+            results.length === prompts.length &&
+            results.every(
+              (r) =>
+                r.settled === true &&
+                r.assistantCardCount === 1 &&
+                r.workingSpinnerCount === 0 &&
+                r.systemErrorCount === 0,
+            );
+          console.log(
+            JSON.stringify(
+              {
+                ok: allOk,
+                rendererErrors,
+                conversations: results,
+              },
+              null,
+              2,
+            ),
+          );
+          workspaceWatcher?.stop();
+          globalShortcut.unregisterAll();
+          tray?.destroy();
+          await supervisor?.stop();
+          app.exit(allOk ? 0 : 1);
+        } catch (err) {
+          console.error("Multi-conversation smoke failed:", err);
+          console.log(
+            JSON.stringify({ ok: false, error: String(err), rendererErrors, conversations: results }, null, 2),
+          );
+          workspaceWatcher?.stop();
+          globalShortcut.unregisterAll();
+          tray?.destroy();
+          await supervisor?.stop();
+          app.exit(1);
+        }
+      })();
     }
   });
 

@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { shouldIgnoreDefaultDir } from "../stream-utils";
@@ -49,6 +50,28 @@ export function createGlobTool() {
           continue;
         }
         collected.push(match);
+      }
+
+      if (collected.length === 0) {
+        for await (const match of glob.scan({
+          cwd,
+          dot: input.dot ?? false,
+          onlyFiles: false,
+        })) {
+          if (context.abortSignal.aborted) {
+            throw new Error("glob aborted");
+          }
+          if (shouldIgnoreDefaultDir(match, input.pattern)) {
+            continue;
+          }
+          try {
+            if (statSync(resolve(cwd, match)).isDirectory()) {
+              collected.push(`${match.replace(/\/+$/, "")}/`);
+            }
+          } catch {
+            // Skip unreadable entry
+          }
+        }
       }
 
       collected.sort((a, b) => a.localeCompare(b));

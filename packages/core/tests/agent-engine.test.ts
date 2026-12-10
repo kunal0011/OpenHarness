@@ -16,6 +16,7 @@ import {
   ModelRegistry,
   SpendCapExceededError,
   buildWorkspaceSnapshot,
+  formatToolOutputForModel,
   isSmallLocalModel,
 } from "../src/index";
 import { JsonlTree, SqliteStore } from "../../storage/src/index";
@@ -1541,5 +1542,230 @@ describe("AgentEngine", () => {
       const jsonRes = await jsonEngine.runTurn(`sess-json-${jsonPayload.length}`, "Return JSON");
       expect(jsonRes.text).toBe(jsonPayload);
     }
+  });
+
+  test("formatToolOutputForModel compacts read/glob outputs and small local models receive crisp tool descriptions", async () => {
+    const compactRead = formatToolOutputForModel("read", {
+      path: "/repo/package.json",
+      offset: 1,
+      limit: 2,
+      totalLines: 2,
+      truncated: false,
+      fileHash: "deadbeef",
+      mtimeMs: 12345,
+      content: 'L1:abcd| {\nL2:ef01|   "name": "harness"',
+      lines: [
+        { line: 1, hash: "abcd", text: "{" },
+        { line: 2, hash: "ef01", text: '  "name": "harness"' },
+      ],
+    });
+    expect(compactRead).toContain("File: /repo/package.json (lines 1-2 of 2)");
+    expect(compactRead).not.toContain('"lines"');
+    expect(compactRead).not.toContain('"fileHash"');
+
+    const emptyGlob = formatToolOutputForModel("glob", {
+      cwd: "/repo",
+      pattern: "workspace/*",
+      files: [],
+      count: 0,
+      truncated: false,
+    });
+    expect(emptyGlob).toContain('No files matched glob pattern "workspace/*" in /repo');
+    expect(emptyGlob).toContain("use the read tool instead");
+
+    const nonEmptyGlob = formatToolOutputForModel("glob", {
+      cwd: "/repo",
+      pattern: "packages/*/package.json",
+      files: ["packages/core/package.json", "packages/cli/package.json"],
+      count: 2,
+      truncated: false,
+    });
+    expect(nonEmptyGlob).toContain('Matched 2 files for "packages/*/package.json"');
+    expect(nonEmptyGlob).toContain("packages/core/package.json");
+
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "read",
+        description: "Verbose original read description",
+        inputSchema: z.object({ path: z.string() }),
+        isReadOnly: true,
+        permission: "allow",
+        execute: async () => "ok",
+      }),
+    );
+    registry.register(
+      defineTool({
+        name: "glob",
+        description: "Verbose original glob description",
+        inputSchema: z.object({ pattern: z.string() }),
+        isReadOnly: true,
+        permission: "allow",
+        execute: async () => "ok",
+      }),
+    );
+
+    const seenDescriptions: Record<string, string | undefined> = {};
+    const localModel = new MockLanguageModelV3({
+      doStream: async (options) => {
+        for (const t of options.tools ?? []) {
+          if (t.type === "function") {
+            seenDescriptions[t.name] = t.description;
+          }
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "ok" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model: localModel,
+      modelId: "ollama/llama3.2:3b",
+      toolRegistry: registry,
+    });
+    await engine.runTurn("sess-crisp-desc", "Hi");
+    expect(seenDescriptions.read).toContain("contents of a file");
+    expect(seenDescriptions.glob).toContain("Searches filenames only, never file contents");
+  });
+
+  test("repairs truncated curly-quote leaked read-only JSON tool call and retries once on unrepairable malformed JSON", async () => {
+    const registry = new ToolRegistry();
+    let seenPattern: string | undefined;
+    registry.register(
+      defineTool({
+        name: "glob",
+        description: "Find files",
+        inputSchema: z.object({
+          pattern: z.string(),
+          cwd: z.string().optional(),
+          dot: z.boolean().optional(),
+          maxResults: z.number().nullable().optional(),
+        }),
+        isReadOnly: true,
+        permission: "allow",
+        execute: async (input) => {
+          seenPattern = input.pattern;
+          return {
+            cwd: "/repo",
+            pattern: input.pattern,
+            files: ["packages/core/package.json", "packages/cli/package.json"],
+            count: 2,
+            truncated: false,
+          };
+        },
+      }),
+    );
+
+    // 1. Truncated curly-quote glob JSON recovers and executes natively on finalize
+    let stepA = 0;
+    const repairModel = new MockLanguageModelV3({
+      doStream: async () => {
+        stepA += 1;
+        if (stepA === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              { type: "text-start", id: "t1" },
+              {
+                type: "text-delta",
+                id: "t1",
+                delta:
+                  '{"name":"glob","parameters":{"pattern":"packages/**/*","cwd":"/repo","dot":false,"maxResults":null,”}',
+              },
+              { type: "text-end", id: "t1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t2" },
+            { type: "text-delta", id: "t2", delta: "Found core and cli." },
+            { type: "text-end", id: "t2" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const repairEngine = new AgentEngine({
+      model: repairModel,
+      toolRegistry: registry,
+    });
+    const repairRes = await repairEngine.runTurn("sess-repair-glob", "List packages");
+    expect(seenPattern).toBe("packages/**/*");
+    expect(repairRes.steps).toBe(2);
+    expect(repairRes.text).toBe("Found core and cli.");
+
+    // 2. Unrepairable malformed JSON triggers 1-shot plain-text retry with zero raw JSON output
+    let stepB = 0;
+    const seenMessagesB: unknown[] = [];
+    const retryModel = new MockLanguageModelV3({
+      doStream: async (options) => {
+        stepB += 1;
+        seenMessagesB.push(options.prompt);
+        if (stepB === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              { type: "text-start", id: "t1" },
+              {
+                type: "text-delta",
+                id: "t1",
+                delta: '{"name":"glob","parameters":{corrupted_non_json!!!',
+              },
+              { type: "text-end", id: "t1" },
+              {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t2" },
+            { type: "text-delta", id: "t2", delta: "Clean retry answer." },
+            { type: "text-end", id: "t2" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const retryEngine = new AgentEngine({
+      model: retryModel,
+      toolRegistry: registry,
+    });
+    const retryRes = await retryEngine.runTurn("sess-retry-malformed", "List packages");
+    expect(retryRes.steps).toBe(2);
+    expect(retryRes.text).toBe("Clean retry answer.");
+    expect(JSON.stringify(seenMessagesB[1])).toContain("Do not print raw JSON tool calls");
   });
 });

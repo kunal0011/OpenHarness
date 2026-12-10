@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -1101,6 +1101,32 @@ describe("Core Builtin Tools", () => {
         command: "",
       });
       expect(invalidBash.success).toBe(false);
+    });
+
+    test("glob falls back to subdirectories when onlyFiles yields zero matches", async () => {
+      const registry = new ToolRegistry();
+      for (const tool of createBuiltinTools()) {
+        registry.register(tool);
+      }
+      const globTool = registry.get("glob")!;
+      await mkdir(join(workspaceDir, "apps", "desktop", "src"), { recursive: true });
+      await mkdir(join(workspaceDir, "apps", "web", "src"), { recursive: true });
+      await writeFile(join(workspaceDir, "apps", "desktop", "src", "index.ts"), "export {};\n");
+      await writeFile(join(workspaceDir, "apps", "web", "src", "index.ts"), "export {};\n");
+      await writeFile(join(workspaceDir, "note.txt"), "hello\n");
+
+      const dirRes = (await globTool.execute(
+        { pattern: "apps/*" },
+        makeContext(workspaceDir),
+      )) as { files: string[]; count: number };
+      expect(dirRes.files).toEqual(["apps/desktop/", "apps/web/"]);
+      expect(dirRes.count).toBe(2);
+
+      const fileRes = (await globTool.execute(
+        { pattern: "*.txt" },
+        makeContext(workspaceDir),
+      )) as { files: string[]; count: number };
+      expect(fileRes.files).toEqual(["note.txt"]);
     });
   });
 });

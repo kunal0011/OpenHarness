@@ -4610,23 +4610,19 @@ export class GatewayServer implements GatewayHandle {
           });
         }
       } else if (msg.role === "assistant") {
+        let text = "";
+        let thinking = "";
+        const toolCalls: Array<{
+          id: string;
+          toolName: string;
+          argsPreview: string;
+          status: "completed" | "failed";
+          output?: string;
+        }> = [];
+
         if (typeof msg.content === "string") {
-          items.push({
-            id: entry.id,
-            role: "assistant",
-            text: msg.content,
-            timestamp: entry.timestamp,
-          });
+          text = msg.content;
         } else if (Array.isArray(msg.content)) {
-          let text = "";
-          let thinking = "";
-          const toolCalls: Array<{
-            id: string;
-            toolName: string;
-            argsPreview: string;
-            status: "completed" | "failed";
-            output?: string;
-          }> = [];
           for (const part of msg.content as Array<Record<string, unknown>>) {
             if (part.type === "text" && typeof part.text === "string") {
               text += part.text;
@@ -4643,6 +4639,25 @@ export class GatewayServer implements GatewayHandle {
               pendingToolCards.set(part.toolCallId, card);
             }
           }
+        } else {
+          continue;
+        }
+
+        const prev = items[items.length - 1];
+        if (prev && prev.role === "assistant") {
+          if (text.length > 0) {
+            prev.text = prev.text.length > 0 ? `${prev.text}\n\n${text}` : text;
+          }
+          if (thinking.length > 0) {
+            prev.thinking = prev.thinking
+              ? `${prev.thinking}\n\n${thinking}`
+              : thinking;
+          }
+          if (toolCalls.length > 0) {
+            prev.toolCalls = [...(prev.toolCalls ?? []), ...toolCalls];
+          }
+          prev.timestamp = entry.timestamp;
+        } else {
           items.push({
             id: entry.id,
             role: "assistant",
