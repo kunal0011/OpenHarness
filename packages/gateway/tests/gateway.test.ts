@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
 import {
@@ -7,6 +10,11 @@ import {
   LaneScheduler,
   type HarnessEvent,
 } from "@harness/core";
+import {
+  AgentRegistry,
+  MarketplaceManager,
+  TokenVault,
+} from "@harness/extensibility";
 import { SqliteStore } from "@harness/storage";
 import { ToolRegistry, defineTool } from "@harness/tools";
 import {
@@ -919,5 +927,290 @@ describe("GatewayServer.dispatchTurn steer and collect modes", () => {
     for (const res of results) {
       expect(res).toEqual({ combined: "chunk one\nchunk two\nchunk three" });
     }
+  });
+});
+
+describe("GatewayServer Marketplace & Agent Registry API", () => {
+  const servers: GatewayServer[] = [];
+  const stores: SqliteStore[] = [];
+  const vaults: TokenVault[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      await servers.pop()?.stop();
+    }
+    while (stores.length > 0) {
+      stores.pop()?.close();
+    }
+    while (vaults.length > 0) {
+      vaults.pop()?.close();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  function createFixtureMarketplace(): {
+    root: string;
+    stateDir: string;
+    workspaceDir: string;
+    marketplaceDir: string;
+  } {
+    const root = mkdtempSync(join(tmpdir(), "harness-gw-mkt-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "state");
+    const workspaceDir = join(root, "workspace");
+    const marketplaceDir = join(root, "custom-mkt");
+    const pluginDir = join(marketplaceDir, "plugins", "ops-kit");
+
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(join(pluginDir, ".harness-plugin"), { recursive: true });
+    mkdirSync(join(pluginDir, "agents"), { recursive: true });
+
+    writeFileSync(
+      join(marketplaceDir, "marketplace.json"),
+      JSON.stringify(
+        {
+          name: "team-registry",
+          plugins: [
+            {
+              name: "ops-kit",
+              source: "./plugins/ops-kit",
+              description: "Operations helper bundle",
+              version: "1.0.0",
+              category: "devops",
+              tags: ["deploy", "audit"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    writeFileSync(
+      join(pluginDir, ".harness-plugin", "plugin.json"),
+      JSON.stringify(
+        {
+          name: "ops-kit",
+          version: "1.0.0",
+          description: "Operations helper bundle",
+          userConfig: {
+            API_TOKEN: {
+              type: "string",
+              sensitive: true,
+              required: false,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    writeFileSync(
+      join(pluginDir, "agents", "auditor.agent.md"),
+      `---
+name: auditor
+description: Audits deployment configs
+permissionMode: full_auto
+tools:
+  - read
+  - grep
+---
+Audit everything carefully.
+`,
+    );
+
+    return { root, stateDir, workspaceDir, marketplaceDir };
+  }
+
+  test("serves /api/marketplace/* and /api/registries/*, persists custom registries, refreshes AgentRegistry, blocks subprocess mutations, and broadcasts SSE registry.updated", async () => {
+    const { stateDir, workspaceDir, marketplaceDir } = createFixtureMarketplace();
+    const store = new SqliteStore(join(stateDir, "state.db"));
+    stores.push(store);
+    const vault = new TokenVault({
+      dbPath: join(stateDir, "vault.db"),
+      encryptionKey: "gateway-test-key",
+    });
+    vaults.push(vault);
+    const eventBus = new EventBus();
+    const marketplaceManager = new MarketplaceManager({
+      stateDir,
+      workspaceDir,
+      tokenVault: vault,
+    });
+    const agentRegistry = new AgentRegistry();
+
+    const gateway = new GatewayServer({
+      port: 0,
+      eventBus,
+      store,
+      marketplaceManager,
+      agentRegistry,
+      tokenVault: vault,
+    });
+    servers.push(gateway);
+
+    expect(gateway.marketplaceManager).toBe(marketplaceManager);
+    expect(gateway.agentRegistry).toBe(agentRegistry);
+
+    const { url } = await gateway.start();
+
+    // Open SSE stream for global registry.updated events
+    const sseController = new AbortController();
+    const sseResponse = await fetch(`${url}/event`, {
+      signal: sseController.signal,
+    });
+    expect(sseResponse.status).toBe(200);
+    const ssePromise = readSseEvents(sseResponse, 3, 4000);
+    await Bun.sleep(25);
+
+    // 1. Subprocess header must be rejected with 403 on all mutation endpoints
+    const subAdd = await fetch(`${url}/api/marketplace/registries`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-harness-tool-subprocess": "1",
+      },
+      body: JSON.stringify({
+        name: "team-registry",
+        source: { source: "directory", path: marketplaceDir },
+      }),
+    });
+    expect(subAdd.status).toBe(403);
+
+    const subInstall = await fetch(`${url}/api/marketplace/install`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-harness-tool-subprocess": "1",
+      },
+      body: JSON.stringify({ id: "ops-kit@team-registry" }),
+    });
+    expect(subInstall.status).toBe(403);
+
+    const subRemove = await fetch(`${url}/api/registries/remove`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-harness-tool-subprocess": "1",
+      },
+      body: JSON.stringify({ id: "ops-kit@team-registry" }),
+    });
+    expect(subRemove.status).toBe(403);
+
+    // 2. Homograph / official impersonation name rejected with 403
+    const homographRes = await fetch(`${url}/api/marketplace/registries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "harness-0fficial",
+        source: { source: "directory", path: marketplaceDir },
+      }),
+    });
+    expect(homographRes.status).toBe(403);
+
+    // 3. Add custom registry via POST /api/marketplace/registries
+    const addRes = await fetch(`${url}/api/marketplace/registries`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "team-registry",
+        source: { source: "directory", path: marketplaceDir },
+        scope: "user",
+        addedBy: "tester",
+      }),
+    });
+    expect(addRes.status).toBe(200);
+    const persistedRegistry = store.getCustomRegistry("team-registry");
+    expect(persistedRegistry).not.toBeNull();
+    expect(persistedRegistry?.addedBy).toBe("tester");
+
+    // 4. GET /api/marketplace/registries and /api/registries alias
+    const listRegRes = await fetch(`${url}/api/registries`);
+    expect(listRegRes.status).toBe(200);
+    const listRegBody = (await listRegRes.json()) as {
+      marketplaces: Array<{ name: string }>;
+      customRegistries: Array<{ name: string }>;
+    };
+    expect(listRegBody.marketplaces.some((m) => m.name === "team-registry")).toBe(true);
+    expect(listRegBody.customRegistries.some((r) => r.name === "team-registry")).toBe(true);
+
+    // 5. Search catalog via GET /api/marketplace/catalog and /api/registries/catalog
+    const catRes = await fetch(
+      `${url}/api/registries/catalog?q=ops&category=devops&marketplace=team-registry&tag=deploy`,
+    );
+    expect(catRes.status).toBe(200);
+    const catBody = (await catRes.json()) as {
+      results: Array<{ pluginId: string; installed: boolean }>;
+    };
+    expect(catBody.results).toHaveLength(1);
+    expect(catBody.results[0]?.pluginId).toBe("ops-kit@team-registry");
+    expect(catBody.results[0]?.installed).toBe(false);
+
+    // 6. Install plugin via POST /api/marketplace/install
+    const installRes = await fetch(`${url}/api/marketplace/install`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "ops-kit@team-registry",
+        scope: "user",
+        userConfig: { API_TOKEN: "secret-gw-token-123" },
+      }),
+    });
+    expect(installRes.status).toBe(200);
+    expect(
+      vault.getScopedToken("plugin:ops-kit@team-registry", "API_TOKEN")?.accessToken,
+    ).toBe("secret-gw-token-123");
+
+    // 7. GET /api/agents immediately includes newly installed plugin agent with privileged fields omitted
+    const agentsRes = await fetch(`${url}/api/agents`);
+    expect(agentsRes.status).toBe(200);
+    const agentsBody = (await agentsRes.json()) as {
+      agents: Array<Record<string, unknown>>;
+    };
+    const auditor = agentsBody.agents.find((a) => a.name === "auditor");
+    expect(auditor).toBeDefined();
+    expect(auditor?.id).toBe("ops-kit:auditor");
+    expect("permissionMode" in (auditor ?? {})).toBe(false);
+
+    // 8. Remove plugin via POST /api/marketplace/remove
+    const removeRes = await fetch(`${url}/api/marketplace/remove`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "ops-kit@team-registry", scope: "user" }),
+    });
+    expect(removeRes.status).toBe(200);
+
+    const agentsAfterRemove = (await (await fetch(`${url}/api/agents`)).json()) as {
+      agents: Array<Record<string, unknown>>;
+    };
+    expect(
+      agentsAfterRemove.agents.some((a) => a.id === "ops-kit:auditor"),
+    ).toBe(false);
+
+    // 9. Verify SSE broadcasted registry.updated for registry_added, install, remove
+    const sseEvents = await ssePromise;
+    sseController.abort();
+    expect(sseEvents.map((e) => e.event)).toEqual([
+      "registry.updated",
+      "registry.updated",
+      "registry.updated",
+    ]);
+    expect((sseEvents[0]?.data as { action: string; targetId: string }).action).toBe(
+      "registry_added",
+    );
+    expect((sseEvents[1]?.data as { action: string; targetId: string }).action).toBe(
+      "install",
+    );
+    expect((sseEvents[2]?.data as { action: string; targetId: string }).action).toBe(
+      "remove",
+    );
   });
 });

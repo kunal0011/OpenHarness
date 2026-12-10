@@ -133,6 +133,24 @@ export interface CreateCheckpointRecordInput {
   createdAt?: number;
 }
 
+export interface CustomRegistryRecord {
+  name: string;
+  source: Record<string, unknown>;
+  scope: string;
+  addedBy: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UpsertCustomRegistryInput {
+  name: string;
+  source: Record<string, unknown>;
+  scope?: string;
+  addedBy?: string | null;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
 interface SessionRow {
   id: string;
   title: string | null;
@@ -177,6 +195,15 @@ interface CheckpointRow {
   files_changed: string;
   prompt_preview: string;
   created_at: number;
+}
+
+interface CustomRegistryRow {
+  name: string;
+  source_json: string;
+  scope: string;
+  added_by: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 interface SearchRow {
@@ -265,6 +292,17 @@ function mapCheckpointRow(row: CheckpointRow): CheckpointRecord {
     filesChanged: parseFilesChanged(row.files_changed),
     promptPreview: row.prompt_preview,
     createdAt: row.created_at,
+  };
+}
+
+function mapCustomRegistryRow(row: CustomRegistryRow): CustomRegistryRecord {
+  return {
+    name: row.name,
+    source: parseMetadata(row.source_json) ?? {},
+    scope: row.scope,
+    addedBy: row.added_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -376,6 +414,15 @@ export class SqliteStore {
 
       CREATE INDEX IF NOT EXISTS idx_checkpoints_session_created
         ON checkpoints(session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS custom_registries (
+        name TEXT PRIMARY KEY,
+        source_json TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        added_by TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -882,6 +929,71 @@ export class SqliteStore {
       )
       .all(sessionId);
     return rows.map(mapCheckpointRow);
+  }
+
+  /** Inserts or updates a persisted custom org/team registry entry. */
+  upsertCustomRegistry(input: UpsertCustomRegistryInput): CustomRegistryRecord {
+    const now = Date.now();
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? now;
+    const scope = input.scope ?? "user";
+    const addedBy = input.addedBy ?? null;
+    const sourceJson = JSON.stringify(input.source);
+
+    const row = this.db
+      .query<
+        CustomRegistryRow,
+        [string, string, string, string | null, number, number]
+      >(
+        `INSERT INTO custom_registries (name, source_json, scope, added_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           source_json = excluded.source_json,
+           scope = excluded.scope,
+           added_by = excluded.added_by,
+           updated_at = excluded.updated_at
+         RETURNING *`,
+      )
+      .get(input.name, sourceJson, scope, addedBy, createdAt, updatedAt);
+
+    if (!row) {
+      throw new Error(`Failed to persist custom registry '${input.name}'`);
+    }
+    return mapCustomRegistryRow(row);
+  }
+
+  /** Fetches a persisted custom registry by name, or null if not found. */
+  getCustomRegistry(name: string): CustomRegistryRecord | null {
+    const row = this.db
+      .query<CustomRegistryRow, [string]>(
+        "SELECT * FROM custom_registries WHERE name = ?",
+      )
+      .get(name);
+    return row ? mapCustomRegistryRow(row) : null;
+  }
+
+  /** Lists persisted custom registries ordered alphabetically by name. */
+  listCustomRegistries(scope?: string): CustomRegistryRecord[] {
+    const rows = scope
+      ? this.db
+          .query<CustomRegistryRow, [string]>(
+            "SELECT * FROM custom_registries WHERE scope = ? ORDER BY name ASC",
+          )
+          .all(scope)
+      : this.db
+          .query<CustomRegistryRow, []>(
+            "SELECT * FROM custom_registries ORDER BY name ASC",
+          )
+          .all();
+    return rows.map(mapCustomRegistryRow);
+  }
+
+  /** Deletes a persisted custom registry by name. Returns true if removed. */
+  deleteCustomRegistry(name: string): boolean {
+    const result = this.db
+      .query("DELETE FROM custom_registries WHERE name = ?")
+      .run(name);
+    return result.changes > 0;
   }
 
   /** Closes the underlying SQLite connection. */

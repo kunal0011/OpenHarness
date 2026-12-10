@@ -30,6 +30,7 @@ import {
   type SessionId,
 } from "@harness/core";
 import {
+  AgentRegistry,
   MarketplaceManager,
   MarketplaceSourceSchema,
   McpManager,
@@ -122,6 +123,7 @@ export interface CliRuntimeOverrides {
   safetyReviewer?: SafetyReviewer;
   pluginHost?: PluginHost;
   marketplaceManager?: MarketplaceManager;
+  agentRegistry?: AgentRegistry;
   tokenVault?: TokenVault;
   skillLoader?: SkillLoader;
   mcpManager?: McpManager;
@@ -626,12 +628,23 @@ export async function createRuntime(
         workspaceDir,
         tokenVault,
       });
+    const installedPlugins = await marketplaceManager.listInstalled();
+    const agentRegistry = overrides.agentRegistry ?? new AgentRegistry();
+    agentRegistry.discover({
+      workspaceDir,
+      userDir: join(stateDir, "agents"),
+      pluginDirs: installedPlugins.map((p) => ({
+        pluginId: p.pluginId,
+        dir: p.installPath,
+      })),
+    });
     const skillLoader =
       overrides.skillLoader ??
       new SkillLoader({
         roots: [
           join(workspaceDir, ".harness", "skills"),
           join(stateDir, "skills"),
+          ...installedPlugins.map((p) => join(p.installPath, "skills")),
         ],
       });
 
@@ -839,6 +852,7 @@ export async function createRuntime(
       approvalPolicy,
       pluginHost,
       marketplaceManager,
+      agentRegistry,
       tokenVault,
       skillLoader,
       mcpManager,
@@ -866,6 +880,31 @@ export async function createRuntime(
     cleanupEarlyOnError();
     throw err;
   }
+}
+
+export type CliRuntime = Awaited<ReturnType<typeof createRuntime>>;
+
+/** Constructs a GatewayServer wired with all runtime services including MarketplaceManager, AgentRegistry, and TokenVault. */
+export function createGatewayRuntime(
+  runtime: CliRuntime,
+  options: { hostname?: string; port?: number } = {},
+): GatewayServer {
+  return new GatewayServer({
+    hostname: options.hostname ?? DEFAULT_GATEWAY_HOST,
+    port: options.port ?? DEFAULT_GATEWAY_PORT,
+    eventBus: runtime.eventBus,
+    laneScheduler: runtime.laneScheduler,
+    agentEngine: runtime.engine,
+    store: runtime.store,
+    approvalPolicy: runtime.approvalPolicy,
+    checkpointManager: runtime.checkpointManager,
+    modelRegistry: runtime.modelRegistry,
+    cronScheduler: runtime.cronScheduler,
+    orchestrator: runtime.orchestrator,
+    marketplaceManager: runtime.marketplaceManager,
+    agentRegistry: runtime.agentRegistry,
+    tokenVault: runtime.tokenVault,
+  });
 }
 
 /**
@@ -1283,18 +1322,9 @@ export async function runCli(
     }
 
     if (parsed.command === "web" || parsed.command === "gateway") {
-      const gateway = new GatewayServer({
+      const gateway = createGatewayRuntime(runtime, {
         hostname: parsed.host ?? DEFAULT_GATEWAY_HOST,
         port: parsed.port ?? DEFAULT_GATEWAY_PORT,
-        eventBus: runtime.eventBus,
-        laneScheduler: runtime.laneScheduler,
-        agentEngine: runtime.engine,
-        store: runtime.store,
-        approvalPolicy: runtime.approvalPolicy,
-        checkpointManager: runtime.checkpointManager,
-        modelRegistry: runtime.modelRegistry,
-        cronScheduler: runtime.cronScheduler,
-        orchestrator: runtime.orchestrator,
       });
       runtime.setInteractiveApprovalHandler(async (req) => {
         const requestId = req.toolCallId || crypto.randomUUID();

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { Hono } from "hono";
 import type { Server, ServerWebSocket } from "bun";
 import {
@@ -15,6 +16,23 @@ import {
   type TurnId,
   type Unsubscribe,
 } from "@harness/core";
+import {
+  AgentRegistry,
+  MarketplaceManager,
+  MarketplaceNameSchema,
+  MarketplaceSourceSchema,
+  PluginScopeSchema,
+  SubprocessMutationBlockedError,
+  TokenVault,
+  assertNotSubprocessMutation,
+  isBlockedOfficialName,
+  isPluginBlockedByPolicy,
+  isSourceAllowedByPolicy,
+  validateOfficialNameSource,
+  type MarketplaceSource,
+  type PluginScope,
+  type RegisteredAgent,
+} from "@harness/extensibility";
 import type { ApprovalPolicyEngine } from "@harness/sandbox";
 import type {
   CheckpointManager,
@@ -88,6 +106,9 @@ export interface GatewayServerOptions {
   checkpointManager?: CheckpointManager;
   modelRegistry?: ModelRegistry;
   orchestrator?: SubagentOrchestratorLike;
+  marketplaceManager?: MarketplaceManager;
+  agentRegistry?: AgentRegistry;
+  tokenVault?: TokenVault;
   /** Default fail-closed timeout (ms) for interactive permission prompts. Defaults to 60000ms. */
   permissionTimeoutMs?: number;
   /** Optional custom turn handler used when `agentEngine` is not provided. */
@@ -144,6 +165,37 @@ function isValidRewindScope(value: unknown): value is RewindScope {
   return value === "both" || value === "conversation" || value === "workspace";
 }
 
+function isRegistryPolicyOrSecurityError(err: unknown): boolean {
+  if (err instanceof SubprocessMutationBlockedError) {
+    return true;
+  }
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const msg = err.message;
+  return (
+    msg.includes("blocked by organization policy") ||
+    msg.includes("strictKnownMarketplaces") ||
+    msg.includes("anti-impersonation") ||
+    msg.includes("resembles reserved official marketplace") ||
+    msg.includes("Official marketplace") ||
+    msg.includes("impersonat") ||
+    msg.includes("homograph") ||
+    msg.includes("non-ASCII")
+  );
+}
+
+function sanitizeAgentForApi(agent: RegisteredAgent): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...agent };
+  const stripped = new Set(agent.strippedPrivilegedFields);
+  for (const field of ["permissionMode", "hooks", "mcpServers"] as const) {
+    if (stripped.has(field) || out[field] === undefined) {
+      delete out[field];
+    }
+  }
+  return out;
+}
+
 function extractDispatchText(result: unknown): string | undefined {
   if (typeof result === "string" && result.length > 0) {
     return result;
@@ -178,6 +230,9 @@ export class GatewayServer implements GatewayHandle {
   private readonly checkpointMgr?: CheckpointManager;
   private readonly modelReg?: ModelRegistry;
   private readonly orchestratorInstance?: SubagentOrchestratorLike;
+  private readonly marketplaceMgr?: MarketplaceManager;
+  private readonly agentReg?: AgentRegistry;
+  private readonly tokenVaultInstance?: TokenVault;
   private readonly permissionTimeoutMs: number;
   private readonly onTurn?: (
     request: GatewayTurnRequest,
@@ -213,6 +268,9 @@ export class GatewayServer implements GatewayHandle {
     this.checkpointMgr = options.checkpointManager;
     this.modelReg = options.modelRegistry;
     this.orchestratorInstance = options.orchestrator;
+    this.marketplaceMgr = options.marketplaceManager;
+    this.agentReg = options.agentRegistry;
+    this.tokenVaultInstance = options.tokenVault;
     this.permissionTimeoutMs =
       options.permissionTimeoutMs ?? DEFAULT_PERMISSION_TIMEOUT_MS;
     this.onTurn = options.onTurn;
@@ -239,6 +297,18 @@ export class GatewayServer implements GatewayHandle {
 
   get orchestrator(): SubagentOrchestratorLike | undefined {
     return this.orchestratorInstance;
+  }
+
+  get marketplaceManager(): MarketplaceManager | undefined {
+    return this.marketplaceMgr;
+  }
+
+  get agentRegistry(): AgentRegistry | undefined {
+    return this.agentReg;
+  }
+
+  get tokenVault(): TokenVault | undefined {
+    return this.tokenVaultInstance;
   }
 
   /** Active bound port (available after `start()`). */
@@ -1143,7 +1213,467 @@ export class GatewayServer implements GatewayHandle {
       return c.json({ ok: result.ok, result }, result.ok ? 200 : 404);
     });
 
+    const checkNotSubprocessHeader = (
+      headerVal: string | undefined,
+    ): { ok: false; code: string; error: string } | null => {
+      try {
+        assertNotSubprocessMutation(
+          headerVal !== undefined
+            ? { ...process.env, HARNESS_TOOL_SUBPROCESS: headerVal }
+            : process.env,
+        );
+        return null;
+      } catch (err) {
+        return {
+          ok: false,
+          code: "ERR_SUBPROCESS_MUTATION_BLOCKED",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    const handleCatalog = async (c: {
+      req: { query: (name: string) => string | undefined };
+      json: (data: unknown, status?: 200 | 501) => Response;
+    }) => {
+      if (!this.marketplaceMgr) {
+        return c.json(
+          { ok: false, error: "MarketplaceManager is not configured" },
+          501,
+        );
+      }
+      const q = c.req.query("q")?.trim() || undefined;
+      const category = c.req.query("category")?.trim() || undefined;
+      const marketplace = c.req.query("marketplace")?.trim() || undefined;
+      const tag = c.req.query("tag")?.trim() || undefined;
+
+      const results = await this.marketplaceMgr.searchCatalog(q, {
+        category,
+        marketplace,
+        tag,
+      });
+      return c.json({ ok: true, query: q ?? null, results });
+    };
+
+    const handleListRegistries = async (c: {
+      json: (data: unknown, status?: 200 | 501) => Response;
+    }) => {
+      const marketplaces = this.marketplaceMgr
+        ? await this.marketplaceMgr.listMarketplaces()
+        : [];
+      const customRegistries = this.store
+        ? this.store.listCustomRegistries()
+        : [];
+      return c.json({ ok: true, marketplaces, customRegistries });
+    };
+
+    const handleAddRegistry = async (c: {
+      req: {
+        header: (name: string) => string | undefined;
+        json: () => Promise<unknown>;
+      };
+      json: (data: unknown, status?: 200 | 400 | 403 | 501) => Response;
+    }) => {
+      const subprocessErr = checkNotSubprocessHeader(
+        c.req.header("x-harness-tool-subprocess"),
+      );
+      if (subprocessErr) {
+        return c.json(subprocessErr, 403);
+      }
+      if (!this.marketplaceMgr) {
+        return c.json(
+          { ok: false, error: "MarketplaceManager is not configured" },
+          501,
+        );
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        const parsed = await c.req.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return c.json({ ok: false, error: "Request body must be a JSON object" }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const rawName = typeof body.name === "string" ? body.name : "";
+      if (!rawName.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'name' must be a non-empty string" },
+          400,
+        );
+      }
+
+      const blockedName = isBlockedOfficialName(rawName);
+      if (blockedName.blocked) {
+        return c.json(
+          {
+            ok: false,
+            error:
+              blockedName.reason ??
+              `Marketplace name '${rawName}' is blocked by anti-impersonation policy`,
+          },
+          403,
+        );
+      }
+
+      const parsedName = MarketplaceNameSchema.safeParse(rawName);
+      if (!parsedName.success) {
+        return c.json(
+          {
+            ok: false,
+            error: parsedName.error.issues[0]?.message ?? "Invalid marketplace name",
+          },
+          400,
+        );
+      }
+
+      const parsedSource = MarketplaceSourceSchema.safeParse(body.source);
+      if (!parsedSource.success) {
+        return c.json(
+          {
+            ok: false,
+            error: parsedSource.error.issues[0]?.message ?? "Invalid marketplace source",
+          },
+          400,
+        );
+      }
+
+      let scope: PluginScope = "user";
+      if (body.scope !== undefined) {
+        const parsedScope = PluginScopeSchema.safeParse(body.scope);
+        if (!parsedScope.success) {
+          return c.json(
+            {
+              ok: false,
+              error:
+                "Field 'scope' must be one of: user, project, local, managed",
+            },
+            400,
+          );
+        }
+        scope = parsedScope.data;
+      }
+
+      const addedBy =
+        typeof body.addedBy === "string" && body.addedBy.trim().length > 0
+          ? body.addedBy.trim()
+          : null;
+
+      const policy = this.marketplaceMgr.getPolicy();
+      const policyCheck = isSourceAllowedByPolicy(
+        parsedName.data,
+        parsedSource.data,
+        policy,
+      );
+      if (!policyCheck.allowed) {
+        return c.json(
+          {
+            ok: false,
+            error:
+              policyCheck.reason ??
+              `Marketplace '${parsedName.data}' is blocked by organization policy`,
+          },
+          403,
+        );
+      }
+
+      const originCheck = validateOfficialNameSource(
+        parsedName.data,
+        parsedSource.data,
+        this.marketplaceMgr.getTrustedOfficialOrigins?.(),
+      );
+      if (!originCheck.valid) {
+        return c.json(
+          {
+            ok: false,
+            error:
+              originCheck.reason ??
+              `Official marketplace '${parsedName.data}' origin failed verification`,
+          },
+          403,
+        );
+      }
+
+      try {
+        const report = await this.marketplaceMgr.addMarketplace(
+          parsedName.data,
+          parsedSource.data as MarketplaceSource,
+          scope,
+        );
+        if (this.store) {
+          this.store.upsertCustomRegistry({
+            name: parsedName.data,
+            source: parsedSource.data as Record<string, unknown>,
+            scope,
+            addedBy,
+          });
+        }
+        this.eventBus.emit({
+          type: "registry.updated",
+          sessionId: "global",
+          action: "registry_added",
+          targetId: parsedName.data,
+          timestamp: Date.now(),
+        });
+        return c.json({
+          ok: true,
+          name: parsedName.data,
+          source: parsedSource.data,
+          scope,
+          report,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return c.json(
+          { ok: false, error: message },
+          isRegistryPolicyOrSecurityError(err) ? 403 : 400,
+        );
+      }
+    };
+
+    const handleInstallPlugin = async (c: {
+      req: {
+        header: (name: string) => string | undefined;
+        json: () => Promise<unknown>;
+      };
+      json: (data: unknown, status?: 200 | 400 | 403 | 501) => Response;
+    }) => {
+      const subprocessErr = checkNotSubprocessHeader(
+        c.req.header("x-harness-tool-subprocess"),
+      );
+      if (subprocessErr) {
+        return c.json(subprocessErr, 403);
+      }
+      if (!this.marketplaceMgr) {
+        return c.json(
+          { ok: false, error: "MarketplaceManager is not configured" },
+          501,
+        );
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        const parsed = await c.req.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return c.json({ ok: false, error: "Request body must be a JSON object" }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const id =
+        typeof body.id === "string"
+          ? body.id
+          : typeof body.pluginId === "string"
+            ? body.pluginId
+            : "";
+      if (!id.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'id' must be a non-empty string" },
+          400,
+        );
+      }
+
+      let scope: PluginScope | undefined;
+      if (body.scope !== undefined) {
+        const parsedScope = PluginScopeSchema.safeParse(body.scope);
+        if (!parsedScope.success) {
+          return c.json(
+            {
+              ok: false,
+              error:
+                "Field 'scope' must be one of: user, project, local, managed",
+            },
+            400,
+          );
+        }
+        scope = parsedScope.data;
+      }
+
+      const projectPath =
+        typeof body.projectPath === "string" ? body.projectPath : undefined;
+      const rawConfig = body.userConfig ?? body.userConfigValues;
+      const userConfigValues =
+        rawConfig && typeof rawConfig === "object" && !Array.isArray(rawConfig)
+          ? (rawConfig as Record<string, string | number | boolean>)
+          : undefined;
+
+      if (isPluginBlockedByPolicy(id, this.marketplaceMgr.getPolicy())) {
+        return c.json(
+          {
+            ok: false,
+            error: `Plugin '${id}' is blocked by organization policy (enabledPlugins)`,
+          },
+          403,
+        );
+      }
+
+      try {
+        const report = await this.marketplaceMgr.installPlugin(id, {
+          scope,
+          projectPath,
+          userConfigValues,
+          tokenVault: this.tokenVaultInstance,
+        });
+        await this.refreshAgentRegistry(projectPath);
+        this.eventBus.emit({
+          type: "registry.updated",
+          sessionId: "global",
+          action: "install",
+          targetId: id,
+          timestamp: Date.now(),
+        });
+        return c.json({
+          ok: true,
+          id,
+          scope: scope ?? "user",
+          report,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return c.json(
+          { ok: false, error: message },
+          isRegistryPolicyOrSecurityError(err) ? 403 : 400,
+        );
+      }
+    };
+
+    const handleRemovePlugin = async (c: {
+      req: {
+        header: (name: string) => string | undefined;
+        json: () => Promise<unknown>;
+      };
+      json: (data: unknown, status?: 200 | 400 | 403 | 501) => Response;
+    }) => {
+      const subprocessErr = checkNotSubprocessHeader(
+        c.req.header("x-harness-tool-subprocess"),
+      );
+      if (subprocessErr) {
+        return c.json(subprocessErr, 403);
+      }
+      if (!this.marketplaceMgr) {
+        return c.json(
+          { ok: false, error: "MarketplaceManager is not configured" },
+          501,
+        );
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        const parsed = await c.req.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return c.json({ ok: false, error: "Request body must be a JSON object" }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const id =
+        typeof body.id === "string"
+          ? body.id
+          : typeof body.pluginId === "string"
+            ? body.pluginId
+            : "";
+      if (!id.trim()) {
+        return c.json(
+          { ok: false, error: "Field 'id' must be a non-empty string" },
+          400,
+        );
+      }
+
+      let scope: PluginScope | undefined;
+      if (body.scope !== undefined) {
+        const parsedScope = PluginScopeSchema.safeParse(body.scope);
+        if (!parsedScope.success) {
+          return c.json(
+            {
+              ok: false,
+              error:
+                "Field 'scope' must be one of: user, project, local, managed",
+            },
+            400,
+          );
+        }
+        scope = parsedScope.data;
+      }
+
+      const projectPath =
+        typeof body.projectPath === "string" ? body.projectPath : undefined;
+
+      try {
+        const report = await this.marketplaceMgr.removePlugin(id, {
+          scope,
+          projectPath,
+        });
+        if (this.agentReg) {
+          this.agentReg.unregisterPlugin(id);
+          await this.refreshAgentRegistry(projectPath);
+        }
+        this.eventBus.emit({
+          type: "registry.updated",
+          sessionId: "global",
+          action: "remove",
+          targetId: id,
+          timestamp: Date.now(),
+        });
+        return c.json({
+          ok: true,
+          id,
+          scope: scope ?? "user",
+          report,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return c.json(
+          { ok: false, error: message },
+          isRegistryPolicyOrSecurityError(err) ? 403 : 400,
+        );
+      }
+    };
+
+    app.get("/api/marketplace/catalog", handleCatalog);
+    app.get("/api/registries/catalog", handleCatalog);
+
+    app.get("/api/marketplace/registries", handleListRegistries);
+    app.get("/api/registries", handleListRegistries);
+
+    app.post("/api/marketplace/registries", handleAddRegistry);
+    app.post("/api/registries", handleAddRegistry);
+
+    app.post("/api/marketplace/install", handleInstallPlugin);
+    app.post("/api/registries/install", handleInstallPlugin);
+
+    app.post("/api/marketplace/remove", handleRemovePlugin);
+    app.post("/api/registries/remove", handleRemovePlugin);
+
+    app.get("/api/agents", (c) => {
+      const agents = this.agentReg
+        ? this.agentReg.list().map(sanitizeAgentForApi)
+        : [];
+      return c.json({ ok: true, agents });
+    });
+
     return app;
+  }
+
+  private async refreshAgentRegistry(projectPath?: string): Promise<void> {
+    if (!this.agentReg || !this.marketplaceMgr) {
+      return;
+    }
+    const installed = await this.marketplaceMgr.listInstalled();
+    this.agentReg.discover({
+      workspaceDir: projectPath ?? this.marketplaceMgr.workspaceDir,
+      userDir: join(this.marketplaceMgr.stateDir, "agents"),
+      pluginDirs: installed.map((p) => ({
+        pluginId: p.pluginId,
+        dir: p.installPath,
+      })),
+    });
   }
 
   private safeWsSend(

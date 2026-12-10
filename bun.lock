@@ -89,6 +89,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@harness/core": "workspace:*",
+        "@harness/extensibility": "workspace:*",
         "@harness/sandbox": "workspace:*",
         "@harness/storage": "workspace:*",
         "hono": "^4.7.0",

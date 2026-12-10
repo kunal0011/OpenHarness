@@ -349,6 +349,75 @@ describe("SqliteStore", () => {
       store.close();
     }
   });
+
+  it("manages custom_registries CRUD (upsertCustomRegistry, getCustomRegistry, listCustomRegistries, deleteCustomRegistry)", () => {
+    const dir = makeTempDir("harness-custom-registries-");
+    const store = new SqliteStore(join(dir, "registries.db"));
+
+    try {
+      const created = store.upsertCustomRegistry({
+        name: "acme-plugins",
+        source: { source: "directory", path: "/opt/acme-marketplace" },
+        scope: "project",
+        addedBy: "alice@acme.dev",
+        createdAt: 1000,
+        updatedAt: 1000,
+      });
+
+      expect(created.name).toBe("acme-plugins");
+      expect(created.source).toEqual({
+        source: "directory",
+        path: "/opt/acme-marketplace",
+      });
+      expect(created.scope).toBe("project");
+      expect(created.addedBy).toBe("alice@acme.dev");
+      expect(created.createdAt).toBe(1000);
+      expect(created.updatedAt).toBe(1000);
+
+      expect(store.getCustomRegistry("acme-plugins")).toEqual(created);
+      expect(store.getCustomRegistry("missing-reg")).toBeNull();
+
+      store.upsertCustomRegistry({
+        name: "team-tools",
+        source: { source: "github", repo: "acme/team-tools" },
+        scope: "user",
+        addedBy: null,
+        createdAt: 2000,
+        updatedAt: 2000,
+      });
+
+      expect(store.listCustomRegistries().map((r) => r.name)).toEqual([
+        "acme-plugins",
+        "team-tools",
+      ]);
+
+      // Upserting existing registry preserves createdAt and updates source/scope/updatedAt
+      const updated = store.upsertCustomRegistry({
+        name: "acme-plugins",
+        source: { source: "url", url: "https://registry.acme.dev/marketplace.json" },
+        scope: "user",
+        addedBy: "bob@acme.dev",
+        updatedAt: 3000,
+      });
+      expect(updated.createdAt).toBe(1000);
+      expect(updated.updatedAt).toBe(3000);
+      expect(updated.scope).toBe("user");
+      expect(updated.addedBy).toBe("bob@acme.dev");
+      expect(updated.source).toEqual({
+        source: "url",
+        url: "https://registry.acme.dev/marketplace.json",
+      });
+
+      expect(store.deleteCustomRegistry("acme-plugins")).toBe(true);
+      expect(store.deleteCustomRegistry("acme-plugins")).toBe(false);
+      expect(store.getCustomRegistry("acme-plugins")).toBeNull();
+      expect(store.listCustomRegistries().map((r) => r.name)).toEqual([
+        "team-tools",
+      ]);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("JsonlTree", () => {

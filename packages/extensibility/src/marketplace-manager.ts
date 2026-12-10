@@ -294,6 +294,16 @@ export class MarketplaceManager {
     return parseInstallDeepLink(uri);
   }
 
+  /** Returns the effective merged organization marketplace policy, if any. */
+  getPolicy(): OrgMarketplacePolicy | undefined {
+    return this.getEffectivePolicy();
+  }
+
+  /** Returns custom trusted official marketplace origin overrides, if configured. */
+  getTrustedOfficialOrigins(): Record<string, string[]> | undefined {
+    return this.trustedOfficialOrigins;
+  }
+
   private getEffectivePolicy(): OrgMarketplacePolicy | undefined {
     if (this.policySettingsPath && existsSync(this.policySettingsPath)) {
       const filePolicy = OrgMarketplacePolicySchema.parse(

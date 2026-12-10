@@ -204,6 +204,13 @@ export type HarnessEvent =
       timestamp: number;
     }
   | {
+      type: "registry.updated";
+      sessionId: SessionId;
+      action: "install" | "remove" | "sync" | "registry_added";
+      targetId: string;
+      timestamp: number;
+    }
+  | {
       type: "error";
       sessionId: SessionId;
       message: string;
