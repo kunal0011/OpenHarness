@@ -74,3 +74,21 @@ export {
   type CloudRunJobExecutionRequest,
   type CloudRunJobProviderOptions,
 } from "./backends/cloud-run-job";
+
+export {
+  EgressProxy,
+  PLACEHOLDER_PREFIX,
+  PlaceholderRegistry,
+  isBlockedIpOrHost,
+  isHostAllowedByPolicy,
+  normalizeHost,
+  type EgressEvaluationResult,
+  type EgressProxyAddress,
+  type EgressProxyOptions,
+  type HostBlockResult,
+  type IssuePlaceholderInput,
+  type PolicyCheckResult,
+  type ResolvePlaceholderResult,
+  type TokenVaultLike,
+  type UpstreamFetchFn,
+} from "./egress-proxy";
