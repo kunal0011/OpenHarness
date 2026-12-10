@@ -1,0 +1,177 @@
+/** Unique identifier for a conversation or agent session. */
+export type SessionId = string;
+
+/** Unique identifier for a single agent turn within a session. */
+export type TurnId = string;
+
+/** Unique identifier for a tool invocation within a turn. */
+export type ToolCallId = string;
+
+/** Origin channel for a turn or user input. */
+export type ChannelSource =
+  | "cli"
+  | "tui"
+  | "acp"
+  | "web"
+  | "telegram"
+  | "slack"
+  | "discord"
+  | "whatsapp"
+  | "cron"
+  | "rpc"
+  | "subagent"
+  | (string & {});
+
+/** Fail-closed permission evaluation outcome. */
+export type PermissionDecision = "allow" | "ask" | "deny";
+
+/** Token usage statistics reported at the end of a turn or model call. */
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+}
+
+/**
+ * Execution context passed to tools during a turn.
+ * Carries session identity, workspace root, cancellation signal, and the
+ * non-escalating permission ceiling.
+ */
+export interface ToolContext {
+  sessionId: SessionId;
+  turnId: TurnId;
+  toolCallId: ToolCallId;
+  workspaceDir: string;
+  abortSignal: AbortSignal;
+  permissionCeiling: PermissionDecision;
+  agentDepth?: number;
+  parentSessionId?: SessionId;
+  emit?: (event: HarnessEvent) => void;
+}
+
+/** Discriminated union of all runtime events emitted on the Harness EventBus. */
+export type HarnessEvent =
+  | {
+      type: "turn.started";
+      sessionId: SessionId;
+      turnId: TurnId;
+      channel: ChannelSource;
+      timestamp: number;
+    }
+  | {
+      type: "turn.completed";
+      sessionId: SessionId;
+      turnId: TurnId;
+      usage?: TokenUsage;
+      timestamp: number;
+    }
+  | {
+      type: "turn.failed";
+      sessionId: SessionId;
+      turnId: TurnId;
+      error: string;
+      recoverable: boolean;
+      timestamp: number;
+    }
+  | {
+      type: "text.delta";
+      sessionId: SessionId;
+      turnId: TurnId;
+      delta: string;
+      timestamp: number;
+    }
+  | {
+      type: "thinking.delta";
+      sessionId: SessionId;
+      turnId: TurnId;
+      delta: string;
+      timestamp: number;
+    }
+  | {
+      type: "tool.call_started";
+      sessionId: SessionId;
+      turnId: TurnId;
+      toolCallId: ToolCallId;
+      toolName: string;
+      args: Record<string, unknown>;
+      timestamp: number;
+    }
+  | {
+      type: "tool.call_completed";
+      sessionId: SessionId;
+      turnId: TurnId;
+      toolCallId: ToolCallId;
+      toolName: string;
+      ok: boolean;
+      durationMs: number;
+      resultPreview?: string;
+      error?: string;
+      timestamp: number;
+    }
+  | {
+      type: "permission.requested";
+      sessionId: SessionId;
+      turnId: TurnId;
+      requestId: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      reason?: string;
+      timestamp: number;
+    }
+  | {
+      type: "permission.resolved";
+      sessionId: SessionId;
+      turnId: TurnId;
+      requestId: string;
+      decision: PermissionDecision;
+      timestamp: number;
+    }
+  | {
+      type: "compaction.triggered";
+      sessionId: SessionId;
+      tier: "micro" | "auto" | "handoff";
+      tokensBefore: number;
+      tokensAfter: number;
+      timestamp: number;
+    }
+  | {
+      type: "subagent.spawned";
+      sessionId: SessionId;
+      childSessionId: SessionId;
+      role: string;
+      depth: number;
+      timestamp: number;
+    }
+  | {
+      type: "subagent.completed";
+      sessionId: SessionId;
+      childSessionId: SessionId;
+      ok: boolean;
+      summary?: string;
+      timestamp: number;
+    }
+  | {
+      type: "session.queued";
+      sessionId: SessionId;
+      mode: "steer" | "followUp" | "collect";
+      queueDepth: number;
+      timestamp: number;
+    }
+  | {
+      type: "error";
+      sessionId: SessionId;
+      message: string;
+      code?: string;
+      recoverable?: boolean;
+      timestamp: number;
+    };
+
+/** Union of all valid HarnessEvent discriminant strings. */
+export type HarnessEventType = HarnessEvent["type"];
+
+/** Narrows HarnessEvent to the variant(s) matching event type T. */
+export type HarnessEventByType<T extends HarnessEventType> = Extract<
+  HarnessEvent,
+  { type: T }
+>;
