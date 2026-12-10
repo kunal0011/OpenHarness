@@ -23,6 +23,7 @@ import type {
   GatewayHandle,
   InboundDispatchResult,
   InboundMessage,
+  OutboundTarget,
 } from "./channel-adapter";
 import type { CronScheduler } from "./cron";
 import { PairingManager } from "./pairing";
@@ -103,6 +104,19 @@ function isValidPermissionDecision(value: unknown): value is PermissionDecision 
 
 function isValidQueueMode(value: unknown): value is QueueMode {
   return value === "steer" || value === "followUp" || value === "collect";
+}
+
+function extractDispatchText(result: unknown): string | undefined {
+  if (typeof result === "string" && result.length > 0) {
+    return result;
+  }
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const text = (result as Record<string, unknown>).text;
+    if (typeof text === "string" && text.length > 0) {
+      return text;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -279,11 +293,38 @@ export class GatewayServer implements GatewayHandle {
     }
   }
 
-  /** Registers a {@link ChannelAdapter}. Starts it immediately if the gateway is already running. */
+  /**
+   * Registers a {@link ChannelAdapter}. If an adapter with the same `id` is already
+   * registered, unsubscribes and stops the previous instance cleanly before replacing it.
+   * Starts the new adapter immediately if the gateway is already running.
+   */
   registerAdapter(adapter: ChannelAdapter): void {
+    const previous = this.adapters.get(adapter.id);
+    let stopPrevious: Promise<void> = Promise.resolve();
+
+    if (previous) {
+      this.adapterUnsubs.get(adapter.id)?.();
+      this.adapterUnsubs.delete(adapter.id);
+      stopPrevious = Promise.resolve(previous.stop()).catch((err) => {
+        this.eventBus.emit({
+          type: "error",
+          sessionId: `adapter:${adapter.id}`,
+          message: `Failed to stop replaced adapter "${adapter.id}": ${err instanceof Error ? err.message : String(err)}`,
+          code: "ADAPTER_STOP_ERROR",
+          recoverable: true,
+          timestamp: Date.now(),
+        });
+      });
+    }
+
     this.adapters.set(adapter.id, adapter);
     if (this.started) {
-      void this.startAdapter(adapter);
+      void stopPrevious.then(() => {
+        if (this.started && this.adapters.get(adapter.id) === adapter) {
+          return this.startAdapter(adapter);
+        }
+        return undefined;
+      });
     }
   }
 
@@ -388,11 +429,7 @@ export class GatewayServer implements GatewayHandle {
         ws.data.sessionId === undefined ||
         ws.data.sessionId === request.sessionId
       ) {
-        try {
-          ws.send(wsFrame);
-        } catch {
-          // Ignore broken socket
-        }
+        this.safeWsSend(ws, wsFrame);
       }
     }
 
@@ -477,8 +514,58 @@ export class GatewayServer implements GatewayHandle {
   }
 
   private async startAdapter(adapter: ChannelAdapter): Promise<void> {
-    const maybeUnsub = adapter.onInboundMessage((msg) => {
-      void this.handleInbound(msg);
+    const maybeUnsub = adapter.onInboundMessage(async (msg) => {
+      const fallbackSessionId =
+        msg.sessionId ?? `${msg.channel}:${msg.peerId}`;
+      try {
+        const dispatch = await this.handleInbound(msg);
+        const target: OutboundTarget = {
+          channel: msg.channel,
+          peerId: msg.peerId,
+          sessionId: dispatch.sessionId ?? fallbackSessionId,
+          threadId: msg.threadId,
+          replyToMessageId: msg.messageId,
+        };
+
+        if (dispatch.pairingRequired && dispatch.pairingCode) {
+          await adapter.sendMessage(target, {
+            type: "text",
+            text: `Pairing required. Approve code: ${dispatch.pairingCode}`,
+            metadata: {
+              pairingRequired: true,
+              pairingCode: dispatch.pairingCode,
+            },
+          });
+          return;
+        }
+
+        if (dispatch.accepted) {
+          const text = extractDispatchText(dispatch.result);
+          if (text !== undefined) {
+            await adapter.sendMessage(target, {
+              type: "text",
+              text,
+            });
+          }
+          return;
+        }
+
+        if (dispatch.error) {
+          await adapter.sendMessage(target, {
+            type: "error",
+            error: dispatch.error,
+          });
+        }
+      } catch (err) {
+        this.eventBus.emit({
+          type: "error",
+          sessionId: fallbackSessionId,
+          message: `Adapter "${adapter.id}" inbound dispatch failed: ${err instanceof Error ? err.message : String(err)}`,
+          code: "ADAPTER_INBOUND_ERROR",
+          recoverable: true,
+          timestamp: Date.now(),
+        });
+      }
     });
     if (typeof maybeUnsub === "function") {
       this.adapterUnsubs.set(adapter.id, maybeUnsub);
@@ -683,6 +770,8 @@ export class GatewayServer implements GatewayHandle {
           ? bodyObj.sessionId
           : `webhook:${source}`;
 
+      this.ensureSessionRecord(sessionId, "rpc");
+
       void this.laneScheduler
         .enqueue(
           sessionId,
@@ -774,16 +863,30 @@ export class GatewayServer implements GatewayHandle {
     return app;
   }
 
+  private safeWsSend(
+    ws: ServerWebSocket<WsClientData>,
+    payload: string | Record<string, unknown>,
+  ): boolean {
+    if (!this.wsClients.has(ws)) {
+      return false;
+    }
+    try {
+      const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+      ws.send(data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private handleWsOpen(ws: ServerWebSocket<WsClientData>): void {
     this.wsClients.add(ws);
     this.subscribeWsClient(ws);
-    ws.send(
-      JSON.stringify({
-        type: "connected",
-        clientId: ws.data.clientId,
-        sessionId: ws.data.sessionId ?? null,
-      }),
-    );
+    this.safeWsSend(ws, {
+      type: "connected",
+      clientId: ws.data.clientId,
+      sessionId: ws.data.sessionId ?? null,
+    });
   }
 
   private subscribeWsClient(ws: ServerWebSocket<WsClientData>): void {
@@ -792,11 +895,7 @@ export class GatewayServer implements GatewayHandle {
       ? { type: "*" as const, sessionId: ws.data.sessionId }
       : { type: "*" as const };
     ws.data.unsubscribe = this.eventBus.subscribe(filter, (event) => {
-      try {
-        ws.send(JSON.stringify({ type: "event", event }));
-      } catch {
-        // Socket likely closed
-      }
+      this.safeWsSend(ws, { type: "event", event });
     });
   }
 
@@ -809,18 +908,18 @@ export class GatewayServer implements GatewayHandle {
       const text = typeof raw === "string" ? raw : raw.toString("utf8");
       const parsed: unknown = JSON.parse(text);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        ws.send(JSON.stringify({ type: "error", message: "Invalid frame" }));
+        this.safeWsSend(ws, { type: "error", message: "Invalid frame" });
         return;
       }
       frame = parsed as Record<string, unknown>;
     } catch {
-      ws.send(JSON.stringify({ type: "error", message: "Malformed JSON" }));
+      this.safeWsSend(ws, { type: "error", message: "Malformed JSON" });
       return;
     }
 
     switch (frame.type) {
       case "ping": {
-        ws.send(JSON.stringify({ type: "pong", timestamp: Date.now() }));
+        this.safeWsSend(ws, { type: "pong", timestamp: Date.now() });
         return;
       }
 
@@ -830,12 +929,10 @@ export class GatewayServer implements GatewayHandle {
             ? frame.sessionId
             : undefined;
         this.subscribeWsClient(ws);
-        ws.send(
-          JSON.stringify({
-            type: "subscribed",
-            sessionId: ws.data.sessionId ?? null,
-          }),
-        );
+        this.safeWsSend(ws, {
+          type: "subscribed",
+          sessionId: ws.data.sessionId ?? null,
+        });
         return;
       }
 
@@ -844,23 +941,19 @@ export class GatewayServer implements GatewayHandle {
           typeof frame.requestId === "string" ? frame.requestId : "";
         const decision = frame.decision;
         if (!requestId || !isValidPermissionDecision(decision)) {
-          ws.send(
-            JSON.stringify({
-              type: "error",
-              message:
-                "permission.response requires string requestId and decision ('allow' | 'ask' | 'deny')",
-            }),
-          );
+          this.safeWsSend(ws, {
+            type: "error",
+            message:
+              "permission.response requires string requestId and decision ('allow' | 'ask' | 'deny')",
+          });
           return;
         }
         const resolved = this.resolvePermission(requestId, decision);
-        ws.send(
-          JSON.stringify({
-            type: "permission.ack",
-            requestId,
-            resolved,
-          }),
-        );
+        this.safeWsSend(ws, {
+          type: "permission.ack",
+          requestId,
+          resolved,
+        });
         return;
       }
 
@@ -869,12 +962,10 @@ export class GatewayServer implements GatewayHandle {
           typeof frame.sessionId === "string" ? frame.sessionId : "";
         const input = typeof frame.input === "string" ? frame.input : "";
         if (!sessionId || !input.trim()) {
-          ws.send(
-            JSON.stringify({
-              type: "error",
-              message: "turn.submit requires non-empty sessionId and input",
-            }),
-          );
+          this.safeWsSend(ws, {
+            type: "error",
+            message: "turn.submit requires non-empty sessionId and input",
+          });
           return;
         }
         try {
@@ -888,31 +979,25 @@ export class GatewayServer implements GatewayHandle {
                 : "web",
             mode: isValidQueueMode(frame.mode) ? frame.mode : "followUp",
           });
-          ws.send(
-            JSON.stringify({
-              type: "turn.result",
-              sessionId,
-              result,
-            }),
-          );
+          this.safeWsSend(ws, {
+            type: "turn.result",
+            sessionId,
+            result,
+          });
         } catch (err) {
-          ws.send(
-            JSON.stringify({
-              type: "error",
-              message: err instanceof Error ? err.message : String(err),
-            }),
-          );
+          this.safeWsSend(ws, {
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
         return;
       }
 
       default: {
-        ws.send(
-          JSON.stringify({
-            type: "error",
-            message: `Unknown WebSocket frame type "${String(frame.type)}"`,
-          }),
-        );
+        this.safeWsSend(ws, {
+          type: "error",
+          message: `Unknown WebSocket frame type "${String(frame.type)}"`,
+        });
       }
     }
   }

@@ -80,7 +80,8 @@ export class PairingManager {
   }
 
   /**
-   * Creates or refreshes a pending time-limited DM pairing request for `(channel, peerId)`.
+   * Returns the existing unexpired pending pairing request for `(channel, peerId)` if one
+   * is still active; otherwise creates or refreshes a pending time-limited DM pairing request.
    */
   requestPairing(
     channel: ChannelSource,
@@ -88,6 +89,16 @@ export class PairingManager {
     metadata?: Record<string, unknown> | null,
   ): AuthPairingRecord {
     const createdAt = this.now();
+    const existing = this.getPairing(channel, peerId);
+    if (
+      existing &&
+      existing.status === "pending" &&
+      existing.code !== null &&
+      existing.expiresAt > createdAt
+    ) {
+      return existing;
+    }
+
     const expiresAt = createdAt + this.codeTtlMs;
     const code = generatePairingCode(this.codeLength);
 

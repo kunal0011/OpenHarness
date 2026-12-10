@@ -324,6 +324,7 @@ describe("GatewayServer HTTP, SSE, WebSocket & Control Plane", () => {
       body: JSON.stringify({ action: "opened", pr: 42 }),
     });
     expect(hookRes.status).toBe(202);
+    expect(store.getSession("webhook:github")).not.toBeNull();
     await Bun.sleep(25);
     expect(webhookLog).toHaveLength(1);
     expect(webhookLog[0]?.source).toBe("github");
@@ -397,6 +398,173 @@ describe("GatewayServer HTTP, SSE, WebSocket & Control Plane", () => {
     expect(receivedTurns).toHaveLength(1);
     expect(receivedTurns[0]?.input).toBe("now paired");
     expect(outbound.length).toBeGreaterThanOrEqual(0);
+  });
+
+  test("preserves active unexpired pairing code across repeated inbound messages and wires adapter sendMessage + replacement", async () => {
+    const store = new SqliteStore(":memory:");
+    activeStores.push(store);
+    const pairing = new PairingManager({ store, codeTtlMs: 60_000 });
+
+    const server = new GatewayServer({
+      port: 0,
+      store,
+      pairing,
+      onTurn: async ({ input }) => ({ text: `reply:${input}` }),
+    });
+    activeServers.push(server);
+
+    const outbound: Array<{ target: OutboundTarget; chunk: OutboundChunk }> =
+      [];
+    let firstStopped = false;
+    let firstUnsubbed = false;
+    let secondInboundCb:
+      | ((msg: InboundMessage) => void | Promise<void>)
+      | null = null;
+
+    const firstAdapter: ChannelAdapter = {
+      id: "slack",
+      name: "Slack v1",
+      channel: "slack",
+      start() {},
+      stop() {
+        firstStopped = true;
+      },
+      sendMessage() {},
+      onInboundMessage() {
+        return () => {
+          firstUnsubbed = true;
+        };
+      },
+    };
+
+    const secondAdapter: ChannelAdapter = {
+      id: "slack",
+      name: "Slack v2",
+      channel: "slack",
+      start() {},
+      stop() {},
+      sendMessage(target, chunk) {
+        outbound.push({ target, chunk });
+      },
+      onInboundMessage(handler) {
+        secondInboundCb = handler;
+        return () => {
+          secondInboundCb = null;
+        };
+      },
+    };
+
+    server.registerAdapter(firstAdapter);
+    await server.start();
+
+    // Replacing adapter with the same ID unsubscribes & stops the previous instance
+    server.registerAdapter(secondAdapter);
+    await Bun.sleep(20);
+    expect(firstUnsubbed).toBe(true);
+    expect(firstStopped).toBe(true);
+    expect(secondInboundCb).not.toBeNull();
+
+    // Repeated messages from unpaired peer must reuse the same active pairing code
+    await secondInboundCb!({
+      channel: "slack",
+      peerId: "U-repeat",
+      text: "first hello",
+    });
+    await secondInboundCb!({
+      channel: "slack",
+      peerId: "U-repeat",
+      text: "second hello",
+    });
+
+    expect(outbound).toHaveLength(2);
+    const firstCode = outbound[0]?.chunk.metadata?.pairingCode as string;
+    const secondCode = outbound[1]?.chunk.metadata?.pairingCode as string;
+    expect(firstCode).toBeTruthy();
+    expect(secondCode).toBe(firstCode);
+
+    // Approving the original code succeeds and subsequent inbound delivers reply via sendMessage
+    expect(pairing.approveCode(firstCode)?.status).toBe("approved");
+    await secondInboundCb!({
+      channel: "slack",
+      peerId: "U-repeat",
+      text: "hello paired",
+    });
+
+    expect(outbound).toHaveLength(3);
+    expect(outbound[2]?.chunk).toEqual({
+      type: "text",
+      text: "reply:hello paired",
+    });
+    expect(outbound[2]?.target.peerId).toBe("U-repeat");
+  });
+
+  test("does not throw unhandled rejection when WebSocket client disconnects mid-turn", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      let releaseTurn!: () => void;
+      let shouldFail = false;
+
+      const server = new GatewayServer({
+        port: 0,
+        onTurn: async () => {
+          await new Promise<void>((resolve) => {
+            releaseTurn = resolve;
+          });
+          if (shouldFail) {
+            throw new Error("turn failed after disconnect");
+          }
+          return { ok: true };
+        },
+      });
+      activeServers.push(server);
+      const { port } = await server.start();
+
+      // Case 1: client closes mid-turn, turn resolves
+      const ws1 = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((resolve) =>
+        ws1.addEventListener("open", () => resolve()),
+      );
+      ws1.send(
+        JSON.stringify({
+          type: "turn.submit",
+          sessionId: "sess-dc-1",
+          input: "slow turn",
+        }),
+      );
+      await Bun.sleep(20);
+      ws1.close();
+      await Bun.sleep(20);
+      releaseTurn();
+      await Bun.sleep(25);
+
+      // Case 2: client closes mid-turn, turn rejects
+      shouldFail = true;
+      const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((resolve) =>
+        ws2.addEventListener("open", () => resolve()),
+      );
+      ws2.send(
+        JSON.stringify({
+          type: "turn.submit",
+          sessionId: "sess-dc-2",
+          input: "failing slow turn",
+        }),
+      );
+      await Bun.sleep(20);
+      ws2.close();
+      await Bun.sleep(20);
+      releaseTurn();
+      await Bun.sleep(25);
+
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
 
