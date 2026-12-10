@@ -1,3 +1,5 @@
+import { extname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
   AgentEngine,
   ApprovalMode,
@@ -5,12 +7,14 @@ import type {
   HarnessEvent,
   LaneScheduler,
   PermissionDecision,
+  RewindScope,
   SessionId,
   TokenUsage,
   Unsubscribe,
 } from "@harness/core";
+import type { CheckpointManagerLike } from "../cli/commands";
 import { JSON_RPC_ERRORS, type JsonRpcId } from "../rpc/json-rpc-server";
-import type { LspClient } from "./lsp-client";
+import type { LspClient, LspDiagnostic } from "./lsp-client";
 
 export interface AcpContentBlock {
   type: "text" | "resource" | "resource_link" | "image" | string;
@@ -58,6 +62,45 @@ export interface AcpRequestPermissionResult {
   disconnected?: boolean;
 }
 
+export interface AcpRewindContext {
+  sessionId: SessionId;
+  checkpointId: string;
+  scope: RewindScope;
+}
+
+export interface AcpRewindResult {
+  ok: boolean;
+  sessionId?: SessionId;
+  targetCheckpointId?: string;
+  scope?: RewindScope;
+  previousHeadEntryId?: string | null;
+  newHeadEntryId?: string | null;
+  restoredCommitHash?: string | null;
+  canRedo?: boolean;
+  reason?: string;
+}
+
+export interface AcpDiffResolveContext {
+  sessionId: SessionId;
+  path: string;
+  hunkId: string;
+  resolution: "accepted" | "rejected";
+  comment?: string;
+}
+
+export interface AcpTurnDiagnosticsEntry {
+  uri: string;
+  summary: string;
+  diagnostics: LspDiagnostic[];
+}
+
+export interface AcpRequestDiffOpenParams {
+  path: string;
+  before: string;
+  after: string;
+  hunks?: unknown[];
+}
+
 export interface AcpAdapterOptions {
   eventBus: EventBus;
   workspaceDir: string;
@@ -65,7 +108,12 @@ export interface AcpAdapterOptions {
     Partial<Pick<AgentEngine, "setApprovalMode" | "setModel">>;
   laneScheduler?: LaneScheduler;
   lspClient?: LspClient;
+  checkpointManager?: CheckpointManagerLike;
   onPrompt?: (ctx: AcpPromptContext) => Promise<AcpPromptResult>;
+  onRewind?: (
+    ctx: AcpRewindContext,
+  ) => Promise<AcpRewindResult> | AcpRewindResult;
+  onDiffResolve?: (ctx: AcpDiffResolveContext) => Promise<void> | void;
   onSetMode?: (ctx: {
     sessionId: SessionId;
     mode: ApprovalMode;
@@ -90,8 +138,19 @@ interface AcpSessionState {
   modelId?: string;
 }
 
-interface PendingClientPermission {
-  resolve: (result: AcpRequestPermissionResult) => void;
+class AcpClientRpcError extends Error {
+  constructor(
+    readonly code: "DISCONNECTED" | "TIMEOUT" | "RPC_ERROR",
+    message: string,
+  ) {
+    super(message);
+    this.name = "AcpClientRpcError";
+  }
+}
+
+interface PendingClientRequest {
+  resolve: (result: unknown) => void;
+  reject: (err: AcpClientRpcError) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -101,6 +160,42 @@ const VALID_MODES = new Set<ApprovalMode>([
   "classifier_auto",
   "full_auto",
 ]);
+
+const VALID_REWIND_SCOPES = new Set<RewindScope>([
+  "both",
+  "conversation",
+  "workspace",
+]);
+
+const EXTENSION_LANGUAGE_IDS: Record<string, string> = {
+  ".ts": "typescript",
+  ".tsx": "typescriptreact",
+  ".mts": "typescript",
+  ".cts": "typescript",
+  ".js": "javascript",
+  ".jsx": "javascriptreact",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
+  ".py": "python",
+  ".rs": "rust",
+  ".go": "go",
+  ".json": "json",
+  ".md": "markdown",
+  ".css": "css",
+  ".html": "html",
+};
+
+function toFileUri(workspaceDir: string, filePath: string): string {
+  if (filePath.startsWith("file://")) {
+    return filePath;
+  }
+  return pathToFileURL(resolve(workspaceDir, filePath)).href;
+}
+
+function inferLanguageId(uriOrPath: string): string {
+  const ext = extname(uriOrPath).toLowerCase();
+  return EXTENSION_LANGUAGE_IDS[ext] ?? "plaintext";
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -167,7 +262,14 @@ export class AcpAdapter {
     Partial<Pick<AgentEngine, "setApprovalMode" | "setModel">>;
   private readonly laneScheduler?: LaneScheduler;
   private readonly lspClient?: LspClient;
+  private readonly checkpointManager?: CheckpointManagerLike;
   private readonly onPrompt?: (ctx: AcpPromptContext) => Promise<AcpPromptResult>;
+  private readonly onRewind?: (
+    ctx: AcpRewindContext,
+  ) => Promise<AcpRewindResult> | AcpRewindResult;
+  private readonly onDiffResolve?: (
+    ctx: AcpDiffResolveContext,
+  ) => Promise<void> | void;
   private readonly onSetMode?: (ctx: {
     sessionId: SessionId;
     mode: ApprovalMode;
@@ -189,10 +291,14 @@ export class AcpAdapter {
   private nextOutboundId = 1;
   private readonly sessions = new Map<SessionId, AcpSessionState>();
   private readonly activeControllers = new Map<SessionId, Set<AbortController>>();
-  private readonly pendingClientPermissions = new Map<
+  private readonly activePromptSessions = new Set<SessionId>();
+  private readonly pendingClientRequests = new Map<
     string | number,
-    PendingClientPermission
+    PendingClientRequest
   >();
+  private readonly lspDocVersions = new Map<string, number>();
+  private lastTurnDiagnostics = new Map<string, AcpTurnDiagnosticsEntry>();
+  private lifecycleUnsub: Unsubscribe | null = null;
   private readonly pendingTasks = new Set<Promise<void>>();
   private readonly closeResolvers: Array<() => void> = [];
   private onDataHandler: ((chunk: Buffer | string) => void) | null = null;
@@ -204,7 +310,10 @@ export class AcpAdapter {
     this.engine = options.engine;
     this.laneScheduler = options.laneScheduler;
     this.lspClient = options.lspClient;
+    this.checkpointManager = options.checkpointManager;
     this.onPrompt = options.onPrompt;
+    this.onRewind = options.onRewind;
+    this.onDiffResolve = options.onDiffResolve;
     this.onSetMode = options.onSetMode;
     this.onSetModel = options.onSetModel;
     this.permissionTimeoutMs = options.permissionTimeoutMs ?? 30_000;
@@ -213,6 +322,19 @@ export class AcpAdapter {
     this.agentName = options.agentName ?? "harness";
     this.agentVersion = options.agentVersion ?? "0.1.0";
     this.onShutdown = options.onShutdown;
+  }
+
+  /** Returns diagnostics collected during the most recent `session/prompt` turn. */
+  getLastTurnDiagnostics(): Record<string, AcpTurnDiagnosticsEntry> {
+    const out: Record<string, AcpTurnDiagnosticsEntry> = {};
+    for (const [uri, entry] of this.lastTurnDiagnostics.entries()) {
+      out[uri] = {
+        uri: entry.uri,
+        summary: entry.summary,
+        diagnostics: [...entry.diagnostics],
+      };
+    }
+    return out;
   }
 
   /** Starts reading newline-delimited JSON-RPC 2.0 ACP requests from stdio. */
@@ -244,6 +366,18 @@ export class AcpAdapter {
     this.input.on("data", this.onDataHandler);
     this.input.on("end", this.onEndHandler);
     this.input.on("close", this.onEndHandler);
+
+    this.lifecycleUnsub = this.eventBus.subscribe(
+      { type: ["checkpoint.created", "session.rewound", "diff.hunk_resolved"] },
+      (event: HarnessEvent) => {
+        if (
+          this.sessions.has(event.sessionId) &&
+          !this.activePromptSessions.has(event.sessionId)
+        ) {
+          this.forwardEventAsSessionUpdate(event.sessionId, event);
+        }
+      },
+    );
   }
 
   /** Returns a promise that resolves once the ACP adapter has cleanly stopped. */
@@ -270,6 +404,11 @@ export class AcpAdapter {
       this.onEndHandler = null;
     }
 
+    if (this.lifecycleUnsub) {
+      this.lifecycleUnsub();
+      this.lifecycleUnsub = null;
+    }
+
     for (const controllers of this.activeControllers.values()) {
       for (const ctrl of controllers) {
         ctrl.abort(new Error("ACP adapter shutting down"));
@@ -277,14 +416,15 @@ export class AcpAdapter {
     }
     this.activeControllers.clear();
 
-    for (const [id, pending] of this.pendingClientPermissions.entries()) {
+    for (const [id, pending] of this.pendingClientRequests.entries()) {
       clearTimeout(pending.timer);
-      this.pendingClientPermissions.delete(id);
-      pending.resolve({
-        decision: "deny",
-        disconnected: true,
-        reason: "ACP client disconnected before permission response",
-      });
+      this.pendingClientRequests.delete(id);
+      pending.reject(
+        new AcpClientRpcError(
+          "DISCONNECTED",
+          "ACP client disconnected before response",
+        ),
+      );
     }
 
     if (this.lspClient) {
@@ -312,46 +452,132 @@ export class AcpAdapter {
   }
 
   /**
-   * Sends a bidirectional `session/request_permission` JSON-RPC 2.0 request to
-   * the connected ACP client and awaits its decision. Fails closed to `"deny"`
-   * on timeout, client disconnect, malformed response, or RPC error.
+   * Sends a bidirectional JSON-RPC 2.0 request to the connected ACP client
+   * with timeout and disconnect cleanup.
    */
-  requestPermission(
-    params: AcpRequestPermissionParams,
-  ): Promise<AcpRequestPermissionResult> {
+  sendClientRequest<T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> {
     if (this.closed) {
-      return Promise.resolve({
-        decision: "deny",
-        disconnected: true,
-        reason: "ACP adapter is closed",
-      });
+      return Promise.reject(
+        new AcpClientRpcError("DISCONNECTED", "ACP adapter is closed"),
+      );
     }
 
-    const requestId = `acp-perm-${this.nextOutboundId++}`;
-    const timeoutMs = params.timeoutMs ?? this.permissionTimeoutMs;
+    const requestId = `acp-req-${this.nextOutboundId++}`;
+    const effectiveTimeout = timeoutMs ?? this.permissionTimeoutMs;
 
-    return new Promise<AcpRequestPermissionResult>((resolve) => {
+    return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const pending = this.pendingClientPermissions.get(requestId);
+        const pending = this.pendingClientRequests.get(requestId);
         if (!pending) return;
-        this.pendingClientPermissions.delete(requestId);
-        pending.resolve({
-          decision: "deny",
-          timedOut: true,
-          reason: `ACP permission request timed out after ${timeoutMs}ms`,
-        });
-      }, timeoutMs);
+        this.pendingClientRequests.delete(requestId);
+        pending.reject(
+          new AcpClientRpcError(
+            "TIMEOUT",
+            `ACP client request "${method}" timed out after ${effectiveTimeout}ms`,
+          ),
+        );
+      }, effectiveTimeout);
 
-      this.pendingClientPermissions.set(requestId, { resolve, timer });
+      this.pendingClientRequests.set(requestId, {
+        resolve: (result) => resolve(result as T),
+        reject,
+        timer,
+      });
 
       this.writeLine({
         jsonrpc: "2.0",
         id: requestId,
-        method: "session/request_permission",
-        params: {
+        method,
+        params,
+      });
+    });
+  }
+
+  /** Requests the ACP client to read a text file (`fs/read_text_file`). */
+  requestFsReadTextFile(
+    uri: string,
+    timeoutMs?: number,
+  ): Promise<{ content: string } & Record<string, unknown>> {
+    return this.sendClientRequest<{ content: string } & Record<string, unknown>>(
+      "fs/read_text_file",
+      { uri },
+      timeoutMs,
+    );
+  }
+
+  /** Requests the ACP client to write a text file (`fs/write_text_file`). */
+  requestFsWriteTextFile(
+    uri: string,
+    content: string,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    return this.sendClientRequest(
+      "fs/write_text_file",
+      { uri, content },
+      timeoutMs,
+    );
+  }
+
+  /** Requests the ACP client to spawn a terminal command (`terminal/create`). */
+  requestTerminalCreate(
+    command: string,
+    cwd?: string,
+    timeoutMs?: number,
+  ): Promise<{ terminalId: string } & Record<string, unknown>> {
+    return this.sendClientRequest<
+      { terminalId: string } & Record<string, unknown>
+    >(
+      "terminal/create",
+      {
+        command,
+        ...(cwd !== undefined ? { cwd } : {}),
+      },
+      timeoutMs,
+    );
+  }
+
+  /** Requests the ACP client to open a diff preview (`diff/open`). */
+  requestDiffOpen(
+    params: AcpRequestDiffOpenParams,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    return this.sendClientRequest(
+      "diff/open",
+      {
+        path: params.path,
+        before: params.before,
+        after: params.after,
+        hunks: params.hunks ?? [],
+      },
+      timeoutMs,
+    );
+  }
+
+  /** Requests the ACP client to close a diff preview (`diff/close`). */
+  requestDiffClose(path: string, timeoutMs?: number): Promise<unknown> {
+    return this.sendClientRequest("diff/close", { path }, timeoutMs);
+  }
+
+  /**
+   * Sends a bidirectional `session/request_permission` JSON-RPC 2.0 request to
+   * the connected ACP client and awaits its decision. Fails closed to `"deny"`
+   * on timeout, client disconnect, malformed response, or RPC error.
+   */
+  async requestPermission(
+    params: AcpRequestPermissionParams,
+  ): Promise<AcpRequestPermissionResult> {
+    const fallbackToolCallId = `acp-perm-${this.nextOutboundId}`;
+    try {
+      const rawResult = await this.sendClientRequest<unknown>(
+        "session/request_permission",
+        {
           sessionId: params.sessionId,
           toolCall: {
-            toolCallId: params.toolCallId ?? requestId,
+            toolCallId: params.toolCallId ?? fallbackToolCallId,
             title: params.toolName,
             rawInput: params.args ?? {},
           },
@@ -368,75 +594,99 @@ export class AcpAdapter {
             { optionId: "deny", name: "Deny", kind: "reject_once" },
           ],
         },
-      });
-    });
+        params.timeoutMs,
+      );
+
+      const res = isRecord(rawResult) ? rawResult : {};
+      if (res.decision === "allow") {
+        return { decision: "allow", scope: "allow_once" };
+      }
+      if (res.decision === "deny") {
+        return { decision: "deny", scope: "deny" };
+      }
+
+      if (isRecord(res.outcome)) {
+        if (res.outcome.outcome === "cancelled") {
+          return {
+            decision: "deny",
+            scope: "deny",
+            reason: "Permission prompt cancelled by ACP client",
+          };
+        }
+        if (
+          res.outcome.outcome === "selected" &&
+          typeof res.outcome.optionId === "string"
+        ) {
+          const optionId = res.outcome.optionId;
+          if (optionId.startsWith("allow")) {
+            return {
+              decision: "allow",
+              optionId,
+              scope:
+                optionId === "allow_always" || optionId === "allow_session"
+                  ? "allow_session"
+                  : "allow_once",
+            };
+          }
+          return { decision: "deny", optionId, scope: "deny" };
+        }
+      }
+
+      return {
+        decision: "deny",
+        reason: "Unrecognized ACP permission response; failing closed",
+      };
+    } catch (err) {
+      if (err instanceof AcpClientRpcError) {
+        if (err.code === "TIMEOUT") {
+          return {
+            decision: "deny",
+            timedOut: true,
+            reason: err.message,
+          };
+        }
+        if (err.code === "DISCONNECTED") {
+          return {
+            decision: "deny",
+            disconnected: true,
+            reason: err.message,
+          };
+        }
+        return {
+          decision: "deny",
+          reason: err.message,
+        };
+      }
+      return {
+        decision: "deny",
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   private handleClientResponse(
     id: string | number,
     payload: Record<string, unknown>,
   ): boolean {
-    const pending = this.pendingClientPermissions.get(id);
+    const pending = this.pendingClientRequests.get(id);
     if (!pending) return false;
 
     clearTimeout(pending.timer);
-    this.pendingClientPermissions.delete(id);
+    this.pendingClientRequests.delete(id);
 
     if (isRecord(payload.error)) {
-      pending.resolve({
-        decision: "deny",
-        reason:
+      pending.reject(
+        new AcpClientRpcError(
+          "RPC_ERROR",
           typeof payload.error.message === "string"
             ? payload.error.message
-            : "ACP client returned permission error",
-      });
+            : "ACP client returned RPC error",
+        ),
+      );
       return true;
     }
 
-    const res = isRecord(payload.result) ? payload.result : {};
-    if (res.decision === "allow") {
-      pending.resolve({ decision: "allow", scope: "allow_once" });
-      return true;
-    }
-    if (res.decision === "deny") {
-      pending.resolve({ decision: "deny", scope: "deny" });
-      return true;
-    }
-
-    if (isRecord(res.outcome)) {
-      if (res.outcome.outcome === "cancelled") {
-        pending.resolve({
-          decision: "deny",
-          scope: "deny",
-          reason: "Permission prompt cancelled by ACP client",
-        });
-        return true;
-      }
-      if (
-        res.outcome.outcome === "selected" &&
-        typeof res.outcome.optionId === "string"
-      ) {
-        const optionId = res.outcome.optionId;
-        if (optionId.startsWith("allow")) {
-          pending.resolve({
-            decision: "allow",
-            optionId,
-            scope:
-              optionId === "allow_always" || optionId === "allow_session"
-                ? "allow_session"
-                : "allow_once",
-          });
-          return true;
-        }
-        pending.resolve({ decision: "deny", optionId, scope: "deny" });
-        return true;
-      }
-    }
-
-    pending.resolve({
-      decision: "deny",
-      reason: "Unrecognized ACP permission response; failing closed",
-    });
+    pending.resolve(payload.result);
     return true;
   }
 
@@ -518,6 +768,17 @@ export class AcpAdapter {
               embeddedContext: true,
               image: false,
               audio: false,
+            },
+            checkpointCapabilities: {
+              turnSnapshots: true,
+              perHunkReview: true,
+            },
+            diffCapabilities: {
+              multiTurnPreview: true,
+            },
+            mediaCapabilities: {
+              image: true,
+              audio: true,
             },
           },
           agentInfo: {
@@ -642,6 +903,14 @@ export class AcpAdapter {
         return { sessionId, modelId: trimmedModelId };
       }
 
+      case "session/rewind": {
+        return this.handleSessionRewind(params);
+      }
+
+      case "diff/resolve": {
+        return this.handleDiffResolve(params);
+      }
+
       case "shutdown":
       case "exit": {
         return { ok: true };
@@ -654,6 +923,143 @@ export class AcpAdapter {
         };
       }
     }
+  }
+
+  private ensureSession(sessionId: SessionId): AcpSessionState {
+    let session = this.sessions.get(sessionId);
+    if (!session) {
+      session = {
+        sessionId,
+        workspaceDir: this.workspaceDir,
+        createdAt: Date.now(),
+      };
+      this.sessions.set(sessionId, session);
+    }
+    return session;
+  }
+
+  private async handleSessionRewind(
+    params: Record<string, unknown>,
+  ): Promise<AcpRewindResult> {
+    const sessionId =
+      typeof params.sessionId === "string" ? params.sessionId : "";
+    const checkpointId =
+      typeof params.checkpointId === "string"
+        ? params.checkpointId
+        : typeof params.targetCheckpointId === "string"
+          ? params.targetCheckpointId
+          : "";
+    const rawScope = params.scope;
+    const scope: RewindScope =
+      rawScope === undefined ? "both" : (rawScope as RewindScope);
+
+    if (
+      !sessionId ||
+      !checkpointId ||
+      !VALID_REWIND_SCOPES.has(scope)
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message:
+          "session/rewind requires sessionId, checkpointId, and optional valid scope (both|conversation|workspace)",
+      };
+    }
+
+    if (!this.onRewind && !this.checkpointManager) {
+      throw {
+        code: JSON_RPC_ERRORS.INTERNAL_ERROR,
+        message: "CheckpointManager or onRewind is not configured",
+      };
+    }
+
+    this.ensureSession(sessionId);
+
+    let sawRewoundEvent = false;
+    const unsubCheck = this.eventBus.subscribe(
+      { type: "session.rewound", sessionId },
+      () => {
+        sawRewoundEvent = true;
+      },
+    );
+
+    let result: AcpRewindResult;
+    try {
+      result = this.onRewind
+        ? await this.onRewind({ sessionId, checkpointId, scope })
+        : await this.checkpointManager!.rewind(sessionId, checkpointId, scope);
+    } finally {
+      unsubCheck();
+    }
+
+    if (!sawRewoundEvent && result.ok !== false) {
+      this.eventBus.emit({
+        type: "session.rewound",
+        sessionId,
+        targetCheckpointId: result.targetCheckpointId ?? checkpointId,
+        scope: result.scope ?? scope,
+        newHeadEntryId: result.newHeadEntryId ?? null,
+        timestamp: Date.now(),
+      });
+    }
+
+    return result;
+  }
+
+  private async handleDiffResolve(
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const sessionId =
+      typeof params.sessionId === "string" ? params.sessionId : "";
+    const path = typeof params.path === "string" ? params.path : "";
+    const hunkId = typeof params.hunkId === "string" ? params.hunkId : "";
+    const resolution = params.resolution;
+    const comment =
+      typeof params.comment === "string" ? params.comment : undefined;
+
+    if (
+      !sessionId ||
+      !path ||
+      !hunkId ||
+      (resolution !== "accepted" && resolution !== "rejected") ||
+      (params.comment !== undefined && typeof params.comment !== "string")
+    ) {
+      throw {
+        code: JSON_RPC_ERRORS.INVALID_PARAMS,
+        message:
+          "diff/resolve requires sessionId, path, hunkId, and resolution (accepted|rejected)",
+      };
+    }
+
+    this.ensureSession(sessionId);
+
+    this.eventBus.emit({
+      type: "diff.hunk_resolved",
+      sessionId,
+      path,
+      hunkId,
+      resolution,
+      ...(comment !== undefined ? { comment } : {}),
+      timestamp: Date.now(),
+    });
+
+    if (this.onDiffResolve) {
+      await this.onDiffResolve({
+        sessionId,
+        path,
+        hunkId,
+        resolution,
+        ...(comment !== undefined ? { comment } : {}),
+      });
+    }
+
+    return {
+      ok: true,
+      sessionId,
+      path,
+      hunkId,
+      resolution,
+      ...(comment !== undefined ? { comment } : {}),
+    };
   }
 
   private async handleSessionPrompt(
@@ -676,12 +1082,7 @@ export class AcpAdapter {
       };
     }
 
-    const session = this.sessions.get(sessionId) ?? {
-      sessionId,
-      workspaceDir: this.workspaceDir,
-      createdAt: Date.now(),
-    };
-    this.sessions.set(sessionId, session);
+    const session = this.ensureSession(sessionId);
 
     const controller = new AbortController();
     let set = this.activeControllers.get(sessionId);
@@ -693,10 +1094,87 @@ export class AcpAdapter {
 
     try {
       const execute = async (): Promise<AcpPromptResult> => {
+        this.activePromptSessions.add(sessionId);
+        this.lastTurnDiagnostics = new Map();
+        const turnTouchedUris = new Set<string>();
+        let syncingLspUri: string | null = null;
+        let emittedForSyncingUri = false;
+
+        const recordAndEmitDiagnostics = (
+          uri: string,
+          diagnostics: LspDiagnostic[],
+        ) => {
+          const summary = this.lspClient?.getDiagnosticsSummary(uri) ?? "";
+          const cloned = [...diagnostics];
+          this.lastTurnDiagnostics.set(uri, {
+            uri,
+            summary,
+            diagnostics: cloned,
+          });
+          if (cloned.length > 0) {
+            this.sendNotification("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "diagnostics",
+                uri,
+                summary,
+                diagnostics: cloned,
+              },
+            });
+          }
+        };
+
+        const unsubLsp: Unsubscribe | null = this.lspClient
+          ? this.lspClient.onDiagnostics((uri, diagnostics) => {
+              if (!turnTouchedUris.has(uri) && syncingLspUri !== uri) {
+                return;
+              }
+              if (syncingLspUri === uri) {
+                emittedForSyncingUri = true;
+              }
+              recordAndEmitDiagnostics(uri, diagnostics);
+            })
+          : null;
+
         const unsub: Unsubscribe = this.eventBus.subscribe(
           { type: "*", sessionId },
           (event: HarnessEvent) => {
             this.forwardEventAsSessionUpdate(sessionId, event);
+            if (event.type === "diff.proposed" && this.lspClient) {
+              const uri = toFileUri(session.workspaceDir, event.path);
+              turnTouchedUris.add(uri);
+              syncingLspUri = uri;
+              emittedForSyncingUri = false;
+              try {
+                const prevVersion = this.lspDocVersions.get(uri);
+                if (prevVersion === undefined) {
+                  this.lspDocVersions.set(uri, 1);
+                  this.lspClient.didOpen({
+                    uri,
+                    languageId: inferLanguageId(uri),
+                    version: 1,
+                    text: event.after,
+                  });
+                } else {
+                  const nextVersion = prevVersion + 1;
+                  this.lspDocVersions.set(uri, nextVersion);
+                  this.lspClient.didChange({
+                    uri,
+                    version: nextVersion,
+                    text: event.after,
+                  });
+                }
+                this.lspClient.didSave(uri, event.after);
+                if (!emittedForSyncingUri) {
+                  const currentDiags = this.lspClient.getDiagnostics(uri);
+                  if (currentDiags.length > 0) {
+                    recordAndEmitDiagnostics(uri, currentDiags);
+                  }
+                }
+              } finally {
+                syncingLspUri = null;
+              }
+            }
           },
         );
         try {
@@ -725,6 +1203,8 @@ export class AcpAdapter {
           throw new Error("AcpAdapter requires either engine or onPrompt");
         } finally {
           unsub();
+          unsubLsp?.();
+          this.activePromptSessions.delete(sessionId);
         }
       };
 
@@ -829,6 +1309,62 @@ export class AcpAdapter {
             status: event.ok ? "completed" : "failed",
             rawOutput: event.resultPreview,
             error: event.error,
+          },
+        });
+        return;
+      }
+
+      case "diff.proposed": {
+        this.sendNotification("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "diff_preview",
+            path: event.path,
+            unifiedDiff: event.unifiedDiff,
+            hunks: event.hunks,
+            before: event.before,
+            after: event.after,
+            turnId: event.turnId,
+          },
+        });
+        return;
+      }
+
+      case "checkpoint.created": {
+        this.sendNotification("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "checkpoint_created",
+            checkpointId: event.checkpointId,
+            entryId: event.entryId,
+            postTurnCommitHash: event.postTurnCommitHash,
+          },
+        });
+        return;
+      }
+
+      case "session.rewound": {
+        this.sendNotification("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "checkpoint_restored",
+            targetCheckpointId: event.targetCheckpointId,
+            scope: event.scope,
+            newHeadEntryId: event.newHeadEntryId,
+          },
+        });
+        return;
+      }
+
+      case "diff.hunk_resolved": {
+        this.sendNotification("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "diff_hunk_resolved",
+            path: event.path,
+            hunkId: event.hunkId,
+            resolution: event.resolution,
+            ...(event.comment !== undefined ? { comment: event.comment } : {}),
           },
         });
         return;

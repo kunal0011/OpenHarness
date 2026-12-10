@@ -2,6 +2,7 @@ export * from "./cli/commands";
 export * from "./cli/App";
 export * from "./rpc/json-rpc-server";
 export * from "./acp/acp-adapter";
+export * from "./acp/ide-bridge";
 export * from "./acp/lsp-client";
 export * from "./web/web-ui";
 export * from "./messaging/chunker";

@@ -40,10 +40,31 @@ export interface LspDidOpenParams {
   text: string;
 }
 
-export interface LspDidChangeParams {
-  uri: string;
-  version: number;
+export interface LspContentChangeEvent {
   text: string;
+  range?: LspRange;
+  rangeLength?: number;
+}
+
+export type LspDidChangeParams =
+  | {
+      uri: string;
+      version: number;
+      text: string;
+      contentChanges?: never;
+    }
+  | {
+      uri: string;
+      version: number;
+      contentChanges: LspContentChangeEvent[];
+      text?: never;
+    };
+
+export type LspFileChangeType = 1 | 2 | 3;
+
+export interface LspFileChangeEvent {
+  uri: string;
+  type: LspFileChangeType;
 }
 
 export interface LspClientOptions {
@@ -72,10 +93,19 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const SEVERITY_LABELS: Record<number, string> = {
+  1: "error",
+  2: "warning",
+  3: "info",
+  4: "hint",
+};
+
 /**
  * Lightweight LSP stdio JSON-RPC 2.0 client using `Content-Length` framing.
- * Supports `initialize`, `textDocument/didOpen`, `textDocument/didChange`,
- * `textDocument/didClose`, and collects `textDocument/publishDiagnostics`.
+ * Supports `initialize`, `textDocument/didOpen`, `textDocument/didChange`
+ * (full-text and incremental `syncKind: 2`), `textDocument/didSave`,
+ * `textDocument/didClose`, `workspace/didChangeWatchedFiles`, and collects
+ * `textDocument/publishDiagnostics`.
  */
 export class LspClient {
   private input: NodeJS.ReadableStream | null;
@@ -86,6 +116,7 @@ export class LspClient {
   private readonly requestTimeoutMs: number;
 
   private child: ChildProcess | null = null;
+  private spawnError: Error | null = null;
   private started = false;
   private closed = false;
   private nextId = 1;
@@ -96,6 +127,7 @@ export class LspClient {
   private readonly listeners = new Set<DiagnosticsListener>();
   private onDataHandler: ((chunk: Buffer | string) => void) | null = null;
   private onCloseHandler: (() => void) | null = null;
+  private onChildErrorHandler: ((err: Error) => void) | null = null;
 
   constructor(options: LspClientOptions = {}) {
     this.input = options.input ?? null;
@@ -116,10 +148,27 @@ export class LspClient {
           "LspClient requires either (input & output) streams or a command to spawn",
         );
       }
-      this.child = spawn(this.command, this.args, {
-        cwd: this.cwd,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+      this.spawnError = null;
+      try {
+        this.child = spawn(this.command, this.args, {
+          cwd: this.cwd,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      } catch (err) {
+        const spawnErr = err instanceof Error ? err : new Error(String(err));
+        this.spawnError = spawnErr;
+        this.failAllPending(spawnErr);
+        return;
+      }
+
+      this.child.stderr?.resume();
+      this.onChildErrorHandler = (err: Error) => {
+        this.spawnError = err;
+        this.failAllPending(err);
+      };
+      this.child.on("error", this.onChildErrorHandler);
+      this.child.stdin?.on("error", this.onChildErrorHandler);
+
       this.input = this.child.stdout;
       this.output = this.child.stdin;
     }
@@ -134,12 +183,13 @@ export class LspClient {
     };
 
     this.onCloseHandler = () => {
-      this.failAllPending(new Error("LSP transport closed"));
+      this.failAllPending(this.spawnError ?? new Error("LSP transport closed"));
     };
 
     this.input!.on("data", this.onDataHandler);
     this.input!.on("close", this.onCloseHandler);
     this.input!.on("end", this.onCloseHandler);
+    this.child?.on("close", this.onCloseHandler);
   }
 
   /** Sends LSP `initialize` request and follows up with the `initialized` notification. */
@@ -174,14 +224,33 @@ export class LspClient {
     });
   }
 
-  /** Notifies the language server of full document text changes. */
+  /** Notifies the language server of full-text or incremental (`syncKind: 2`) document changes. */
   didChange(params: LspDidChangeParams): void {
+    const contentChanges: LspContentChangeEvent[] =
+      params.contentChanges !== undefined
+        ? params.contentChanges
+        : [{ text: params.text }];
     this.sendNotification("textDocument/didChange", {
       textDocument: {
         uri: params.uri,
         version: params.version,
       },
-      contentChanges: [{ text: params.text }],
+      contentChanges,
+    });
+  }
+
+  /** Notifies the language server that a document was saved. */
+  didSave(uri: string, text?: string): void {
+    this.sendNotification("textDocument/didSave", {
+      textDocument: { uri },
+      ...(text !== undefined ? { text } : {}),
+    });
+  }
+
+  /** Notifies the language server about watched file creations, changes, or deletions. */
+  didChangeWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void {
+    this.sendNotification("workspace/didChangeWatchedFiles", {
+      changes,
     });
   }
 
@@ -204,6 +273,20 @@ export class LspClient {
   /** Returns the latest diagnostics published for `uri`. */
   getDiagnostics(uri: string): LspDiagnostic[] {
     return [...(this.diagnostics.get(uri) ?? [])];
+  }
+
+  /** Returns a concise `line:col severity: message` summary of diagnostics for `uri`. */
+  getDiagnosticsSummary(uri: string): string {
+    const list = this.diagnostics.get(uri) ?? [];
+    if (list.length === 0) return "";
+    return list
+      .map((diag) => {
+        const line = diag.range.start.line + 1;
+        const col = diag.range.start.character + 1;
+        const severity = SEVERITY_LABELS[diag.severity ?? 1] ?? "error";
+        return `${line}:${col} ${severity}: ${diag.message}`;
+      })
+      .join("\n");
   }
 
   /** Returns a snapshot of all collected diagnostics keyed by document URI. */
@@ -245,13 +328,26 @@ export class LspClient {
 
     this.failAllPending(new Error("LSP client shut down"));
 
-    if (this.child && !this.child.killed) {
-      this.child.kill();
+    if (this.child) {
+      if (this.onChildErrorHandler) {
+        this.child.off("error", this.onChildErrorHandler);
+        this.child.stdin?.off("error", this.onChildErrorHandler);
+      }
+      if (this.onCloseHandler) {
+        this.child.off("close", this.onCloseHandler);
+      }
+      if (!this.child.killed) {
+        this.child.kill();
+      }
       this.child = null;
     }
+    this.onChildErrorHandler = null;
   }
 
   sendRequest(method: string, params?: unknown): Promise<unknown> {
+    if (this.spawnError) {
+      return Promise.reject(this.spawnError);
+    }
     if (!this.output || this.closed) {
       return Promise.reject(new Error("LSP client is not connected"));
     }
