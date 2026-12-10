@@ -73,7 +73,6 @@ export class DockerBackend implements SandboxBackend {
   async exec(cmd: string, opts: SandboxExecOptions = {}): Promise<SandboxExecResult> {
     const argv = this.buildCommand(cmd, opts);
     const res = await this.spawn(argv, {
-      cwd: opts.cwd,
       env: sanitizeSandboxEnv(opts.env),
       timeoutMs: opts.timeoutMs ?? 30_000,
       maxOutputBytes: opts.maxOutputBytes ?? 1_048_576,

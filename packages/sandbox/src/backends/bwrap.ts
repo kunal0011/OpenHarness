@@ -42,6 +42,8 @@ export class BwrapBackend implements SandboxBackend {
       "/proc",
       "--dev",
       "/dev",
+      "--tmpfs",
+      "/tmp",
       "--ro-bind",
       "/usr",
       "/usr",
@@ -51,6 +53,9 @@ export class BwrapBackend implements SandboxBackend {
       "--ro-bind",
       "/lib",
       "/lib",
+      "--ro-bind-try",
+      "/lib64",
+      "/lib64",
     ];
 
     if (opts.allowNetwork === true) {

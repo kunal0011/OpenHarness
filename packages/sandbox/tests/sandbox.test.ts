@@ -244,16 +244,27 @@ describe("SandboxBackends", () => {
     expect(capturedCmd[0]).toBe("bwrap");
     expect(capturedCmd).toContain("--unshare-all");
     expect(capturedCmd).not.toContain("--share-net");
+    expect(capturedCmd).toContain("--tmpfs");
+    expect(capturedCmd.slice(capturedCmd.indexOf("--tmpfs"), capturedCmd.indexOf("--tmpfs") + 2)).toEqual([
+      "--tmpfs",
+      "/tmp",
+    ]);
+    expect(capturedCmd).toContain("--ro-bind-try");
+    expect(
+      capturedCmd.slice(capturedCmd.indexOf("--ro-bind-try"), capturedCmd.indexOf("--ro-bind-try") + 3),
+    ).toEqual(["--ro-bind-try", "/lib64", "/lib64"]);
     expect(capturedCmd).toContain("--ro-bind");
     expect(capturedCmd).toContain("--bind");
   });
 
-  test("DockerBackend builds hardened docker run command", async () => {
+  test("DockerBackend builds hardened docker run command and omits container cwd from host spawn", async () => {
     let capturedCmd: string[] = [];
+    let capturedSpawnOpts: Record<string, unknown> | undefined;
     const backend = new DockerBackend({
       image: "alpine:3.20",
-      spawn: (cmd) => {
+      spawn: (cmd, spawnOpts) => {
         capturedCmd = cmd;
+        capturedSpawnOpts = spawnOpts as Record<string, unknown>;
         return {
           exitCode: 0,
           stdout: "docker-ok\n",
@@ -277,6 +288,9 @@ describe("SandboxBackends", () => {
     expect(capturedCmd).toContain("--cap-drop=ALL");
     expect(capturedCmd).toContain("--read-only");
     expect(capturedCmd).toContain("alpine:3.20");
+    expect(capturedCmd.slice(capturedCmd.indexOf("-w"), capturedCmd.indexOf("-w") + 2)).toEqual(["-w", "/app"]);
+    expect(capturedSpawnOpts?.cwd).toBeUndefined();
+    expect("cwd" in (capturedSpawnOpts ?? {})).toBe(false);
   });
 
   test("MicroVmBackend delegates to pluggable provider", async () => {
