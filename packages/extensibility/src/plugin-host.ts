@@ -1,4 +1,6 @@
 import type { PermissionDecision, SessionId, ToolCallId, TurnId } from "@harness/core";
+import type { UserConfigOption } from "./schemas";
+import type { TokenVault } from "./token-vault";
 
 export interface PreToolCallContext {
   sessionId: SessionId;
@@ -124,11 +126,91 @@ function isHarnessPlugin(value: unknown): value is HarnessPlugin {
   );
 }
 
+export interface RoutedUserConfigResult {
+  nonSensitive: Record<string, unknown>;
+  storedSecretKeys: string[];
+}
+
+/**
+ * Validates plugin `userConfig` values against `schema`, stores `sensitive: true`
+ * entries strictly inside {@link TokenVault} (`plugin:<pluginId>`), and returns only
+ * non-sensitive values.
+ */
+export function routePluginUserConfig(
+  pluginId: string,
+  schema: Record<string, UserConfigOption>,
+  values: Record<string, unknown>,
+  tokenVault: TokenVault,
+): RoutedUserConfigResult {
+  const nonSensitive: Record<string, unknown> = {};
+  const storedSecretKeys: string[] = [];
+
+  for (const [key, option] of Object.entries(schema)) {
+    const val = values[key] !== undefined ? values[key] : option.default;
+
+    if (val === undefined || val === null || val === "") {
+      if (option.required) {
+        throw new Error(
+          `Missing required userConfig field '${key}' for plugin '${pluginId}'`,
+        );
+      }
+      continue;
+    }
+
+    if (
+      (option.type === "string" ||
+        option.type === "file" ||
+        option.type === "directory") &&
+      typeof val !== "string"
+    ) {
+      throw new Error(
+        `Invalid userConfig '${key}' for plugin '${pluginId}': expected string`,
+      );
+    }
+    if (option.type === "number" && typeof val !== "number") {
+      throw new Error(
+        `Invalid userConfig '${key}' for plugin '${pluginId}': expected number`,
+      );
+    }
+    if (option.type === "boolean" && typeof val !== "boolean") {
+      throw new Error(
+        `Invalid userConfig '${key}' for plugin '${pluginId}': expected boolean`,
+      );
+    }
+    if (option.enum && !option.enum.includes(val as string | number)) {
+      throw new Error(
+        `Invalid userConfig '${key}' for plugin '${pluginId}': expected one of ${option.enum.join(", ")}`,
+      );
+    }
+    if (option.pattern && typeof val === "string") {
+      if (!new RegExp(option.pattern).test(val)) {
+        throw new Error(
+          `Invalid userConfig '${key}' for plugin '${pluginId}': failed pattern '${option.pattern}'`,
+        );
+      }
+    }
+
+    if (option.sensitive) {
+      tokenVault.storeToken({
+        connectorId: `plugin:${pluginId}`,
+        userId: key,
+        accessToken: String(val),
+      });
+      storedSecretKeys.push(key);
+    } else {
+      nonSensitive[key] = val;
+    }
+  }
+
+  return { nonSensitive, storedSecretKeys };
+}
+
 /**
  * Loads TypeScript plugins and executes lifecycle hooks in registration order.
  */
 export class PluginHost {
   private readonly plugins = new Map<string, HarnessPlugin>();
+  private readonly bundlePlugins = new Map<string, Set<string>>();
 
   registerPlugin(plugin: HarnessPlugin): void {
     const name = plugin.name.trim();
@@ -139,7 +221,73 @@ export class PluginHost {
   }
 
   unregisterPlugin(name: string): boolean {
-    return this.plugins.delete(name);
+    const deleted = this.plugins.delete(name);
+    if (deleted) {
+      for (const [bundleId, names] of this.bundlePlugins.entries()) {
+        names.delete(name);
+        if (names.size === 0) {
+          this.bundlePlugins.delete(bundleId);
+        }
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Atomically replaces all plugins previously registered under `bundleId`.
+   * Validates the incoming bundle before pruning previous entries.
+   */
+  registerPluginBundle(bundleId: string, plugins: HarnessPlugin[]): void {
+    const trimmedBundleId = bundleId.trim();
+    if (!trimmedBundleId) {
+      throw new Error("Bundle ID must be a non-empty string");
+    }
+
+    const validatedNames: string[] = [];
+    for (const plugin of plugins) {
+      if (!isHarnessPlugin(plugin)) {
+        throw new Error(
+          `Bundle "${trimmedBundleId}" contains an invalid HarnessPlugin`,
+        );
+      }
+      validatedNames.push(plugin.name.trim());
+    }
+
+    this.prunePluginBundle(trimmedBundleId);
+
+    const registeredSet = new Set<string>();
+    for (let i = 0; i < plugins.length; i++) {
+      const plugin = plugins[i]!;
+      const name = validatedNames[i]!;
+      this.registerPlugin(plugin);
+      registeredSet.add(name);
+    }
+    if (registeredSet.size > 0) {
+      this.bundlePlugins.set(trimmedBundleId, registeredSet);
+    }
+  }
+
+  /** Unregisters all plugins belonging to `bundleId` and returns the count removed. */
+  prunePluginBundle(bundleId: string): number {
+    const names = this.bundlePlugins.get(bundleId);
+    if (!names) {
+      return 0;
+    }
+    let removed = 0;
+    for (const name of Array.from(names)) {
+      if (this.plugins.delete(name)) {
+        removed += 1;
+      }
+    }
+    this.bundlePlugins.delete(bundleId);
+    return removed;
+  }
+
+  /** Clears all plugins registered through {@link registerPluginBundle}. */
+  clearRegisteredPluginHooks(): void {
+    for (const bundleId of Array.from(this.bundlePlugins.keys())) {
+      this.prunePluginBundle(bundleId);
+    }
   }
 
   listPlugins(): readonly HarnessPlugin[] {

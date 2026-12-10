@@ -49,6 +49,7 @@ export {
 
 export {
   PluginHost,
+  routePluginUserConfig,
   type ChatParamsContext,
   type ChatParamsHookResult,
   type ChatParamsOutcome,
@@ -61,6 +62,7 @@ export {
   type PreToolCallContext,
   type PreToolCallHookResult,
   type PreToolCallOutcome,
+  type RoutedUserConfigResult,
   type SessionCompactingContext,
   type SessionCompactingHookResult,
   type SessionCompactingOutcome,
@@ -165,3 +167,23 @@ export {
   type SearchCatalogFilters,
   type VerifyInstalledResult,
 } from "./marketplace-manager";
+
+export {
+  AgentRegistry,
+  parseAgentMarkdown,
+  type AgentSourceTier,
+  type DiscoverAgentsOptions,
+  type ParseAgentMarkdownOptions,
+  type RegisteredAgent,
+} from "./agent-registry";
+
+export {
+  McpbLoader,
+  McpbManifestSchema,
+  ZipSlipError,
+  interpolatePluginVars,
+  type McpbManifest,
+  type McpbUnpackOptions,
+  type McpbUnpackResult,
+  type PluginVarContext,
+} from "./mcpb-loader";
