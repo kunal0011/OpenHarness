@@ -1,0 +1,569 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import type { ChannelSource, SessionId } from "@harness/core";
+
+export interface SessionRecord {
+  id: SessionId;
+  title: string | null;
+  channel: ChannelSource;
+  workspaceDir: string | null;
+  headEntryId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  metadata: Record<string, unknown> | null;
+}
+
+export interface CreateSessionInput {
+  id?: SessionId;
+  title?: string | null;
+  channel?: ChannelSource;
+  workspaceDir?: string | null;
+  headEntryId?: string | null;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface UpdateSessionInput {
+  title?: string | null;
+  channel?: ChannelSource;
+  workspaceDir?: string | null;
+  headEntryId?: string | null;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface IndexMessageInput {
+  sessionId: SessionId;
+  entryId: string;
+  role: string;
+  content: string;
+  createdAt?: number;
+}
+
+export interface SessionSearchOptions {
+  sessionId?: SessionId;
+  limit?: number;
+}
+
+export interface SessionSearchResult {
+  sessionId: SessionId;
+  entryId: string;
+  role: string;
+  content: string;
+  snippet: string;
+  rank: number;
+  createdAt: number;
+}
+
+export type PairingStatus = "pending" | "approved" | "rejected" | "expired";
+
+export interface AuthPairingRecord {
+  id: string;
+  channel: ChannelSource;
+  peerId: string;
+  code: string | null;
+  status: PairingStatus;
+  expiresAt: number;
+  createdAt: number;
+  approvedAt: number | null;
+  metadata: Record<string, unknown> | null;
+}
+
+export interface CreatePairingInput {
+  channel: ChannelSource;
+  peerId: string;
+  code: string;
+  expiresAt: number;
+  metadata?: Record<string, unknown> | null;
+}
+
+interface SessionRow {
+  id: string;
+  title: string | null;
+  channel: string;
+  workspace_dir: string | null;
+  head_entry_id: string | null;
+  created_at: number;
+  updated_at: number;
+  metadata: string | null;
+}
+
+interface PairingRow {
+  id: string;
+  channel: string;
+  peer_id: string;
+  code: string | null;
+  status: PairingStatus;
+  expires_at: number;
+  created_at: number;
+  approved_at: number | null;
+  metadata: string | null;
+}
+
+interface SearchRow {
+  sessionId: string;
+  entryId: string;
+  role: string;
+  content: string;
+  snippet: string;
+  rank: number;
+  createdAt: number;
+}
+
+function parseMetadata(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mapSessionRow(row: SessionRow): SessionRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    channel: row.channel as ChannelSource,
+    workspaceDir: row.workspace_dir,
+    headEntryId: row.head_entry_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    metadata: parseMetadata(row.metadata),
+  };
+}
+
+function mapPairingRow(row: PairingRow): AuthPairingRecord {
+  return {
+    id: row.id,
+    channel: row.channel as ChannelSource,
+    peerId: row.peer_id,
+    code: row.code,
+    status: row.status,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    approvedAt: row.approved_at,
+    metadata: parseMetadata(row.metadata),
+  };
+}
+
+/**
+ * Escapes arbitrary user search text into a safe FTS5 query string
+ * when raw FTS5 syntax fails to parse.
+ */
+function toSafeFtsQuery(raw: string): string {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((token) => token.replace(/"/g, '""').trim())
+    .filter((token) => token.length > 0);
+  if (tokens.length === 0) return "";
+  return tokens.map((token) => `"${token}"`).join(" ");
+}
+
+/**
+ * SQLite-backed persistence store using WAL mode (`busy_timeout=5000`),
+ * FTS5 full-text message search, session metadata, and DM auth pairing state.
+ */
+export class SqliteStore {
+  private readonly db: Database;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.db = new Database(dbPath, { create: true });
+
+    // Set busy_timeout first so concurrent initialization waits instead of failing immediately.
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        channel TEXT NOT NULL DEFAULT 'cli',
+        workspace_dir TEXT,
+        head_entry_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        metadata TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
+        ON sessions(updated_at DESC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        session_id UNINDEXED,
+        entry_id UNINDEXED,
+        role UNINDEXED,
+        content,
+        created_at UNINDEXED,
+        tokenize = 'porter unicode61'
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_pairing (
+        id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
+        code TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        approved_at INTEGER,
+        metadata TEXT,
+        UNIQUE(channel, peer_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_auth_pairing_code
+        ON auth_pairing(code);
+
+      CREATE INDEX IF NOT EXISTS idx_auth_pairing_status
+        ON auth_pairing(status);
+    `);
+  }
+
+  /** Returns active SQLite WAL and busy_timeout pragma values. */
+  getPragmas(): { journalMode: string; busyTimeout: number } {
+    const jm = this.db
+      .query<{ journal_mode: string }, []>("PRAGMA journal_mode;")
+      .get();
+    const bt = this.db
+      .query<{ timeout: number }, []>("PRAGMA busy_timeout;")
+      .get();
+    return {
+      journalMode: (jm?.journal_mode ?? "").toLowerCase(),
+      busyTimeout: bt?.timeout ?? 0,
+    };
+  }
+
+  /** Creates a new session record and returns it. */
+  createSession(input: CreateSessionInput = {}): SessionRecord {
+    const now = Date.now();
+    const id = input.id ?? crypto.randomUUID();
+    const title = input.title ?? null;
+    const channel = input.channel ?? "cli";
+    const workspaceDir = input.workspaceDir ?? null;
+    const headEntryId = input.headEntryId ?? null;
+    const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
+
+    this.db
+      .query(
+        `INSERT INTO sessions (id, title, channel, workspace_dir, head_entry_id, created_at, updated_at, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        title,
+        channel,
+        workspaceDir,
+        headEntryId,
+        now,
+        now,
+        metadataJson,
+      );
+
+    return {
+      id,
+      title,
+      channel,
+      workspaceDir,
+      headEntryId,
+      createdAt: now,
+      updatedAt: now,
+      metadata: input.metadata ?? null,
+    };
+  }
+
+  /** Fetches a session by ID, or null if not found. */
+  getSession(id: SessionId): SessionRecord | null {
+    const row = this.db
+      .query<SessionRow, [string]>("SELECT * FROM sessions WHERE id = ?")
+      .get(id);
+    return row ? mapSessionRow(row) : null;
+  }
+
+  /** Lists sessions ordered by most recently updated. */
+  listSessions(limit = 50): SessionRecord[] {
+    const rows = this.db
+      .query<SessionRow, [number]>(
+        "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?",
+      )
+      .all(limit);
+    return rows.map(mapSessionRow);
+  }
+
+  /** Updates mutable fields on an existing session and returns the updated record. */
+  updateSession(
+    id: SessionId,
+    patch: UpdateSessionInput,
+  ): SessionRecord | null {
+    const existing = this.getSession(id);
+    if (!existing) return null;
+
+    const now = Date.now();
+    const title = patch.title !== undefined ? patch.title : existing.title;
+    const channel = patch.channel !== undefined ? patch.channel : existing.channel;
+    const workspaceDir =
+      patch.workspaceDir !== undefined
+        ? patch.workspaceDir
+        : existing.workspaceDir;
+    const headEntryId =
+      patch.headEntryId !== undefined ? patch.headEntryId : existing.headEntryId;
+    const metadata =
+      patch.metadata !== undefined ? patch.metadata : existing.metadata;
+
+    this.db
+      .query(
+        `UPDATE sessions
+         SET title = ?, channel = ?, workspace_dir = ?, head_entry_id = ?, updated_at = ?, metadata = ?
+         WHERE id = ?`,
+      )
+      .run(
+        title,
+        channel,
+        workspaceDir,
+        headEntryId,
+        now,
+        metadata ? JSON.stringify(metadata) : null,
+        id,
+      );
+
+    return {
+      ...existing,
+      title,
+      channel,
+      workspaceDir,
+      headEntryId,
+      updatedAt: now,
+      metadata,
+    };
+  }
+
+  /** Deletes a session record by ID. Returns true if a row was removed. */
+  deleteSession(id: SessionId): boolean {
+    const result = this.db
+      .query("DELETE FROM sessions WHERE id = ?")
+      .run(id);
+    return result.changes > 0;
+  }
+
+  /**
+   * Indexes or updates a message entry in the FTS5 `messages_fts` virtual table.
+   */
+  indexMessage(input: IndexMessageInput): void {
+    const createdAt = input.createdAt ?? Date.now();
+    const run = this.db.transaction(() => {
+      this.db
+        .query("DELETE FROM messages_fts WHERE entry_id = ?")
+        .run(input.entryId);
+      this.db
+        .query(
+          `INSERT INTO messages_fts (session_id, entry_id, role, content, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.sessionId,
+          input.entryId,
+          input.role,
+          input.content,
+          String(createdAt),
+        );
+    });
+    run();
+  }
+
+  /** Removes all indexed FTS5 messages for a session. */
+  removeSessionMessages(sessionId: SessionId): number {
+    const result = this.db
+      .query("DELETE FROM messages_fts WHERE session_id = ?")
+      .run(sessionId);
+    return result.changes;
+  }
+
+  /**
+   * Performs FTS5 full-text search across indexed session messages.
+   * Gracefully falls back to quoted-token matching if raw FTS5 syntax fails.
+   */
+  sessionSearch(
+    query: string,
+    options: SessionSearchOptions = {},
+  ): SessionSearchResult[] {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+
+    const limit = options.limit ?? 20;
+    const sessionFilter = options.sessionId ?? null;
+
+    const runQuery = (ftsExpr: string): SessionSearchResult[] => {
+      if (!ftsExpr) return [];
+      const rows = this.db
+        .query<SearchRow, [string, string | null, string | null, number]>(
+          `SELECT
+             session_id AS sessionId,
+             entry_id AS entryId,
+             role,
+             content,
+             snippet(messages_fts, 3, '[', ']', '...', 16) AS snippet,
+             bm25(messages_fts) AS rank,
+             CAST(created_at AS INTEGER) AS createdAt
+           FROM messages_fts
+           WHERE messages_fts MATCH ?
+             AND (? IS NULL OR session_id = ?)
+           ORDER BY rank ASC
+           LIMIT ?`,
+        )
+        .all(ftsExpr, sessionFilter, sessionFilter, limit);
+      return rows;
+    };
+
+    try {
+      return runQuery(trimmed);
+    } catch {
+      const safeExpr = toSafeFtsQuery(trimmed);
+      if (!safeExpr) return [];
+      try {
+        return runQuery(safeExpr);
+      } catch {
+        return [];
+      }
+    }
+  }
+
+  /** Creates or refreshes a pending DM pairing request for a channel/peer pair. */
+  createPairingRequest(input: CreatePairingInput): AuthPairingRecord {
+    const now = Date.now();
+    const id = crypto.randomUUID();
+    const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
+
+    this.db
+      .query(
+        `INSERT INTO auth_pairing (id, channel, peer_id, code, status, expires_at, created_at, approved_at, metadata)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, ?)
+         ON CONFLICT(channel, peer_id) DO UPDATE SET
+           code = excluded.code,
+           status = 'pending',
+           expires_at = excluded.expires_at,
+           created_at = excluded.created_at,
+           approved_at = NULL,
+           metadata = excluded.metadata`,
+      )
+      .run(
+        id,
+        input.channel,
+        input.peerId,
+        input.code,
+        input.expiresAt,
+        now,
+        metadataJson,
+      );
+
+    const record = this.getPairing(input.channel, input.peerId);
+    if (!record) {
+      throw new Error("Failed to persist pairing request");
+    }
+    return record;
+  }
+
+  /**
+   * Approves a pending pairing code if it has not expired.
+   * Clears the one-time code upon approval and returns the updated record, or null.
+   */
+  approvePairingCode(
+    code: string,
+    now = Date.now(),
+  ): AuthPairingRecord | null {
+    const approve = this.db.transaction((): AuthPairingRecord | null => {
+      const row = this.db
+        .query<PairingRow, [string]>(
+          "SELECT * FROM auth_pairing WHERE code = ? AND status = 'pending'",
+        )
+        .get(code);
+      if (!row) return null;
+
+      if (row.expires_at <= now) {
+        this.db
+          .query(
+            "UPDATE auth_pairing SET status = 'expired', code = NULL WHERE id = ?",
+          )
+          .run(row.id);
+        return null;
+      }
+
+      this.db
+        .query(
+          "UPDATE auth_pairing SET status = 'approved', approved_at = ?, code = NULL WHERE id = ?",
+        )
+        .run(now, row.id);
+
+      const updated = this.db
+        .query<PairingRow, [string]>("SELECT * FROM auth_pairing WHERE id = ?")
+        .get(row.id);
+      return updated ? mapPairingRow(updated) : null;
+    });
+
+    return approve();
+  }
+
+  /** Marks a peer's pairing record as rejected/revoked. */
+  rejectPairing(channel: ChannelSource, peerId: string): boolean {
+    const result = this.db
+      .query(
+        "UPDATE auth_pairing SET status = 'rejected', code = NULL WHERE channel = ? AND peer_id = ?",
+      )
+      .run(channel, peerId);
+    return result.changes > 0;
+  }
+
+  /** Returns the pairing record for a specific channel + peer, or null. */
+  getPairing(
+    channel: ChannelSource,
+    peerId: string,
+  ): AuthPairingRecord | null {
+    const row = this.db
+      .query<PairingRow, [string, string]>(
+        "SELECT * FROM auth_pairing WHERE channel = ? AND peer_id = ?",
+      )
+      .get(channel, peerId);
+    return row ? mapPairingRow(row) : null;
+  }
+
+  /** Returns true only if the peer has an approved pairing record. */
+  isPeerAllowed(channel: ChannelSource, peerId: string): boolean {
+    const row = this.db
+      .query<{ status: PairingStatus }, [string, string]>(
+        "SELECT status FROM auth_pairing WHERE channel = ? AND peer_id = ?",
+      )
+      .get(channel, peerId);
+    return row?.status === "approved";
+  }
+
+  /** Lists pairing records, optionally filtered by status. */
+  listPairings(status?: PairingStatus): AuthPairingRecord[] {
+    const rows = status
+      ? this.db
+          .query<PairingRow, [PairingStatus]>(
+            "SELECT * FROM auth_pairing WHERE status = ? ORDER BY created_at DESC",
+          )
+          .all(status)
+      : this.db
+          .query<PairingRow, []>(
+            "SELECT * FROM auth_pairing ORDER BY created_at DESC",
+          )
+          .all();
+    return rows.map(mapPairingRow);
+  }
+
+  /** Closes the underlying SQLite connection. */
+  close(): void {
+    this.db.close();
+  }
+}

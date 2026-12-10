@@ -1,0 +1,394 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { JsonlTree, ShadowGit, SqliteStore } from "../src/index";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && existsSync(dir)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("SqliteStore", () => {
+  it("configures WAL mode and busy_timeout=5000 and supports concurrent reads/writes", async () => {
+    const dir = makeTempDir("harness-sqlite-");
+    const dbPath = join(dir, "harness.db");
+
+    const writerA = new SqliteStore(dbPath);
+    const writerB = new SqliteStore(dbPath);
+    const reader = new SqliteStore(dbPath);
+
+    try {
+      expect(writerA.getPragmas()).toEqual({
+        journalMode: "wal",
+        busyTimeout: 5000,
+      });
+      expect(writerB.getPragmas().busyTimeout).toBe(5000);
+
+      // Interleaved concurrent writes & reads across separate connections
+      await Promise.all([
+        Promise.resolve().then(() => {
+          for (let i = 0; i < 25; i++) {
+            writerA.createSession({
+              id: `session-a-${i}`,
+              title: `Alpha ${i}`,
+              channel: "cli",
+              workspaceDir: dir,
+            });
+          }
+        }),
+        Promise.resolve().then(() => {
+          for (let i = 0; i < 25; i++) {
+            writerB.createSession({
+              id: `session-b-${i}`,
+              title: `Beta ${i}`,
+              channel: "telegram",
+              workspaceDir: dir,
+            });
+          }
+        }),
+        Promise.resolve().then(() => {
+          // Concurrent reads while writes occur
+          return reader.listSessions(100);
+        }),
+      ]);
+
+      const sessions = reader.listSessions(100);
+      expect(sessions).toHaveLength(50);
+
+      const one = reader.getSession("session-a-12");
+      expect(one?.title).toBe("Alpha 12");
+      expect(one?.channel).toBe("cli");
+
+      const updated = writerA.updateSession("session-a-12", {
+        title: "Alpha Updated",
+        headEntryId: "entry-99",
+      });
+      expect(updated?.title).toBe("Alpha Updated");
+      expect(updated?.headEntryId).toBe("entry-99");
+    } finally {
+      writerA.close();
+      writerB.close();
+      reader.close();
+    }
+  });
+
+  it("indexes messages in FTS5 and supports sessionSearch with snippets and session filtering", () => {
+    const dir = makeTempDir("harness-fts-");
+    const store = new SqliteStore(join(dir, "fts.db"));
+
+    try {
+      store.createSession({ id: "s1", title: "Auth bug", channel: "cli" });
+      store.createSession({ id: "s2", title: "Shadow git", channel: "tui" });
+
+      store.indexMessage({
+        sessionId: "s1",
+        entryId: "e1",
+        role: "user",
+        content: "Please fix the OAuth token refresh failure in gateway.",
+      });
+      store.indexMessage({
+        sessionId: "s1",
+        entryId: "e2",
+        role: "assistant",
+        content: "Updated PKCE verifier handling and token rotation logic.",
+      });
+      store.indexMessage({
+        sessionId: "s2",
+        entryId: "e3",
+        role: "user",
+        content: "Verify ShadowGit undo restores deleted files cleanly.",
+      });
+
+      const oauthHits = store.sessionSearch("OAuth refresh");
+      expect(oauthHits).toHaveLength(1);
+      expect(oauthHits[0]?.sessionId).toBe("s1");
+      expect(oauthHits[0]?.entryId).toBe("e1");
+      expect(oauthHits[0]?.snippet.length).toBeGreaterThan(0);
+
+      // Punctuation / special characters must not crash FTS5
+      const specialHits = store.sessionSearch("token-rotation C++");
+      expect(Array.isArray(specialHits)).toBe(true);
+
+      // Session filter scopes search
+      store.indexMessage({
+        sessionId: "s2",
+        entryId: "e4",
+        role: "assistant",
+        content: "No token issues remain in shadow git.",
+      });
+      const scoped = store.sessionSearch("token", { sessionId: "s2" });
+      expect(scoped).toHaveLength(1);
+      expect(scoped[0]?.sessionId).toBe("s2");
+      expect(scoped[0]?.entryId).toBe("e4");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("manages auth_pairing requests, expiration, approval, and allowlists", () => {
+    const dir = makeTempDir("harness-pairing-");
+    const store = new SqliteStore(join(dir, "pairing.db"));
+
+    try {
+      const now = 1_000_000;
+      store.createPairingRequest({
+        channel: "telegram",
+        peerId: "tg-user-1",
+        code: "123456",
+        expiresAt: now + 60_000,
+      });
+
+      expect(store.isPeerAllowed("telegram", "tg-user-1")).toBe(false);
+
+      // Expired code cannot be approved
+      store.createPairingRequest({
+        channel: "slack",
+        peerId: "slack-user-2",
+        code: "999999",
+        expiresAt: now - 1,
+      });
+      expect(store.approvePairingCode("999999", now)).toBeNull();
+      expect(store.isPeerAllowed("slack", "slack-user-2")).toBe(false);
+
+      // Valid code approves peer
+      const approved = store.approvePairingCode("123456", now + 1000);
+      expect(approved?.status).toBe("approved");
+      expect(store.isPeerAllowed("telegram", "tg-user-1")).toBe(true);
+
+      // Cannot reuse approved code
+      expect(store.approvePairingCode("123456", now + 2000)).toBeNull();
+
+      // Revoke / reject removes allowlist status
+      expect(store.rejectPairing("telegram", "tg-user-1")).toBe(true);
+      expect(store.isPeerAllowed("telegram", "tg-user-1")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("JsonlTree", () => {
+  it("appends entries, branches via parentId, and returns ordered root-to-leaf branches", () => {
+    const dir = makeTempDir("harness-jsonl-");
+    const treePath = join(dir, "nested", "session.jsonl");
+
+    const tree = new JsonlTree<{ role: string; text: string }>(treePath);
+    const root = tree.appendEntry(null, { role: "user", text: "root prompt" });
+    const a1 = tree.appendEntry(root.id, { role: "assistant", text: "answer A1" });
+    const a2 = tree.appendEntry(a1.id, { role: "user", text: "follow-up A2" });
+
+    // Branch off root independently
+    const b1 = tree.appendEntry(root.id, { role: "assistant", text: "branch B1" });
+
+    expect(tree.getBranch(a2.id).map((n) => n.data.text)).toEqual([
+      "root prompt",
+      "answer A1",
+      "follow-up A2",
+    ]);
+    expect(tree.getBranch(b1.id).map((n) => n.data.text)).toEqual([
+      "root prompt",
+      "branch B1",
+    ]);
+    expect(tree.getBranch("missing-id")).toEqual([]);
+    expect(tree.getLeaves().map((n) => n.id).sort()).toEqual([a2.id, b1.id].sort());
+
+    // Rejects unknown parentId
+    expect(() =>
+      tree.appendEntry("non-existent", { role: "user", text: "orphan" }),
+    ).toThrow();
+
+    // Reloads cleanly from disk in a fresh JsonlTree instance
+    const reloaded = new JsonlTree<{ role: string; text: string }>(treePath);
+    expect(reloaded.getBranch(a2.id).map((n) => n.id)).toEqual([
+      root.id,
+      a1.id,
+      a2.id,
+    ]);
+    expect(reloaded.getChildren(root.id).map((n) => n.id).sort()).toEqual(
+      [a1.id, b1.id].sort(),
+    );
+  });
+});
+
+describe("ShadowGit", () => {
+  async function runGit(cwd: string, args: string[]): Promise<string> {
+    const proc = Bun.spawn(["git", ...args], {
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdout = await new Response(proc.stdout).text();
+    const stderr = await new Response(proc.stderr).text();
+    const code = await proc.exited;
+    if (code !== 0) {
+      throw new Error(`git ${args.join(" ")} failed (${code}): ${stderr}`);
+    }
+    return stdout.trim();
+  }
+
+  it("captures snapshots, undoes, and redoes without touching the user's .git repository", async () => {
+    const root = makeTempDir("harness-shadowgit-");
+    const workspace = join(root, "workspace");
+    const snapshotDir = join(root, "shadow-repo");
+    mkdirSync(workspace, { recursive: true });
+
+    // Initialize a real user git repository inside workspace
+    await runGit(workspace, ["init"]);
+    await runGit(workspace, ["config", "user.name", "User"]);
+    await runGit(workspace, ["config", "user.email", "user@example.com"]);
+    writeFileSync(join(workspace, "app.ts"), "export const version = 1;\n");
+    await runGit(workspace, ["add", "app.ts"]);
+    await runGit(workspace, ["commit", "-m", "initial user commit"]);
+
+    const userHeadBefore = await runGit(workspace, ["rev-parse", "HEAD"]);
+    const userLogCountBefore = await runGit(workspace, [
+      "rev-list",
+      "--count",
+      "HEAD",
+    ]);
+
+    const shadow = new ShadowGit({ snapshotDir });
+
+    // Snapshot 0: initial workspace state
+    const s0 = await shadow.captureSnapshot(workspace, "before edit");
+    expect(s0.index).toBe(0);
+    expect(existsSync(join(workspace, ".git"))).toBe(true);
+
+    // Mutate workspace: edit app.ts and add extra.txt
+    writeFileSync(join(workspace, "app.ts"), "export const version = 2;\n");
+    writeFileSync(join(workspace, "extra.txt"), "added in step 1\n");
+    const s1 = await shadow.captureSnapshot(workspace, "after edit 1");
+    expect(s1.index).toBe(1);
+
+    // Mutate workspace again: edit app.ts and delete extra.txt
+    writeFileSync(join(workspace, "app.ts"), "export const version = 3;\n");
+    rmSync(join(workspace, "extra.txt"));
+    const s2 = await shadow.captureSnapshot(workspace, "after edit 2");
+    expect(s2.index).toBe(2);
+
+    // Undo to s1
+    const undo1 = await shadow.undo();
+    expect(undo1.ok).toBe(true);
+    expect(undo1.index).toBe(1);
+    expect(readFileSync(join(workspace, "app.ts"), "utf8")).toBe(
+      "export const version = 2;\n",
+    );
+    expect(readFileSync(join(workspace, "extra.txt"), "utf8")).toBe(
+      "added in step 1\n",
+    );
+
+    // Undo to s0
+    const undo2 = await shadow.undo();
+    expect(undo2.ok).toBe(true);
+    expect(undo2.index).toBe(0);
+    expect(readFileSync(join(workspace, "app.ts"), "utf8")).toBe(
+      "export const version = 1;\n",
+    );
+    expect(existsSync(join(workspace, "extra.txt"))).toBe(false);
+
+    // Undo past beginning returns ok: false cleanly
+    const undoPastStart = await shadow.undo();
+    expect(undoPastStart.ok).toBe(false);
+
+    // Redo to s1
+    const redo1 = await shadow.redo();
+    expect(redo1.ok).toBe(true);
+    expect(redo1.index).toBe(1);
+    expect(readFileSync(join(workspace, "app.ts"), "utf8")).toBe(
+      "export const version = 2;\n",
+    );
+    expect(existsSync(join(workspace, "extra.txt"))).toBe(true);
+
+    // Redo to s2
+    const redo2 = await shadow.redo();
+    expect(redo2.ok).toBe(true);
+    expect(redo2.index).toBe(2);
+    expect(readFileSync(join(workspace, "app.ts"), "utf8")).toBe(
+      "export const version = 3;\n",
+    );
+    expect(existsSync(join(workspace, "extra.txt"))).toBe(false);
+
+    // Redo past end returns ok: false cleanly
+    const redoPastEnd = await shadow.redo();
+    expect(redoPastEnd.ok).toBe(false);
+
+    // Undo back to s0 restores clean working tree matching user's initial commit
+    await shadow.undo();
+    await shadow.undo();
+    expect(readFileSync(join(workspace, "app.ts"), "utf8")).toBe(
+      "export const version = 1;\n",
+    );
+
+    // Capturing a new snapshot after undo discards the old redo tail
+    writeFileSync(join(workspace, "app.ts"), "export const version = 99;\n");
+    const sBranch = await shadow.captureSnapshot(workspace, "branched edit");
+    expect(sBranch.index).toBe(1);
+    const redoAfterBranch = await shadow.redo();
+    expect(redoAfterBranch.ok).toBe(false);
+
+    // Undo back to s0 again to verify user's git working tree is clean
+    const backToS0 = await shadow.undo();
+    expect(backToS0.ok).toBe(true);
+
+    // User's .git repo must be completely untouched
+    const userHeadAfter = await runGit(workspace, ["rev-parse", "HEAD"]);
+    const userLogCountAfter = await runGit(workspace, [
+      "rev-list",
+      "--count",
+      "HEAD",
+    ]);
+    const userStatusAfter = await runGit(workspace, ["status", "--porcelain"]);
+
+    expect(userHeadAfter).toBe(userHeadBefore);
+    expect(userLogCountAfter).toBe(userLogCountBefore);
+    expect(userStatusAfter).toBe("");
+  });
+
+  it("derives deterministic hashed snapshotDir under baseSnapshotsDir and persists timeline across instances", async () => {
+    const root = makeTempDir("harness-shadowgit-persist-");
+    const workspace = join(root, "ws");
+    const baseSnapshotsDir = join(root, "snapshots");
+    mkdirSync(workspace, { recursive: true });
+
+    writeFileSync(join(workspace, "note.txt"), "v1\n");
+    const shadow1 = new ShadowGit({ baseSnapshotsDir });
+    const s0 = await shadow1.captureSnapshot(workspace, "v1");
+    expect(s0.snapshotDir.startsWith(baseSnapshotsDir)).toBe(true);
+
+    writeFileSync(join(workspace, "note.txt"), "v2\n");
+    await shadow1.captureSnapshot(workspace, "v2");
+
+    // New ShadowGit instance pointing at the same workspace + baseSnapshotsDir
+    const shadow2 = new ShadowGit({
+      workspaceDir: workspace,
+      baseSnapshotsDir,
+    });
+    const history = await shadow2.getHistory();
+    expect(history.commits).toHaveLength(2);
+    expect(history.cursor).toBe(1);
+
+    const undone = await shadow2.undo();
+    expect(undone.ok).toBe(true);
+    expect(readFileSync(join(workspace, "note.txt"), "utf8")).toBe("v1\n");
+  });
+});
