@@ -29,6 +29,7 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
   const defaultSessionId = escapeHtmlAttr(
     options.defaultSessionId ?? "web-default",
   );
+  const basePath = (options.basePath ?? "").replace(/\/+$/, "");
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -285,22 +286,42 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
         }
       }
 
+      const BASE_PATH = ${JSON.stringify(basePath)};
+      const SSE_EVENT_TYPES = [
+        "turn.started",
+        "text.delta",
+        "thinking.delta",
+        "tool.call_started",
+        "tool.call_completed",
+        "permission.requested",
+        "permission.resolved",
+        "turn.completed",
+        "turn.failed",
+        "session.queued",
+        "compaction.triggered",
+        "error",
+      ];
+
       function connectSse() {
         if (sse) sse.close();
         const sid = encodeURIComponent(sessionInput.value.trim());
-        sse = new EventSource("/event" + (sid ? "?sessionId=" + sid : ""));
+        sse = new EventSource(BASE_PATH + "/event" + (sid ? "?sessionId=" + sid : ""));
         sse.onopen = () => { sseDot.className = "dot ok"; };
         sse.onerror = () => { sseDot.className = "dot err"; };
-        sse.onmessage = (msg) => {
+        const onSseEvent = (msg) => {
           try { handleEvent(JSON.parse(msg.data)); } catch {}
         };
+        sse.onmessage = onSseEvent;
+        for (const eventType of SSE_EVENT_TYPES) {
+          sse.addEventListener(eventType, onSseEvent);
+        }
       }
 
       function connectWs() {
         if (ws) ws.close();
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
         const sid = encodeURIComponent(sessionInput.value.trim());
-        ws = new WebSocket(proto + "//" + location.host + "/ws" + (sid ? "?sessionId=" + sid : ""));
+        ws = new WebSocket(proto + "//" + location.host + BASE_PATH + "/ws" + (sid ? "?sessionId=" + sid : ""));
         ws.onopen = () => { wsDot.className = "dot ok"; };
         ws.onclose = () => { wsDot.className = "dot err"; };
         ws.onmessage = (msg) => {
@@ -322,7 +343,7 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "turn.submit", sessionId, input, channel: "web" }));
         } else {
-          await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/turns", {
+          await fetch(BASE_PATH + "/api/sessions/" + encodeURIComponent(sessionId) + "/turns", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ input, channel: "web" }),

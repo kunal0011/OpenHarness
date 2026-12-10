@@ -308,6 +308,118 @@ describe("ACP Adapter (JSON-RPC 2.0 stdio)", () => {
     await acp.stop();
     laneScheduler.dispose();
   });
+
+  test("shutdown sends JSON-RPC response before closing the adapter", async () => {
+    const eventBus = new EventBus();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const collector = createLineCollector(output);
+
+    const acp = new AcpAdapter({
+      eventBus,
+      workspaceDir: "/tmp/harness-acp-shutdown",
+      input,
+      output,
+    });
+    acp.start();
+
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 99, method: "shutdown", params: {} })}\n`,
+    );
+
+    const shutdownRes = await collector.waitFor((m) => m.id === 99);
+    expect(shutdownRes.error).toBeUndefined();
+    expect((shutdownRes.result as Record<string, unknown>).ok).toBe(true);
+    await acp.waitUntilClosed();
+  });
+
+  test("concurrent session/prompt calls serialize via LaneScheduler without duplicate session/update notifications", async () => {
+    const eventBus = new EventBus();
+    const laneScheduler = new LaneScheduler({ eventBus });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const collector = createLineCollector(output);
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+
+    const acp = new AcpAdapter({
+      eventBus,
+      laneScheduler,
+      workspaceDir: "/tmp/harness-acp-concurrent",
+      input,
+      output,
+      onPrompt: async ({ sessionId, prompt }) => {
+        if (prompt === "first") {
+          firstStarted();
+          await firstGate;
+        }
+        eventBus.emit({
+          type: "text.delta",
+          sessionId,
+          turnId: `turn-${prompt}`,
+          delta: `chunk-${prompt}`,
+          timestamp: Date.now(),
+        });
+        return { text: `done-${prompt}`, turnId: `turn-${prompt}` };
+      },
+    });
+    acp.start();
+
+    input.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 20, method: "session/new", params: {} })}\n`,
+    );
+    const newRes = await collector.waitFor((m) => m.id === 20);
+    const sessionId = (newRes.result as Record<string, unknown>).sessionId as string;
+
+    // Send two concurrent prompts to the same session
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "first" }] },
+      })}\n`,
+    );
+    await firstStartedPromise;
+
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: "second" }] },
+      })}\n`,
+    );
+
+    // Allow the second request to queue behind the first before releasing
+    await new Promise((r) => setTimeout(r, 20));
+    releaseFirst();
+
+    await collector.waitFor((m) => m.id === 21);
+    await collector.waitFor((m) => m.id === 22);
+
+    const chunkTexts = collector.messages
+      .filter((m) => m.method === "session/update")
+      .map(
+        (m) =>
+          (
+            ((m.params as Record<string, unknown>).update as Record<string, unknown>)
+              .content as Record<string, unknown>
+          ).text,
+      );
+
+    expect(chunkTexts).toEqual(["chunk-first", "chunk-second"]);
+
+    await acp.stop();
+    laneScheduler.dispose();
+  });
 });
 
 describe("LSP Client (stdio Content-Length JSON-RPC)", () => {
@@ -423,6 +535,28 @@ describe("Web UI thin bundle", () => {
       expect(body).toContain("Harness Control Plane");
       expect(body).toContain("EventSource");
       expect(body).toContain("WebSocket");
+      // Must register named SSE event listeners matching GatewayServer's `event: <type>` frames
+      expect(body).toContain("addEventListener");
+      expect(body).toContain('"text.delta"');
+      expect(body).toContain('"permission.requested"');
+    } finally {
+      await gateway.stop();
+    }
+  });
+
+  test("honors basePath for mounted routes and client-side /event, /ws, and /api URLs", async () => {
+    const gateway = new GatewayServer({ port: 0 });
+    mountWebUi(gateway, { title: "Prefixed UI", basePath: "/console/" });
+    const { url } = await gateway.start();
+
+    try {
+      const res = await fetch(`${url}/console/`);
+      expect(res.status).toBe(200);
+      const body = await res.text();
+      expect(body).toContain('const BASE_PATH = "/console";');
+      expect(body).toContain('BASE_PATH + "/event"');
+      expect(body).toContain('BASE_PATH + "/ws"');
+      expect(body).toContain('BASE_PATH + "/api/sessions/"');
     } finally {
       await gateway.stop();
     }

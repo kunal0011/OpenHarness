@@ -263,6 +263,9 @@ export class AcpAdapter {
       if (hasId) {
         this.sendResult(id, result);
       }
+      if (parsed.method === "shutdown" || parsed.method === "exit") {
+        await this.stop();
+      }
     } catch (err) {
       if (hasId) {
         const rpcErr = err as { code?: number; message?: string };
@@ -365,9 +368,6 @@ export class AcpAdapter {
 
       case "shutdown":
       case "exit": {
-        queueMicrotask(() => {
-          void this.stop();
-        });
         return { ok: true };
       }
 
@@ -415,38 +415,41 @@ export class AcpAdapter {
     }
     set.add(controller);
 
-    const unsub: Unsubscribe = this.eventBus.subscribe(
-      { type: "*", sessionId },
-      (event: HarnessEvent) => {
-        this.forwardEventAsSessionUpdate(sessionId, event);
-      },
-    );
-
     try {
       const execute = async (): Promise<AcpPromptResult> => {
-        if (this.onPrompt) {
-          return this.onPrompt({
-            sessionId,
-            prompt: text,
-            blocks,
-            workspaceDir: session.workspaceDir,
-            abortSignal: controller.signal,
-          });
+        const unsub: Unsubscribe = this.eventBus.subscribe(
+          { type: "*", sessionId },
+          (event: HarnessEvent) => {
+            this.forwardEventAsSessionUpdate(sessionId, event);
+          },
+        );
+        try {
+          if (this.onPrompt) {
+            return await this.onPrompt({
+              sessionId,
+              prompt: text,
+              blocks,
+              workspaceDir: session.workspaceDir,
+              abortSignal: controller.signal,
+            });
+          }
+          if (this.engine) {
+            const res = await this.engine.runTurn(sessionId, text, {
+              channel: "acp",
+              workspaceDir: session.workspaceDir,
+              abortSignal: controller.signal,
+              bypassLane: Boolean(this.laneScheduler),
+            });
+            return {
+              text: res.text,
+              turnId: res.turnId,
+              usage: res.usage,
+            };
+          }
+          throw new Error("AcpAdapter requires either engine or onPrompt");
+        } finally {
+          unsub();
         }
-        if (this.engine) {
-          const res = await this.engine.runTurn(sessionId, text, {
-            channel: "acp",
-            workspaceDir: session.workspaceDir,
-            abortSignal: controller.signal,
-            bypassLane: Boolean(this.laneScheduler),
-          });
-          return {
-            text: res.text,
-            turnId: res.turnId,
-            usage: res.usage,
-          };
-        }
-        throw new Error("AcpAdapter requires either engine or onPrompt");
       };
 
       const result = this.laneScheduler
@@ -472,7 +475,6 @@ export class AcpAdapter {
       }
       throw err;
     } finally {
-      unsub();
       set.delete(controller);
       if (set.size === 0) {
         this.activeControllers.delete(sessionId);
