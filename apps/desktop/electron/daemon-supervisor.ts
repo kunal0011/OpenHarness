@@ -8,6 +8,28 @@ import path from "node:path";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 18789;
+const LOOPBACK_NO_PROXY_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+
+/**
+ * Merges loopback addresses into `NO_PROXY` / `no_proxy` so the managed daemon
+ * never routes local Ollama or loopback traffic through `HTTP_PROXY`.
+ */
+export function mergeLoopbackNoProxy(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const entries = (env.NO_PROXY ?? env.no_proxy ?? "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const seen = new Set(entries.map((item) => item.toLowerCase()));
+  for (const host of LOOPBACK_NO_PROXY_HOSTS) {
+    if (!seen.has(host.toLowerCase())) {
+      entries.push(host);
+      seen.add(host.toLowerCase());
+    }
+  }
+  return entries.join(",");
+}
 const MAX_LOG_LINES = 500;
 const HEALTH_POLL_TIMEOUT_MS = 18_000;
 const HEALTH_POLL_INTERVAL_MS = 180;
@@ -317,14 +339,19 @@ export class DaemonSupervisor {
       `Starting managed daemon on http://${this.host}:${this.port} (workspace: ${this.workspaceDir})`,
     );
 
+    const mergedEnv: Record<string, string | undefined> = {
+      ...process.env,
+      ...(this.getExtraEnv ? this.getExtraEnv() : {}),
+      ...(this.customEnv ?? {}),
+      HARNESS_DAEMON_TOKEN: this.daemonToken,
+    };
+    const noProxy = mergeLoopbackNoProxy(mergedEnv);
+    mergedEnv.NO_PROXY = noProxy;
+    mergedEnv.no_proxy = noProxy;
+
     const child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
-      env: {
-        ...process.env,
-        ...(this.getExtraEnv ? this.getExtraEnv() : {}),
-        ...(this.customEnv ?? {}),
-        HARNESS_DAEMON_TOKEN: this.daemonToken,
-      },
+      env: mergedEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.proc = child;

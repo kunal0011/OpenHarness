@@ -16,6 +16,7 @@ import {
 } from "../src/lib/desktop-bridge";
 import {
   findAvailablePort,
+  mergeLoopbackNoProxy,
   parseHarnessDeepLink,
 } from "../electron/daemon-supervisor";
 import { Sidebar, groupSessionsByEnvironment } from "../src/components/Sidebar";
@@ -992,6 +993,12 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(validDeepLink?.scope).toBe("user");
     expect(parseHarnessDeepLink("harness://install?type=plugin&id=../bad")).toBeNull();
     expect(parseHarnessDeepLink("harness://install?type=evil&id=foo")).toBeNull();
+
+    // Verify DaemonSupervisor merges loopback hosts into NO_PROXY cleanly
+    const supervisorNoProxy = mergeLoopbackNoProxy({ NO_PROXY: "internal.dev" });
+    expect(supervisorNoProxy).toContain("internal.dev");
+    expect(supervisorNoProxy).toContain("127.0.0.1");
+    expect(supervisorNoProxy).toContain("localhost");
 
     // Verify findAvailablePort skips occupied port cleanly
     const occupiedServer = Bun.serve({

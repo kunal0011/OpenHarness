@@ -27,8 +27,10 @@ import {
   ModelRegistry,
   SpaceManager,
   discoverOllamaModels,
+  ensureLoopbackNoProxy,
   type ApprovalMode,
   type HarnessEvent,
+  type ModelCapabilities,
   type PermissionDecision,
   type SessionId,
 } from "@harness/core";
@@ -89,6 +91,29 @@ import {
 
 const CLI_VERSION = "0.2.0";
 const DEFAULT_MODEL = "anthropic/claude-sonnet-4-5";
+
+function hasConfiguredCloudProviderEnv(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return Boolean(
+    env.ANTHROPIC_API_KEY?.trim() ||
+      env.OPENAI_API_KEY?.trim() ||
+      env.GOOGLE_GENERATIVE_AI_API_KEY?.trim() ||
+      env.GEMINI_API_KEY?.trim() ||
+      env.AWS_ACCESS_KEY_ID?.trim() ||
+      env.AWS_SECRET_ACCESS_KEY?.trim() ||
+      env.OPENROUTER_API_KEY?.trim() ||
+      env.OPENAI_COMPATIBLE_BASE_URL?.trim(),
+  );
+}
+
+function pickPreferredLocalOllamaModel(
+  models: readonly ModelCapabilities[],
+): string | undefined {
+  if (models.length === 0) return undefined;
+  const localOnly = models.find((m) => !m.id.endsWith("-cloud"));
+  return (localOnly ?? models[0])?.id;
+}
 
 export const DEFAULT_DESKTOP_CORS_ORIGINS: readonly string[] = [
   "http://localhost:1420",
@@ -614,6 +639,7 @@ export async function createRuntime(
   parsed: ParsedCliArgs,
   overrides: CliRuntimeOverrides = {},
 ) {
+  ensureLoopbackNoProxy(process.env);
   const workspaceDir = resolve(parsed.workspaceDir ?? process.cwd());
   const stateDir = resolve(parsed.stateDir ?? join(homedir(), ".harness"));
   mkdirSync(stateDir, { recursive: true });
@@ -764,20 +790,27 @@ export async function createRuntime(
       });
 
     const modelRegistry = overrides.modelRegistry ?? new ModelRegistry();
+    let discoveredOllama: ModelCapabilities[] = [];
     if (
       !overrides.model &&
       !overrides.modelRegistry &&
       process.env.HARNESS_OLLAMA_DISCOVERY !== "0"
     ) {
-      const ollamaModels = await discoverOllamaModels({ timeoutMs: 250 });
-      if (ollamaModels.length > 0) {
-        modelRegistry.registerModels(ollamaModels);
+      discoveredOllama = await discoverOllamaModels({ timeoutMs: 250 });
+      if (discoveredOllama.length > 0) {
+        modelRegistry.registerModels(discoveredOllama);
       }
     }
+    const localOllamaFallback =
+      !overrides.model &&
+      !overrides.modelRegistry &&
+      !hasConfiguredCloudProviderEnv(process.env)
+        ? pickPreferredLocalOllamaModel(discoveredOllama)
+        : undefined;
     const resolvedModelId = modelRegistry.resolveModelId({
       cliFlag: parsed.modelId,
       envModel: process.env.HARNESS_MODEL,
-      defaultModel: DEFAULT_MODEL,
+      defaultModel: localOllamaFallback ?? DEFAULT_MODEL,
     });
 
     let initialModel: LanguageModel;
@@ -1060,6 +1093,7 @@ export async function runCli(
   argv: readonly string[] = process.argv.slice(2),
   overrides: CliRuntimeOverrides = {},
 ): Promise<number> {
+  ensureLoopbackNoProxy(process.env);
   const stdout = overrides.stdout ?? process.stdout;
   const stderr = overrides.stderr ?? process.stderr;
   const stdin = overrides.stdin ?? process.stdin;

@@ -882,6 +882,12 @@ async function createMainWindow(
   return win;
 }
 
+// Bypass host HTTP_PROXY for loopback Electron renderer <-> daemon requests.
+app.commandLine.appendSwitch(
+  "proxy-bypass-list",
+  "<-loopback>,localhost,127.0.0.1,[::1]",
+);
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();

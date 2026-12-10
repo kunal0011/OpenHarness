@@ -9,6 +9,9 @@ import {
   SpendCapExceededError,
   UnknownModelError,
   discoverOllamaModels,
+  ensureLoopbackNoProxy,
+  isLoopbackUrl,
+  createLoopbackDirectFetch,
   resolveOllamaBaseUrl,
   type ModelCapabilities,
   type ProviderId,
@@ -387,5 +390,37 @@ describe("CostTracker", () => {
       }) as unknown as typeof fetch,
     });
     expect(offline).toEqual([]);
+  });
+
+  test("ensureLoopbackNoProxy, isLoopbackUrl, and createLoopbackDirectFetch bypass HTTP_PROXY on loopback hosts", async () => {
+    const mockEnv: Record<string, string | undefined> = {
+      NO_PROXY: "corp.internal,10.0.0.0/8",
+    };
+    const merged = ensureLoopbackNoProxy(mockEnv);
+    expect(merged).toContain("corp.internal");
+    expect(merged).toContain("127.0.0.1");
+    expect(merged).toContain("localhost");
+    expect(mockEnv.no_proxy).toBe(merged);
+    // Idempotent second call preserves single entries
+    expect(ensureLoopbackNoProxy(mockEnv)).toBe(merged);
+
+    expect(isLoopbackUrl("http://127.0.0.1:11434/v1")).toBe(true);
+    expect(isLoopbackUrl("http://localhost:18790/health")).toBe(true);
+    expect(isLoopbackUrl("https://api.openai.com/v1")).toBe(false);
+
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const spyFetch = (async (
+      input: Parameters<typeof fetch>[0],
+      init?: RequestInit,
+    ) => {
+      calls.push({ url: String(input), init });
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    const wrapped = createLoopbackDirectFetch(spyFetch);
+    await wrapped("http://127.0.0.1:11434/api/tags");
+    await wrapped("https://api.openai.com/v1/models");
+
+    expect((calls[0]?.init as Record<string, unknown>)?.proxy).toBe("");
+    expect((calls[1]?.init as Record<string, unknown> | undefined)?.proxy).toBeUndefined();
   });
 });

@@ -328,6 +328,85 @@ const DEFAULT_MODEL_ID = "anthropic/claude-sonnet-4-6";
 const DEFAULT_COOLDOWN_MS = 60_000;
 const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1";
 const DEFAULT_OLLAMA_CLOUD_BASE_URL = "https://ollama.com/v1";
+const LOOPBACK_HOSTS: readonly string[] = [
+  "localhost",
+  "127.0.0.1",
+  "::1",
+  "[::1]",
+];
+const LOOPBACK_HOSTNAME_SET = new Set<string>([
+  "localhost",
+  "127.0.0.1",
+  "::1",
+  "[::1]",
+  "0.0.0.0",
+]);
+
+/**
+ * Ensures loopback hosts (`localhost`, `127.0.0.1`, `::1`, `[::1]`) are present
+ * in `NO_PROXY` and `no_proxy` so host HTTP proxies never intercept local daemon
+ * or Ollama requests with `400 Direct IP access is not allowed`.
+ */
+export function ensureLoopbackNoProxy(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const existing = (env.NO_PROXY ?? env.no_proxy ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const seen = new Set(existing.map((entry) => entry.toLowerCase()));
+  for (const host of LOOPBACK_HOSTS) {
+    if (!seen.has(host.toLowerCase())) {
+      existing.push(host);
+      seen.add(host.toLowerCase());
+    }
+  }
+  const merged = existing.join(",");
+  env.NO_PROXY = merged;
+  env.no_proxy = merged;
+  return merged;
+}
+
+/**
+ * Returns true when `rawUrl` targets a local loopback hostname/IP.
+ */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return LOOPBACK_HOSTNAME_SET.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wraps `fetch` to explicitly set `{ proxy: "" }` under Bun for loopback URLs so
+ * requests to local endpoints never traverse `HTTP_PROXY` / `HTTPS_PROXY`.
+ */
+export function createLoopbackDirectFetch(
+  baseFetch: typeof fetch = fetch,
+): typeof fetch {
+  const wrapped = ((
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    if (isLoopbackUrl(rawUrl) && typeof Bun !== "undefined") {
+      const bunInit = { ...(init ?? {}), proxy: "" } as RequestInit;
+      return baseFetch(input, bunInit);
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+  if ("preconnect" in baseFetch && typeof baseFetch.preconnect === "function") {
+    wrapped.preconnect = baseFetch.preconnect.bind(baseFetch);
+  }
+  return wrapped;
+}
 const KNOWN_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
   "anthropic",
   "openai",
@@ -379,11 +458,12 @@ export interface DiscoverOllamaOptions {
 export async function discoverOllamaModels(
   options: DiscoverOllamaOptions = {},
 ): Promise<ModelCapabilities[]> {
+  ensureLoopbackNoProxy();
   const baseUrl = (options.baseUrl ?? resolveOllamaBaseUrl()).replace(/\/+$/, "");
   const origin = baseUrl.endsWith("/v1") ? baseUrl.slice(0, -3) : baseUrl;
   const tagsUrl = `${origin}/api/tags`;
   const timeoutMs = options.timeoutMs ?? 300;
-  const fetchImpl = options.fetchFn ?? fetch;
+  const fetchImpl = options.fetchFn ?? createLoopbackDirectFetch(fetch);
   const apiKey = options.apiKey?.trim() ?? process.env.OLLAMA_API_KEY?.trim();
 
   const headers: Record<string, string> = { Accept: "application/json" };
@@ -1028,15 +1108,19 @@ export class ModelRegistry {
         const isOllama =
           capabilities.id.startsWith("ollama/") ||
           capabilities.id === "openai-compatible/ollama";
+        const resolvedBaseURL =
+          compat?.baseURL ??
+          (isOllama
+            ? resolveOllamaBaseUrl()
+            : process.env.OPENAI_COMPATIBLE_BASE_URL ??
+              DEFAULT_OLLAMA_BASE_URL);
+        if (isLoopbackUrl(resolvedBaseURL)) {
+          ensureLoopbackNoProxy();
+        }
         const provider = createOpenAICompatible({
           name: compat?.name ?? (isOllama ? "ollama" : "openai-compatible"),
           includeUsage: true,
-          baseURL:
-            compat?.baseURL ??
-            (isOllama
-              ? resolveOllamaBaseUrl()
-              : process.env.OPENAI_COMPATIBLE_BASE_URL ??
-                DEFAULT_OLLAMA_BASE_URL),
+          baseURL: resolvedBaseURL,
           apiKey:
             compat?.apiKey ??
             (isOllama
@@ -1045,6 +1129,9 @@ export class ModelRegistry {
                 "ollama"
               : process.env.OPENAI_COMPATIBLE_API_KEY),
           headers: compat?.headers,
+          fetch: isLoopbackUrl(resolvedBaseURL)
+            ? createLoopbackDirectFetch(fetch)
+            : undefined,
         });
         return provider(capabilities.modelName);
       }
