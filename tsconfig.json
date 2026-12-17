@@ -1,10 +1,20 @@
 {
   "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "typeRoots": ["./node_modules/@types", "./apps/desktop/node_modules/@types"],
+    "types": ["bun", "node"]
+  },
+  "files": ["./apps/desktop/node_modules/vite/client.d.ts"],
   "include": [
     "packages/*/src/**/*.ts",
     "packages/*/src/**/*.tsx",
     "packages/*/tests/**/*.ts",
     "packages/*/tests/**/*.tsx",
+    "apps/desktop/tests/**/*.ts",
+    "apps/desktop/tests/**/*.tsx",
+    "apps/web/tests/**/*.ts",
+    "apps/web/tests/**/*.tsx",
     "apps/envd/src/**/*.ts",
     "apps/envd/tests/**/*.ts",
     "tests/**/*.ts",

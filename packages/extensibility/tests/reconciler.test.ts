@@ -530,7 +530,10 @@ describe("MarketplaceManager & Deep Links", () => {
     mkdirSync(workspaceDir, { recursive: true });
     mkdirSync(mktDir, { recursive: true });
 
-    const vault = new TokenVault({ dbPath: ":memory:" });
+    const vault = new TokenVault({
+      dbPath: ":memory:",
+      encryptionKey: "reconciler-test-vault-key",
+    });
     try {
       writePluginFixture(
         mktDir,

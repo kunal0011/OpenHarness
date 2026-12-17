@@ -1,0 +1,26 @@
+{
+  "ignoreFiles": ["src/styles/tokens.css", "dist/**", "dist-electron/**"],
+  "plugins": ["stylelint-declaration-strict-value"],
+  "rules": {
+    "color-no-hex": true,
+    "scale-unlimited/declaration-strict-value": [
+      ["color", "background-color", "border-color", "font-size", "border-radius"],
+      {
+        "ignoreValues": [
+          "transparent",
+          "currentColor",
+          "inherit",
+          "initial",
+          "unset",
+          "none",
+          "0",
+          "50%",
+          "CanvasText",
+          "Highlight",
+          "ButtonBorder"
+        ],
+        "disableFix": true
+      }
+    ]
+  }
+}

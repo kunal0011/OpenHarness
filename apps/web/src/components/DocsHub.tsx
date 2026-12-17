@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 export type DocGroup =
   | "Overview"
@@ -22,7 +22,7 @@ export const DOCS_INDEX: readonly DocIndexItem[] = [
     title: "Harness Documentation Hub",
     group: "Overview",
     summary:
-      "Master reading guide, v1 baseline summary, and v2 roadmap across Epics 6–10.",
+      "Master reading guide, v1–v4 architecture evolution, and complete documentation index.",
     tags: ["index", "overview", "roadmap"],
   },
   {
@@ -54,8 +54,8 @@ export const DOCS_INDEX: readonly DocIndexItem[] = [
     title: "Desktop, SEP-1865 Canvases, Diffs & ACP/LSP",
     group: "v2 Architecture",
     summary:
-      "Tauri v2 shell + Bun sidecar, sandboxed MCP iframe host, @pierre/diffs, and ACP + LSP.",
-    tags: ["tauri", "desktop", "sep-1865", "pierre-diffs", "acp", "lsp"],
+      "Electron 35 shell + Bun sidecar, sandboxed MCP iframe host, @pierre/diffs, and ACP + LSP.",
+    tags: ["electron", "desktop", "sep-1865", "pierre-diffs", "acp", "lsp"],
   },
   {
     path: "docs/architecture/remote-containers-and-multiplayer.md",
@@ -211,6 +211,24 @@ export const DOCS_INDEX: readonly DocIndexItem[] = [
   },
 ];
 
+const GITHUB_DOCS_BASE =
+  "https://github.com/kunal0011/harness/blob/main";
+
+export function getDocSlug(docPath: string): string {
+  return docPath
+    .replace(/^docs\//, "")
+    .replace(/\.md$/i, "")
+    .replace(/[^a-zA-Z0-9/_-]+/g, "-");
+}
+
+export function getDocHref(docPath: string): string {
+  return `#docs/${getDocSlug(docPath)}`;
+}
+
+export function getDocSourceUrl(docPath: string): string {
+  return `${GITHUB_DOCS_BASE}/${docPath}`;
+}
+
 export function filterDocs(
   docs: readonly DocIndexItem[],
   query: string,
@@ -227,13 +245,56 @@ export function filterDocs(
 
 export interface DocsHubProps {
   initialQuery?: string;
+  initialDocPath?: string;
 }
 
 export function DocsHub({
   initialQuery = "",
+  initialDocPath,
 }: DocsHubProps): React.JSX.Element {
   const [query, setQuery] = useState<string>(initialQuery);
+  const [selectedPath, setSelectedPath] = useState<string | null>(
+    initialDocPath ?? null,
+  );
   const filtered = useMemo(() => filterDocs(DOCS_INDEX, query), [query]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncFromHash = () => {
+      const hash = window.location.hash;
+      if (!hash.startsWith("#docs/")) return;
+      const slug = hash.slice("#docs/".length);
+      const match = DOCS_INDEX.find((d) => getDocSlug(d.path) === slug);
+      if (match) {
+        setSelectedPath(match.path);
+      }
+    };
+    syncFromHash();
+    window.addEventListener("hashchange", syncFromHash);
+    return () => window.removeEventListener("hashchange", syncFromHash);
+  }, []);
+
+  const selectedDoc = useMemo(
+    () =>
+      selectedPath
+        ? DOCS_INDEX.find((d) => d.path === selectedPath) ?? null
+        : null,
+    [selectedPath],
+  );
+
+  const handleOpenDoc = (
+    event: React.MouseEvent<HTMLAnchorElement>,
+    doc: DocIndexItem,
+  ) => {
+    event.preventDefault();
+    setSelectedPath(doc.path);
+    if (typeof window !== "undefined") {
+      const nextHash = getDocHref(doc.path);
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, "", nextHash);
+      }
+    }
+  };
 
   return (
     <section id="docs" className="section-block">
@@ -265,17 +326,75 @@ export function DocsHub({
         </div>
       </div>
 
-      <div className="docs-grid">
-        {filtered.map((doc) => (
-          <article key={doc.path} className="doc-card">
-            <span className="doc-group">{doc.group}</span>
-            <h3 className="doc-title">{doc.title}</h3>
-            <p className="doc-summary">{doc.summary}</p>
-            <div className="doc-footer">
-              <code className="doc-path">{doc.path}</code>
+      {selectedDoc && (
+        <aside
+          className="trace-card"
+          aria-label={`Selected guide: ${selectedDoc.title}`}
+        >
+          <div className="cloud-card-head">
+            <div>
+              <span className="doc-group">{selectedDoc.group}</span>
+              <h3 className="doc-title">{selectedDoc.title}</h3>
             </div>
-          </article>
-        ))}
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                setSelectedPath(null);
+                if (typeof window !== "undefined") {
+                  window.history.replaceState(null, "", "#docs");
+                }
+              }}
+            >
+              Close
+            </button>
+          </div>
+          <p className="doc-summary">{selectedDoc.summary}</p>
+          <div className="tag-row">
+            {selectedDoc.tags.map((tag) => (
+              <span key={tag} className="tag-chip">
+                #{tag}
+              </span>
+            ))}
+          </div>
+          <div className="catalog-actions">
+            <code className="doc-path">{selectedDoc.path}</code>
+            <a
+              className="btn btn-primary btn-sm"
+              href={getDocSourceUrl(selectedDoc.path)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open Markdown Source
+            </a>
+            <a className="btn btn-secondary btn-sm" href="/llms-full.txt">
+              Read /llms-full.txt
+            </a>
+          </div>
+        </aside>
+      )}
+
+      <div className="docs-grid">
+        {filtered.map((doc) => {
+          const href = getDocHref(doc.path);
+          const isSelected = selectedDoc?.path === doc.path;
+          return (
+            <a
+              key={doc.path}
+              href={href}
+              className="doc-card"
+              aria-current={isSelected ? "page" : undefined}
+              onClick={(e) => handleOpenDoc(e, doc)}
+            >
+              <span className="doc-group">{doc.group}</span>
+              <h3 className="doc-title">{doc.title}</h3>
+              <p className="doc-summary">{doc.summary}</p>
+              <div className="doc-footer">
+                <code className="doc-path">{doc.path}</code>
+              </div>
+            </a>
+          );
+        })}
       </div>
     </section>
   );

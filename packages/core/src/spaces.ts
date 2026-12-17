@@ -1,3 +1,5 @@
+import type { MaybePromise } from "./types";
+
 export const DEFAULT_MAX_INSTRUCTIONS_LENGTH = 8192;
 
 /** RBAC roles for members of a Space. */
@@ -73,22 +75,28 @@ export interface UpdateSpaceInput {
   ownerId?: string;
 }
 
-/** Structural persistence interface satisfied by `SqliteStore` for Space management. */
+/** Structural persistence interface satisfied by `SqliteStore` and `StorageAdapter` for Space management. */
 export interface SpaceStoreLike {
-  createSpace(input: CreateSpaceInput): SpaceBlueprint;
-  getSpace(spaceId: string): SpaceBlueprint | null;
-  listSpaces(): SpaceBlueprint[];
-  updateSpace(spaceId: string, patch: UpdateSpaceInput): SpaceBlueprint | null;
-  deleteSpace(spaceId: string): boolean;
+  createSpace(input: CreateSpaceInput): MaybePromise<SpaceBlueprint>;
+  getSpace(spaceId: string): MaybePromise<SpaceBlueprint | null>;
+  listSpaces(): MaybePromise<SpaceBlueprint[]>;
+  updateSpace(
+    spaceId: string,
+    patch: UpdateSpaceInput,
+  ): MaybePromise<SpaceBlueprint | null>;
+  deleteSpace(spaceId: string): MaybePromise<boolean>;
   upsertSpaceMember(
     spaceId: string,
     userId: string,
     role: SpaceRole,
     addedAt?: number,
-  ): SpaceMember;
-  listSpaceMembers(spaceId: string): SpaceMember[];
-  removeSpaceMember(spaceId: string, userId: string): boolean;
-  getSpaceMemberRole(spaceId: string, userId: string): SpaceRole | null;
+  ): MaybePromise<SpaceMember>;
+  listSpaceMembers(spaceId: string): MaybePromise<SpaceMember[]>;
+  removeSpaceMember(spaceId: string, userId: string): MaybePromise<boolean>;
+  getSpaceMemberRole(
+    spaceId: string,
+    userId: string,
+  ): MaybePromise<SpaceRole | null>;
 }
 
 /** Configuration options for {@link SpaceManager}. */
@@ -211,7 +219,7 @@ export class SpaceManager {
   }
 
   /** Creates and persists a Space blueprint and automatically adds `ownerId` as `"owner"`. */
-  createSpace(input: CreateSpaceInput): SpaceBlueprint {
+  async createSpace(input: CreateSpaceInput): Promise<SpaceBlueprint> {
     if (typeof input.name !== "string" || !input.name.trim()) {
       throw new Error("Space 'name' must be a non-empty string");
     }
@@ -235,7 +243,7 @@ export class SpaceManager {
     const mcpConnectorIds = [...(input.mcpConnectorIds ?? [])];
     const cronTriggers = [...(input.cronTriggers ?? [])];
 
-    const space = this.store.createSpace({
+    const space = await this.store.createSpace({
       spaceId,
       name: input.name,
       ...(input.description !== undefined
@@ -252,7 +260,7 @@ export class SpaceManager {
       ...(input.updatedAt !== undefined ? { updatedAt: input.updatedAt } : {}),
     });
 
-    this.store.upsertSpaceMember(
+    await this.store.upsertSpaceMember(
       space.spaceId,
       space.ownerId,
       "owner",
@@ -263,17 +271,20 @@ export class SpaceManager {
   }
 
   /** Retrieves a Space blueprint by ID, or null if not found. */
-  getSpace(spaceId: string): SpaceBlueprint | null {
-    return this.store.getSpace(spaceId);
+  async getSpace(spaceId: string): Promise<SpaceBlueprint | null> {
+    return await this.store.getSpace(spaceId);
   }
 
   /** Lists all persisted Space blueprints. */
-  listSpaces(): SpaceBlueprint[] {
-    return this.store.listSpaces();
+  async listSpaces(): Promise<SpaceBlueprint[]> {
+    return await this.store.listSpaces();
   }
 
   /** Updates fields on an existing Space blueprint, returning the updated record or null if missing. */
-  updateSpace(spaceId: string, patch: UpdateSpaceInput): SpaceBlueprint | null {
+  async updateSpace(
+    spaceId: string,
+    patch: UpdateSpaceInput,
+  ): Promise<SpaceBlueprint | null> {
     if (
       patch.name !== undefined &&
       (typeof patch.name !== "string" || !patch.name.trim())
@@ -295,7 +306,7 @@ export class SpaceManager {
 
     const normalizedPatch: UpdateSpaceInput = { ...patch };
     if (patch.egressPolicy !== undefined) {
-      const existing = this.store.getSpace(spaceId);
+      const existing = await this.store.getSpace(spaceId);
       if (!existing) {
         return null;
       }
@@ -308,16 +319,20 @@ export class SpaceManager {
       normalizedPatch.pinnedDocs = patch.pinnedDocs.map(validatePinnedDoc);
     }
 
-    return this.store.updateSpace(spaceId, normalizedPatch);
+    return await this.store.updateSpace(spaceId, normalizedPatch);
   }
 
   /** Deletes a Space blueprint and its memberships. Returns true if the Space existed. */
-  deleteSpace(spaceId: string): boolean {
-    return this.store.deleteSpace(spaceId);
+  async deleteSpace(spaceId: string): Promise<boolean> {
+    return await this.store.deleteSpace(spaceId);
   }
 
   /** Adds or updates an RBAC member on a Space. */
-  addMember(spaceId: string, userId: string, role: SpaceRole): SpaceMember {
+  async addMember(
+    spaceId: string,
+    userId: string,
+    role: SpaceRole,
+  ): Promise<SpaceMember> {
     if (typeof userId !== "string" || !userId.trim()) {
       throw new Error("Member 'userId' must be a non-empty string");
     }
@@ -326,35 +341,38 @@ export class SpaceManager {
         `Invalid SpaceRole '${String(role)}': must be owner, editor, viewer, or approver`,
       );
     }
-    this.requireSpace(spaceId);
-    return this.store.upsertSpaceMember(spaceId, userId, role);
+    await this.requireSpace(spaceId);
+    return await this.store.upsertSpaceMember(spaceId, userId, role);
   }
 
   /** Removes a member from a Space. Returns true if the member was present. */
-  removeMember(spaceId: string, userId: string): boolean {
-    this.requireSpace(spaceId);
-    return this.store.removeSpaceMember(spaceId, userId);
+  async removeMember(spaceId: string, userId: string): Promise<boolean> {
+    await this.requireSpace(spaceId);
+    return await this.store.removeSpaceMember(spaceId, userId);
   }
 
   /** Lists all members of a Space. */
-  listMembers(spaceId: string): SpaceMember[] {
-    return this.store.listSpaceMembers(spaceId);
+  async listMembers(spaceId: string): Promise<SpaceMember[]> {
+    return await this.store.listSpaceMembers(spaceId);
   }
 
   /** Returns the RBAC role for a user in a Space, or null if not a member. */
-  getMemberRole(spaceId: string, userId: string): SpaceRole | null {
-    return this.store.getSpaceMemberRole(spaceId, userId);
+  async getMemberRole(
+    spaceId: string,
+    userId: string,
+  ): Promise<SpaceRole | null> {
+    return await this.store.getSpaceMemberRole(spaceId, userId);
   }
 
   /** Pins (or updates by `doc.id`) a reference document on a Space. */
-  pinDoc(spaceId: string, doc: SpacePinnedDoc): SpaceBlueprint {
+  async pinDoc(spaceId: string, doc: SpacePinnedDoc): Promise<SpaceBlueprint> {
     const validated = validatePinnedDoc(doc);
-    const space = this.requireSpace(spaceId);
+    const space = await this.requireSpace(spaceId);
     const pinnedDocs = [
       ...space.pinnedDocs.filter((d) => d.id !== validated.id),
       validated,
     ];
-    const updated = this.store.updateSpace(spaceId, { pinnedDocs });
+    const updated = await this.store.updateSpace(spaceId, { pinnedDocs });
     if (!updated) {
       throw new SpaceNotFoundError(spaceId);
     }
@@ -362,10 +380,10 @@ export class SpaceManager {
   }
 
   /** Unpins a reference document by `docId` from a Space. */
-  unpinDoc(spaceId: string, docId: string): SpaceBlueprint {
-    const space = this.requireSpace(spaceId);
+  async unpinDoc(spaceId: string, docId: string): Promise<SpaceBlueprint> {
+    const space = await this.requireSpace(spaceId);
     const pinnedDocs = space.pinnedDocs.filter((d) => d.id !== docId);
-    const updated = this.store.updateSpace(spaceId, { pinnedDocs });
+    const updated = await this.store.updateSpace(spaceId, { pinnedDocs });
     if (!updated) {
       throw new SpaceNotFoundError(spaceId);
     }
@@ -373,15 +391,18 @@ export class SpaceManager {
   }
 
   /** Binds an MCP connector ID to a Space (deduplicated). */
-  bindConnector(spaceId: string, connectorId: string): SpaceBlueprint {
+  async bindConnector(
+    spaceId: string,
+    connectorId: string,
+  ): Promise<SpaceBlueprint> {
     if (typeof connectorId !== "string" || !connectorId.trim()) {
       throw new Error("Connector 'connectorId' must be a non-empty string");
     }
-    const space = this.requireSpace(spaceId);
+    const space = await this.requireSpace(spaceId);
     const mcpConnectorIds = space.mcpConnectorIds.includes(connectorId)
       ? [...space.mcpConnectorIds]
       : [...space.mcpConnectorIds, connectorId];
-    const updated = this.store.updateSpace(spaceId, { mcpConnectorIds });
+    const updated = await this.store.updateSpace(spaceId, { mcpConnectorIds });
     if (!updated) {
       throw new SpaceNotFoundError(spaceId);
     }
@@ -389,20 +410,23 @@ export class SpaceManager {
   }
 
   /** Unbinds an MCP connector ID from a Space. */
-  unbindConnector(spaceId: string, connectorId: string): SpaceBlueprint {
-    const space = this.requireSpace(spaceId);
+  async unbindConnector(
+    spaceId: string,
+    connectorId: string,
+  ): Promise<SpaceBlueprint> {
+    const space = await this.requireSpace(spaceId);
     const mcpConnectorIds = space.mcpConnectorIds.filter(
       (id) => id !== connectorId,
     );
-    const updated = this.store.updateSpace(spaceId, { mcpConnectorIds });
+    const updated = await this.store.updateSpace(spaceId, { mcpConnectorIds });
     if (!updated) {
       throw new SpaceNotFoundError(spaceId);
     }
     return updated;
   }
 
-  private requireSpace(spaceId: string): SpaceBlueprint {
-    const space = this.store.getSpace(spaceId);
+  private async requireSpace(spaceId: string): Promise<SpaceBlueprint> {
+    const space = await this.store.getSpace(spaceId);
     if (!space) {
       throw new SpaceNotFoundError(spaceId);
     }

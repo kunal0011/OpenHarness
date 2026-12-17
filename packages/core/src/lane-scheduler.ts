@@ -236,6 +236,25 @@ export class LaneScheduler {
     return this.lanes.get(sessionKey)?.active ?? false;
   }
 
+  /**
+   * Schedules a wake task (e.g., from `NotificationQueue` on background task
+   * completion) only if `sessionKey` is currently idle. Returns `null` if the
+   * session already has an active turn or queued follow-ups.
+   */
+  scheduleIdleWake<T>(
+    sessionKey: SessionId,
+    task: LaneTask<T>,
+  ): Promise<T> | null {
+    if (this.disposed || this.isActive(sessionKey)) {
+      return null;
+    }
+    const depth = this.getQueueDepth(sessionKey);
+    if (depth.steer > 0 || depth.followUp > 0 || depth.collect > 0) {
+      return null;
+    }
+    return this.enqueue(sessionKey, task, "followUp");
+  }
+
   /** Returns the current pending queue depths for `sessionKey`. */
   getQueueDepth(sessionKey: SessionId): QueueDepth {
     const lane = this.lanes.get(sessionKey);

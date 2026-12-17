@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -9,7 +9,7 @@ import {
   Smartphone,
   Tablet,
 } from "lucide-react";
-import { getElectronDesktopBridge, isElectronDesktop } from "../lib/desktop-bridge";
+import { getElectronDesktopBridge } from "../lib/desktop-bridge";
 
 export type PreviewViewport = "desktop" | "tablet" | "mobile";
 
@@ -50,70 +50,23 @@ export function normalizePreviewUrl(raw: string): string | null {
   }
 }
 
-interface ElectronWebviewElement extends HTMLElement {
-  src: string;
-  canGoBack?: () => boolean;
-  canGoForward?: () => boolean;
-  goBack?: () => void;
-  goForward?: () => void;
-  reload?: () => void;
-}
-
 export function BrowserPreviewPane({
   initialUrl = "http://localhost:3000",
 }: BrowserPreviewPaneProps): React.JSX.Element {
   const normalizedInitial =
     normalizePreviewUrl(initialUrl) ?? "http://localhost:3000";
-  const [activeUrl, setActiveUrl] = useState(normalizedInitial);
+  const [history, setHistory] = useState<string[]>([normalizedInitial]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const activeUrl = history[historyIndex] ?? normalizedInitial;
   const [urlDraft, setUrlDraft] = useState(normalizedInitial);
   const [urlError, setUrlError] = useState<string | null>(null);
   const [viewport, setViewport] = useState<PreviewViewport>("desktop");
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [mountedWebview, setMountedWebview] = useState(false);
-  const webviewRef = useRef<ElectronWebviewElement | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
-  const runningInElectron = mountedWebview && isElectronDesktop();
-
-  useEffect(() => {
-    setMountedWebview(true);
-  }, []);
-
-  useEffect(() => {
-    const wv = webviewRef.current;
-    if (!wv || !runningInElectron) return;
-
-    const onStart = () => {
-      setLoading(true);
-      setLoadError(null);
-    };
-    const onStop = () => setLoading(false);
-    const onNav = (e: Event) => {
-      const ev = e as unknown as { url?: string };
-      if (ev.url) {
-        setUrlDraft(ev.url);
-      }
-    };
-    const onFail = (e: Event) => {
-      const ev = e as unknown as { errorCode?: number; errorDescription?: string; isMainFrame?: boolean };
-      setLoading(false);
-      // Ignore ERR_ABORTED (-3) caused by overlapping navigation requests
-      if (ev.errorCode === -3 || ev.isMainFrame === false) return;
-      setLoadError(ev.errorDescription || "Connection refused — start a dev server on this URL.");
-    };
-
-    wv.addEventListener("did-start-loading", onStart);
-    wv.addEventListener("did-stop-loading", onStop);
-    wv.addEventListener("did-navigate", onNav);
-    wv.addEventListener("did-fail-load", onFail);
-
-    return () => {
-      wv.removeEventListener("did-start-loading", onStart);
-      wv.removeEventListener("did-stop-loading", onStop);
-      wv.removeEventListener("did-navigate", onNav);
-      wv.removeEventListener("did-fail-load", onFail);
-    };
-  }, [runningInElectron]);
+  const canGoBack = historyIndex > 0;
+  const canGoForward = historyIndex < history.length - 1;
 
   const navigateTo = (rawUrl: string) => {
     const next = normalizePreviewUrl(rawUrl);
@@ -123,8 +76,43 @@ export function BrowserPreviewPane({
     }
     setUrlError(null);
     setLoadError(null);
+    setLoading(true);
     setUrlDraft(next);
-    setActiveUrl(next);
+    setHistory((prev) => {
+      const sliced = prev.slice(0, historyIndex + 1);
+      if (sliced[sliced.length - 1] === next) return sliced;
+      return [...sliced, next];
+    });
+    setHistoryIndex((prev) => (history[prev] === next ? prev : prev + 1));
+    setReloadNonce((n) => n + 1);
+  };
+
+  const goBack = () => {
+    if (!canGoBack) return;
+    const nextIdx = historyIndex - 1;
+    const nextUrl = history[nextIdx];
+    if (!nextUrl) return;
+    setHistoryIndex(nextIdx);
+    setUrlDraft(nextUrl);
+    setLoadError(null);
+    setLoading(true);
+  };
+
+  const goForward = () => {
+    if (!canGoForward) return;
+    const nextIdx = historyIndex + 1;
+    const nextUrl = history[nextIdx];
+    if (!nextUrl) return;
+    setHistoryIndex(nextIdx);
+    setUrlDraft(nextUrl);
+    setLoadError(null);
+    setLoading(true);
+  };
+
+  const reload = () => {
+    setLoadError(null);
+    setLoading(true);
+    setReloadNonce((n) => n + 1);
   };
 
   const openExternal = () => {
@@ -151,8 +139,8 @@ export function BrowserPreviewPane({
             type="button"
             className="icon-toggle"
             title="Back"
-            onClick={() => webviewRef.current?.goBack?.()}
-            disabled={!runningInElectron}
+            onClick={goBack}
+            disabled={!canGoBack}
           >
             <ArrowLeft size={13} />
           </button>
@@ -160,8 +148,8 @@ export function BrowserPreviewPane({
             type="button"
             className="icon-toggle"
             title="Forward"
-            onClick={() => webviewRef.current?.goForward?.()}
-            disabled={!runningInElectron}
+            onClick={goForward}
+            disabled={!canGoForward}
           >
             <ArrowRight size={13} />
           </button>
@@ -169,13 +157,7 @@ export function BrowserPreviewPane({
             type="button"
             className="icon-toggle"
             title="Reload Preview"
-            onClick={() => {
-              if (webviewRef.current?.reload) {
-                webviewRef.current.reload();
-              } else {
-                setActiveUrl((prev) => prev);
-              }
-            }}
+            onClick={reload}
           >
             <RotateCw size={13} className={loading ? "spin" : ""} />
           </button>
@@ -256,48 +238,34 @@ export function BrowserPreviewPane({
 
       <div className="preview-stage">
         <div className={frameClass}>
-          {runningInElectron ? (
-            <>
-              <webview
-                ref={(el) => {
-                  webviewRef.current = el as ElectronWebviewElement | null;
-                }}
-                className="preview-webview"
-                style={loadError ? { display: "none" } : undefined}
-                src={activeUrl}
-                partition="persist:harness-preview"
-              />
-              {loadError && (
-                <div className="preview-fallback">
-                  <Globe size={24} className="accent-icon" />
-                  <div className="preview-fallback-title">Waiting for Local Dev Server</div>
-                  <p className="hint-text">
-                    Could not reach <code>{activeUrl}</code> ({loadError}).
-                  </p>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      setLoadError(null);
-                      webviewRef.current?.reload?.();
-                    }}
-                  >
-                    <RotateCw size={12} /> Retry Connection
-                  </button>
-                </div>
-              )}
-            </>
-          ) : (
+          <iframe
+            key={reloadNonce}
+            className="preview-webview"
+            title="Live App Browser Preview"
+            style={loadError ? { display: "none" } : undefined}
+            src={activeUrl}
+            sandbox="allow-scripts allow-forms allow-popups"
+            referrerPolicy="no-referrer"
+            onLoad={() => setLoading(false)}
+            onError={() => {
+              setLoading(false);
+              setLoadError("Connection refused — start a dev server on this URL.");
+            }}
+          />
+          {loadError && (
             <div className="preview-fallback">
               <Globe size={24} className="accent-icon" />
-              <div className="preview-fallback-title">Live Electron Browser Preview</div>
+              <div className="preview-fallback-title">Waiting for Local Dev Server</div>
               <p className="hint-text">
-                Mounted target: <code>{activeUrl}</code>
+                Could not reach <code>{activeUrl}</code> ({loadError}).
               </p>
-              <p className="hint-text">
-                Start your local dev server and inspect it directly inside Electron{" "}
-                <code>&lt;webview&gt;</code>.
-              </p>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={reload}
+              >
+                <RotateCw size={12} /> Retry Connection
+              </button>
             </div>
           )}
         </div>

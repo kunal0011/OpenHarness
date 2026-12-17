@@ -1,8 +1,11 @@
+import { Database } from "bun:sqlite";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -43,7 +46,10 @@ describe("TokenVault", () => {
   let vault: TokenVault;
 
   beforeEach(() => {
-    vault = new TokenVault({ dbPath: ":memory:" });
+    vault = new TokenVault({
+      dbPath: ":memory:",
+      encryptionKey: "unit-test-vault-key",
+    });
   });
 
   afterEach(() => {
@@ -106,32 +112,248 @@ describe("TokenVault", () => {
     expect(JSON.stringify(redactedObj)).not.toContain("xoxr-secret-refresh-888");
   });
 
-  test("encrypts stored tokens at rest when encryptionKey is provided", () => {
+  test("fails closed on missing or empty encryptionKey", () => {
+    expect(() => new TokenVault({ dbPath: ":memory:" })).toThrow(
+      /encryptionKey/i,
+    );
+    expect(
+      () => new TokenVault({ dbPath: ":memory:", encryptionKey: "" }),
+    ).toThrow(/encryptionKey/i);
+    expect(
+      () => new TokenVault({ dbPath: ":memory:", encryptionKey: "   \t\n" }),
+    ).toThrow(/encryptionKey/i);
+  });
+
+  test("encrypts stored tokens at rest with scrypt per-vault salt and zero plaintext in SQLite", () => {
     const dir = mkdtempSync(join(tmpdir(), "harness-vault-enc-"));
-    const dbPath = join(dir, "vault.db");
+    const dbPath1 = join(dir, "vault1.db");
+    const dbPath2 = join(dir, "vault2.db");
     try {
-      const encVault = new TokenVault({ dbPath, encryptionKey: "master-pass" });
-      encVault.storeToken({
+      const encVault1 = new TokenVault({
+        dbPath: dbPath1,
+        encryptionKey: "master-pass",
+      });
+      encVault1.storeToken({
         connectorId: "linear",
         userId: "u1",
-        accessToken: "lin_api_secret_value",
+        accessToken: "lin_api_secret_value_12345",
+        refreshToken: "lin_ref_secret_value_67890",
       });
-      encVault.close();
+      encVault1.close();
+
+      // Second vault with same key & secret must use a distinct per-vault salt
+      const encVault2 = new TokenVault({
+        dbPath: dbPath2,
+        encryptionKey: "master-pass",
+      });
+      encVault2.storeToken({
+        connectorId: "linear",
+        userId: "u1",
+        accessToken: "lin_api_secret_value_12345",
+      });
+      encVault2.close();
+
+      // Inspect raw SQLite tables & file bytes -> zero plaintext and distinct scrypt salts
+      const rawDb1 = new Database(dbPath1, { readonly: true });
+      const rawDb2 = new Database(dbPath2, { readonly: true });
+      try {
+        const meta1 = rawDb1
+          .prepare("SELECT key, value FROM vault_meta")
+          .all() as Array<{ key: string; value: string }>;
+        const meta2 = rawDb2
+          .prepare("SELECT key, value FROM vault_meta")
+          .all() as Array<{ key: string; value: string }>;
+
+        const map1 = new Map(meta1.map((m) => [m.key, m.value]));
+        const map2 = new Map(meta2.map((m) => [m.key, m.value]));
+
+        expect(map1.get("kdf_alg")).toBe("scrypt");
+        expect(map2.get("kdf_alg")).toBe("scrypt");
+        expect(map1.get("kdf_salt")).toBeDefined();
+        expect(map2.get("kdf_salt")).toBeDefined();
+        expect(map1.get("kdf_salt")).not.toBe(map2.get("kdf_salt"));
+
+        const row1 = rawDb1
+          .prepare("SELECT access_token, refresh_token FROM tokens")
+          .get() as { access_token: string; refresh_token: string };
+        const row2 = rawDb2
+          .prepare("SELECT access_token FROM tokens")
+          .get() as { access_token: string };
+
+        expect(row1.access_token.startsWith("enc:v2:")).toBe(true);
+        expect(row1.refresh_token.startsWith("enc:v2:")).toBe(true);
+        expect(row1.access_token).not.toContain("lin_api_secret_value_12345");
+        expect(row1.refresh_token).not.toContain("lin_ref_secret_value_67890");
+        expect(row1.access_token).not.toBe(row2.access_token);
+      } finally {
+        rawDb1.close();
+        rawDb2.close();
+      }
+
+      const rawBytes = readFileSync(dbPath1);
+      expect(rawBytes.includes("lin_api_secret_value_12345")).toBe(false);
+      expect(rawBytes.includes("lin_ref_secret_value_67890")).toBe(false);
 
       // Re-open with same key -> decrypts cleanly
-      const reopened = new TokenVault({ dbPath, encryptionKey: "master-pass" });
+      const reopened = new TokenVault({
+        dbPath: dbPath1,
+        encryptionKey: "master-pass",
+      });
       expect(reopened.getScopedToken("linear", "u1")?.accessToken).toBe(
-        "lin_api_secret_value",
+        "lin_api_secret_value_12345",
+      );
+      expect(reopened.getScopedToken("linear", "u1")?.refreshToken).toBe(
+        "lin_ref_secret_value_67890",
       );
       reopened.close();
 
-      // Re-open without key -> fails closed on decrypt
-      const noKey = new TokenVault({ dbPath });
-      expect(() => noKey.getScopedToken("linear", "u1")).toThrow();
-      noKey.close();
+      // Re-open with wrong key -> fails closed on decrypt
+      const wrongKey = new TokenVault({
+        dbPath: dbPath1,
+        encryptionKey: "wrong-pass",
+      });
+      expect(() => wrongKey.getScopedToken("linear", "u1")).toThrow();
+      wrongKey.close();
+
+      // Re-open without key -> fails closed immediately on construction
+      expect(() => new TokenVault({ dbPath: dbPath1 })).toThrow(
+        /encryptionKey/i,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("migrates legacy v1 SHA-256 and plaintext rows to scrypt on open and fails closed on wrong key", () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-vault-legacy-"));
+    const dbPath = join(dir, "legacy.db");
+    try {
+      const legacyDb = new Database(dbPath, { create: true });
+      legacyDb.run(`
+        CREATE TABLE tokens (
+          connector_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          access_token TEXT NOT NULL,
+          refresh_token TEXT,
+          token_type TEXT NOT NULL DEFAULT 'Bearer',
+          scopes TEXT NOT NULL DEFAULT '[]',
+          expires_at INTEGER,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (connector_id, user_id)
+        )
+      `);
+
+      const legacyKey = createHash("sha256").update("legacy-pass").digest();
+      const iv = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", legacyKey, iv);
+      const enc = Buffer.concat([
+        cipher.update("legacy_v1_secret_abc", "utf8"),
+        cipher.final(),
+      ]);
+      const tag = cipher.getAuthTag();
+      const v1Payload = `enc:v1:${iv.toString("base64")}:${tag.toString("base64")}:${enc.toString("base64")}`;
+
+      legacyDb
+        .prepare(
+          `INSERT INTO tokens (connector_id, user_id, access_token, refresh_token, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+        )
+        .run("github", "u1", v1Payload, "legacy_plain_refresh_xyz", Date.now());
+      legacyDb.close();
+
+      // Opening with wrong key must fail closed without altering legacy rows
+      expect(
+        () => new TokenVault({ dbPath, encryptionKey: "wrong-legacy-pass" }),
+      ).toThrow();
+
+      // Opening with correct key migrates all rows to scrypt enc:v2:
+      const migrated = new TokenVault({
+        dbPath,
+        encryptionKey: "legacy-pass",
+      });
+      const tok = migrated.getScopedToken("github", "u1");
+      expect(tok?.accessToken).toBe("legacy_v1_secret_abc");
+      expect(tok?.refreshToken).toBe("legacy_plain_refresh_xyz");
+      expect(
+        migrated.redact("leaked legacy_v1_secret_abc and legacy_plain_refresh_xyz"),
+      ).toBe("leaked [REDACTED:github] and [REDACTED:github]");
+      migrated.close();
+
+      const inspectDb = new Database(dbPath, { readonly: true });
+      try {
+        const row = inspectDb
+          .prepare("SELECT access_token, refresh_token FROM tokens")
+          .get() as { access_token: string; refresh_token: string };
+        expect(row.access_token.startsWith("enc:v2:")).toBe(true);
+        expect(row.refresh_token.startsWith("enc:v2:")).toBe(true);
+        expect(row.refresh_token).not.toContain("legacy_plain_refresh_xyz");
+      } finally {
+        inspectDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("redacts 100 stored secrets in <1 ms via cached O(text) matcher and invalidates on store/revoke", () => {
+    for (let i = 0; i < 100; i++) {
+      vault.storeToken({
+        connectorId: `conn-${i}`,
+        userId: "user-1",
+        accessToken: `tok_live_shared_prefix_${String(i).padStart(4, "0")}_secret`,
+        refreshToken: `ref_live_shared_prefix_${String(i).padStart(4, "0")}_secret`,
+      });
+    }
+    // Overlapping longer/shorter secrets
+    vault.storeToken({
+      connectorId: "short-conn",
+      userId: "user-1",
+      accessToken: "overlap_secret",
+    });
+    vault.storeToken({
+      connectorId: "long-conn",
+      userId: "user-1",
+      accessToken: "prefix_overlap_secret_suffix",
+    });
+
+    const samplePayload =
+      "Header metadata ".repeat(150) +
+      "tokenA=tok_live_shared_prefix_0042_secret " +
+      "tokenB=ref_live_shared_prefix_0099_secret " +
+      "overlap=prefix_overlap_secret_suffix " +
+      "Footer metadata ".repeat(100);
+
+    // Warm cache once
+    const firstPass = vault.redact(samplePayload);
+    expect(firstPass).toContain("[REDACTED:conn-42]");
+    expect(firstPass).toContain("[REDACTED:conn-99]");
+    expect(firstPass).toContain("[REDACTED:long-conn]");
+    expect(firstPass).not.toContain("tok_live_shared_prefix_0042_secret");
+    expect(firstPass).not.toContain("ref_live_shared_prefix_0099_secret");
+    expect(firstPass).not.toContain("prefix_overlap_secret_suffix");
+
+    // Measure cached redact() performance across 50 iterations
+    const t0 = performance.now();
+    for (let i = 0; i < 50; i++) {
+      vault.redact(samplePayload);
+    }
+    const avgMs = (performance.now() - t0) / 50;
+    expect(avgMs).toBeLessThan(1);
+
+    // Cache invalidation on storeToken
+    vault.storeToken({
+      connectorId: "fresh-conn",
+      userId: "user-1",
+      accessToken: "brand_new_secret_token_777",
+    });
+    expect(vault.redact("leak brand_new_secret_token_777 here")).toBe(
+      "leak [REDACTED:fresh-conn] here",
+    );
+
+    // Cache invalidation on revokeToken
+    expect(vault.revokeToken("fresh-conn", "user-1")).toBe(true);
+    expect(vault.redact("leak brand_new_secret_token_777 here")).toBe(
+      "leak brand_new_secret_token_777 here",
+    );
   });
 });
 
@@ -143,7 +365,10 @@ describe("McpManager & McpServer", () => {
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "harness-ext-mcp-"));
     registry = new ToolRegistry();
-    vault = new TokenVault({ dbPath: ":memory:" });
+    vault = new TokenVault({
+      dbPath: ":memory:",
+      encryptionKey: "mcp-test-vault-key",
+    });
   });
 
   afterEach(() => {
@@ -319,11 +544,42 @@ for await (const chunk of Bun.stdin.stream()) {
 
     const httpHandle = server.serveHttp({ port: 0 });
     try {
+      // Unauthenticated HTTP request must be rejected with 401
+      const unauthRes = await fetch(httpHandle.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(unauthRes.status).toBe(401);
+
+      // Authenticated tools/list preserves full JSON Schema properties
+      const listRes = await fetch(httpHandle.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${httpHandle.authToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        result?: {
+          tools?: Array<{
+            name: string;
+            inputSchema?: { properties?: Record<string, { type?: string }>; required?: string[] };
+          }>;
+        };
+      };
+      const listedEcho = listJson.result?.tools?.find((t) => t.name === "echo_msg");
+      expect(listedEcho?.inputSchema?.properties?.text?.type).toBe("string");
+      expect(listedEcho?.inputSchema?.required).toContain("text");
+
       const manager = new McpManager({ registry: new ToolRegistry() });
       await manager.connect({
         name: "local",
         transport: "http",
         url: httpHandle.url,
+        headers: { Authorization: `Bearer ${httpHandle.authToken}` },
       });
 
       const remoteTool = manager.getRegistry().get("local__echo_msg");

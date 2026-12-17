@@ -1,13 +1,15 @@
+import { existsSync, realpathSync } from "node:fs";
 import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+  access,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { classifyPath } from "@harness/sandbox";
 
 export class WorkspaceAccessError extends Error {
   readonly status: number;
@@ -63,7 +65,10 @@ export interface WorkspaceGitDiffResult {
   unifiedDiff: string;
   before: string;
   after: string;
+  truncated?: boolean;
 }
+
+const MAX_TREE_NODES = 2_000;
 
 const SKIPPED_DIRS = new Set([
   ".git",
@@ -131,9 +136,51 @@ function isInsideRoot(rootReal: string, targetReal: string): boolean {
   );
 }
 
+function assertPathGuardSafe(
+  rootReal: string,
+  targetPath: string,
+  normalizedRel: string,
+): void {
+  const rel = relative(rootReal, targetPath);
+  if (rel === "") {
+    return;
+  }
+  const check = classifyPath(targetPath, rootReal);
+  if (check.zone === "protected" || check.zone === "outside_workspace") {
+    throw new WorkspaceAccessError(
+      check.reason ?? `Path blocked by PathGuard: ${normalizedRel}`,
+      403,
+    );
+  }
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function truncateUtf8ToBytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) {
+    return { text, truncated: false };
+  }
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return {
+    text: `${buf.subarray(0, end).toString("utf8")}\n... [truncated: exceeded 2 MiB preview limit]\n`,
+    truncated: true,
+  };
+}
+
 /**
  * Resolves `relativePath` strictly inside `workspaceRoot`, blocking `..`
- * segments and symlink escapes outside the workspace root.
+ * segments, symlink escapes outside the workspace root, and `PathGuard` protected paths.
  */
 export function resolveWorkspacePath(
   workspaceRoot: string,
@@ -173,6 +220,7 @@ export function resolveWorkspacePath(
         403,
       );
     }
+    assertPathGuardSafe(rootReal, candidateReal, normalizedRel);
     return candidateReal;
   }
 
@@ -192,29 +240,98 @@ export function resolveWorkspacePath(
     cursor = dirname(cursor);
   }
 
+  assertPathGuardSafe(rootReal, candidate, normalizedRel);
   return candidate;
 }
 
-export function listWorkspaceTree(
+export async function resolveWorkspacePathAsync(
+  workspaceRoot: string,
+  relativePath = ".",
+): Promise<string> {
+  const trimmedRoot = workspaceRoot.trim();
+  if (!trimmedRoot) {
+    throw new WorkspaceAccessError("Workspace directory is not configured", 400);
+  }
+  const resolvedRoot = resolve(trimmedRoot);
+  if (!(await pathExists(resolvedRoot))) {
+    throw new WorkspaceAccessError("Workspace directory does not exist", 404);
+  }
+  const rootReal = await realpath(resolvedRoot);
+
+  const normalizedRel = relativePath.trim() === "" ? "." : relativePath.trim();
+  if (isAbsolute(normalizedRel)) {
+    throw new WorkspaceAccessError(
+      `Absolute paths are not allowed outside workspace: ${normalizedRel}`,
+      403,
+    );
+  }
+
+  const candidate = resolve(rootReal, normalizedRel);
+  if (!isInsideRoot(rootReal, candidate)) {
+    throw new WorkspaceAccessError(
+      `Path escapes workspace root: ${normalizedRel}`,
+      403,
+    );
+  }
+
+  if (await pathExists(candidate)) {
+    const candidateReal = await realpath(candidate);
+    if (!isInsideRoot(rootReal, candidateReal)) {
+      throw new WorkspaceAccessError(
+        `Symlink escapes workspace root: ${normalizedRel}`,
+        403,
+      );
+    }
+    assertPathGuardSafe(rootReal, candidateReal, normalizedRel);
+    return candidateReal;
+  }
+
+  let cursor = dirname(candidate);
+  while (cursor !== dirname(cursor)) {
+    if (await pathExists(cursor)) {
+      const cursorReal = await realpath(cursor);
+      if (!isInsideRoot(rootReal, cursorReal)) {
+        throw new WorkspaceAccessError(
+          `Parent symlink escapes workspace root: ${normalizedRel}`,
+          403,
+        );
+      }
+      break;
+    }
+    cursor = dirname(cursor);
+  }
+
+  assertPathGuardSafe(rootReal, candidate, normalizedRel);
+  return candidate;
+}
+
+export async function listWorkspaceTree(
   workspaceRoot: string,
   relativePath = ".",
   maxDepth = 3,
-): WorkspaceTreeNode[] {
+  maxNodes = MAX_TREE_NODES,
+): Promise<WorkspaceTreeNode[]> {
   const boundedDepth = Math.max(1, Math.min(6, Math.floor(maxDepth)));
-  const rootReal = realpathSync(resolve(workspaceRoot));
-  const targetDir = resolveWorkspacePath(rootReal, relativePath);
-  const stat = statSync(targetDir);
-  if (!stat.isDirectory()) {
+  const boundedMaxNodes = Math.max(1, Math.min(10_000, Math.floor(maxNodes)));
+  const rootReal = await realpath(resolve(workspaceRoot));
+  const targetDir = await resolveWorkspacePathAsync(rootReal, relativePath);
+  const targetStat = await stat(targetDir);
+  if (!targetStat.isDirectory()) {
     throw new WorkspaceAccessError(
       `Target path is not a directory: ${relativePath}`,
       400,
     );
   }
 
-  const walk = (dirPath: string, depth: number): WorkspaceTreeNode[] => {
+  let nodeCount = 0;
+
+  const walk = async (dirPath: string, depth: number): Promise<WorkspaceTreeNode[]> => {
+    if (nodeCount >= boundedMaxNodes) {
+      return [];
+    }
     let entries;
     try {
-      entries = readdirSync(dirPath, { withFileTypes: true });
+      entries = await readdir(dirPath, { withFileTypes: true });
     } catch {
       return [];
     }
@@ -223,22 +340,34 @@ export function listWorkspaceTree(
     const files: WorkspaceTreeNode[] = [];
 
     for (const entry of entries) {
+      if (nodeCount >= boundedMaxNodes) {
+        break;
+      }
       if (SKIPPED_DIRS.has(entry.name)) {
         continue;
       }
       const fullPath = join(dirPath, entry.name);
       const relPath = relative(rootReal, fullPath).split(sep).join("/");
+      const guard = classifyPath(fullPath, rootReal);
+      if (guard.zone === "protected" || guard.zone === "outside_workspace") {
+        continue;
+      }
       if (entry.isDirectory()) {
+        nodeCount += 1;
         dirs.push({
           name: entry.name,
           path: relPath,
           type: "dir",
-          children: depth < boundedDepth ? walk(fullPath, depth + 1) : [],
+          children:
+            depth < boundedDepth && nodeCount < boundedMaxNodes
+              ? await walk(fullPath, depth + 1)
+              : [],
         });
       } else if (entry.isFile()) {
+        nodeCount += 1;
         let size: number | undefined;
         try {
-          size = statSync(fullPath).size;
+          size = (await stat(fullPath)).size;
         } catch {
           size = undefined;
         }
@@ -261,30 +390,30 @@ export function listWorkspaceTree(
   return walk(targetDir, 1);
 }
 
-export function readWorkspaceFile(
+export async function readWorkspaceFile(
   workspaceRoot: string,
   relativePath: string,
-): WorkspaceFileReadResult {
+): Promise<WorkspaceFileReadResult> {
   if (!relativePath || relativePath.trim() === "" || relativePath.trim() === ".") {
     throw new WorkspaceAccessError("File path is required", 400);
   }
-  const rootReal = realpathSync(resolve(workspaceRoot));
-  const target = resolveWorkspacePath(rootReal, relativePath);
-  if (!existsSync(target)) {
+  const rootReal = await realpath(resolve(workspaceRoot));
+  const target = await resolveWorkspacePathAsync(rootReal, relativePath);
+  if (!(await pathExists(target))) {
     throw new WorkspaceAccessError(`File not found: ${relativePath}`, 404);
   }
-  const stat = statSync(target);
-  if (!stat.isFile()) {
+  const fileStat = await stat(target);
+  if (!fileStat.isFile()) {
     throw new WorkspaceAccessError(`Path is not a file: ${relativePath}`, 400);
   }
-  if (stat.size > MAX_READ_BYTES) {
+  if (fileStat.size > MAX_READ_BYTES) {
     throw new WorkspaceAccessError(
-      `File exceeds 2 MiB preview limit (${stat.size} bytes)`,
+      `File exceeds 2 MiB preview limit (${fileStat.size} bytes)`,
       413,
     );
   }
 
-  const raw = readFileSync(target);
+  const raw = await readFile(target);
   const sampleLen = Math.min(raw.length, 8192);
   let isBinary = false;
   for (let i = 0; i < sampleLen; i += 1) {
@@ -298,31 +427,31 @@ export function readWorkspaceFile(
   return {
     path: relPath,
     content: isBinary ? "" : raw.toString("utf8"),
-    size: stat.size,
-    mtimeMs: stat.mtimeMs,
+    size: fileStat.size,
+    mtimeMs: fileStat.mtimeMs,
     language: detectMonacoLanguage(relPath),
     binary: isBinary,
   };
 }
 
-export function writeWorkspaceFile(
+export async function writeWorkspaceFile(
   workspaceRoot: string,
   relativePath: string,
   content: string,
-): WorkspaceFileWriteResult {
+): Promise<WorkspaceFileWriteResult> {
   if (!relativePath || relativePath.trim() === "" || relativePath.trim() === ".") {
     throw new WorkspaceAccessError("File path is required", 400);
   }
-  const rootReal = realpathSync(resolve(workspaceRoot));
-  const target = resolveWorkspacePath(rootReal, relativePath);
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, content, "utf8");
-  const stat = statSync(target);
+  const rootReal = await realpath(resolve(workspaceRoot));
+  const target = await resolveWorkspacePathAsync(rootReal, relativePath);
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, content, "utf8");
+  const fileStat = await stat(target);
   const relPath = relative(rootReal, target).split(sep).join("/");
   return {
     path: relPath,
-    size: stat.size,
-    mtimeMs: stat.mtimeMs,
+    size: fileStat.size,
+    mtimeMs: fileStat.mtimeMs,
   };
 }
 
@@ -346,7 +475,7 @@ async function runGitCommand(
 export async function getWorkspaceGitStatus(
   workspaceRoot: string,
 ): Promise<WorkspaceGitStatusResult> {
-  const rootReal = realpathSync(resolve(workspaceRoot));
+  const rootReal = await realpath(resolve(workspaceRoot));
   const res = await runGitCommand(rootReal, [
     "status",
     "--porcelain=v1",
@@ -418,32 +547,48 @@ export async function getWorkspaceGitDiff(
   workspaceRoot: string,
   relativePath?: string,
 ): Promise<WorkspaceGitDiffResult> {
-  const rootReal = realpathSync(resolve(workspaceRoot));
+  const rootReal = await realpath(resolve(workspaceRoot));
   if (!relativePath || !relativePath.trim()) {
     const diffRes = await runGitCommand(rootReal, ["diff", "HEAD"]);
     const fallbackRes =
       diffRes.exitCode === 0
         ? diffRes
         : await runGitCommand(rootReal, ["diff"]);
+    const capped = truncateUtf8ToBytes(fallbackRes.stdout, MAX_READ_BYTES);
     return {
       path: null,
-      unifiedDiff: fallbackRes.stdout,
+      unifiedDiff: capped.text,
       before: "",
       after: "",
+      ...(capped.truncated ? { truncated: true } : {}),
     };
   }
 
   const normalized = relativePath.trim();
-  const safeTarget = resolveWorkspacePath(rootReal, normalized);
+  const safeTarget = await resolveWorkspacePathAsync(rootReal, normalized);
   const relPosix = relative(rootReal, safeTarget).split(sep).join("/");
 
   const showRes = await runGitCommand(rootReal, ["show", `HEAD:${relPosix}`]);
-  const before = showRes.exitCode === 0 ? showRes.stdout : "";
+  const cappedBefore = truncateUtf8ToBytes(
+    showRes.exitCode === 0 ? showRes.stdout : "",
+    MAX_READ_BYTES,
+  );
+  const before = cappedBefore.text;
 
   let after = "";
-  if (existsSync(safeTarget) && statSync(safeTarget).isFile()) {
-    const readRes = readWorkspaceFile(rootReal, relPosix);
-    after = readRes.binary ? "" : readRes.content;
+  let fileTooLarge = cappedBefore.truncated;
+  if ((await pathExists(safeTarget)) && (await stat(safeTarget)).isFile()) {
+    try {
+      const readRes = await readWorkspaceFile(rootReal, relPosix);
+      after = readRes.binary ? "" : readRes.content;
+    } catch (err) {
+      if (err instanceof WorkspaceAccessError && err.status === 413) {
+        fileTooLarge = true;
+        after = "";
+      } else {
+        throw err;
+      }
+    }
   }
 
   const diffRes = await runGitCommand(rootReal, [
@@ -453,7 +598,7 @@ export async function getWorkspaceGitDiff(
     relPosix,
   ]);
   let unifiedDiff = diffRes.exitCode === 0 ? diffRes.stdout : "";
-  if (!unifiedDiff && (before !== after || (!before && after))) {
+  if (!unifiedDiff && !fileTooLarge && (before !== after || (!before && after))) {
     const addedLines = after.split("\n").map((l) => `+${l}`);
     const removedLines = before ? before.split("\n").map((l) => `-${l}`) : [];
     unifiedDiff = [
@@ -464,11 +609,215 @@ export async function getWorkspaceGitDiff(
       ...addedLines,
     ].join("\n");
   }
+  const cappedDiff = truncateUtf8ToBytes(unifiedDiff, MAX_READ_BYTES);
+  const truncated = fileTooLarge || cappedDiff.truncated;
 
   return {
     path: relPosix,
-    unifiedDiff,
+    unifiedDiff: cappedDiff.text,
     before,
     after,
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+export interface WorkspaceSymbolMatch {
+  name: string;
+  kind: "function" | "class" | "interface" | "type" | "const" | "enum" | "symbol";
+  path: string;
+  line: number;
+  preview: string;
+}
+
+export interface WorkspaceSearchResult {
+  kind: "files" | "symbols";
+  query: string;
+  files: string[];
+  symbols: WorkspaceSymbolMatch[];
+  totalMatched: number;
+  truncated: boolean;
+}
+
+const SYMBOL_DECLARATION_RE =
+  /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|const|enum|def|fn|struct|trait)\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
+
+function scoreFileMatch(relPath: string, queryLower: string): number {
+  if (!queryLower) return 1;
+  const lower = relPath.toLowerCase();
+  const base = lower.split("/").pop() ?? lower;
+  if (base === queryLower) return 1000;
+  if (base.startsWith(queryLower)) return 500;
+  if (lower.includes(queryLower)) return 250 - Math.min(200, lower.indexOf(queryLower));
+  // Fuzzy subsequence match
+  let qi = 0;
+  for (let i = 0; i < lower.length && qi < queryLower.length; i += 1) {
+    if (lower[i] === queryLower[qi]) qi += 1;
+  }
+  return qi === queryLower.length ? 50 : 0;
+}
+
+/**
+ * Searches workspace files or top-level symbol declarations using `rg --files`
+ * / `rg --json` honoring `.gitignore` with NO 200-file cutoff.
+ */
+export async function searchWorkspace(
+  workspaceRoot: string,
+  options: {
+    q?: string;
+    kind?: "files" | "symbols";
+    limit?: number;
+  } = {},
+): Promise<WorkspaceSearchResult> {
+  const rootReal = await realpath(resolve(workspaceRoot));
+  const query = (options.q ?? "").trim();
+  const queryLower = query.toLowerCase();
+  const kind = options.kind ?? "files";
+  const limit = Math.max(1, Math.min(5_000, Math.floor(options.limit ?? 500)));
+  const rgBin = Bun.which("rg");
+
+  if (kind === "files") {
+    let allFiles: string[] = [];
+    if (rgBin) {
+      const proc = Bun.spawn(
+        [rgBin, "--files", "--no-require-git", "--color=never", "--glob", "!.git/**"],
+        { cwd: rootReal, stdout: "pipe", stderr: "pipe" },
+      );
+      const [stdout, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        proc.exited,
+      ]);
+      if (exitCode === 0 || exitCode === 1) {
+        allFiles = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^\.\//, ""))
+          .filter((l) => l.length > 0);
+      }
+    } else {
+      const glob = new Bun.Glob("**/*");
+      for await (const rel of glob.scan({ cwd: rootReal, dot: false, onlyFiles: true })) {
+        const parts = rel.split(/[\\/]/);
+        if (parts.some((p) => SKIPPED_DIRS.has(p))) continue;
+        allFiles.push(rel.split(sep).join("/"));
+      }
+    }
+
+    const scored = allFiles
+      .map((f) => ({ path: f, score: scoreFileMatch(f, queryLower) }))
+      .filter((item) => item.score > 0);
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.path.localeCompare(b.path);
+    });
+
+    const totalMatched = scored.length;
+    const files = scored.slice(0, limit).map((s) => s.path);
+    return {
+      kind: "files",
+      query,
+      files,
+      symbols: [],
+      totalMatched,
+      truncated: totalMatched > files.length,
+    };
+  }
+
+  // kind === "symbols"
+  const symbols: WorkspaceSymbolMatch[] = [];
+  if (rgBin) {
+    const pattern =
+      "^\\s*(export\\s+)?(default\\s+)?(abstract\\s+)?(async\\s+)?(function|class|interface|type|const|enum|def|fn|struct|trait)\\s+[A-Za-z_$][A-Za-z0-9_$]*";
+    const proc = Bun.spawn(
+      [
+        rgBin,
+        "--json",
+        "--no-require-git",
+        "--max-filesize",
+        "1M",
+        "--max-columns",
+        "300",
+        "--glob",
+        "!.git/**",
+        "--",
+        pattern,
+        rootReal,
+      ],
+      { cwd: rootReal, stdout: "pipe", stderr: "pipe" },
+    );
+    const stdout = await new Response(proc.stdout).text();
+    await proc.exited;
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line) as {
+          type?: string;
+          data?: {
+            path?: { text?: string };
+            line_number?: number;
+            lines?: { text?: string };
+          };
+        };
+        if (msg.type !== "match" || !msg.data?.path?.text || !msg.data.lines?.text) {
+          continue;
+        }
+        const rawLine = msg.data.lines.text.trim();
+        const m = SYMBOL_DECLARATION_RE.exec(rawLine);
+        if (!m?.[1] || !m[2]) continue;
+        const symName = m[2];
+        if (queryLower && !symName.toLowerCase().includes(queryLower)) {
+          continue;
+        }
+        const rawKind = m[1];
+        const mappedKind: WorkspaceSymbolMatch["kind"] =
+          rawKind === "function" || rawKind === "def" || rawKind === "fn"
+            ? "function"
+            : rawKind === "class" || rawKind === "struct"
+              ? "class"
+              : rawKind === "interface" || rawKind === "trait"
+                ? "interface"
+                : rawKind === "type"
+                  ? "type"
+                  : rawKind === "const"
+                    ? "const"
+                    : rawKind === "enum"
+                      ? "enum"
+                      : "symbol";
+        const abs = isAbsolute(msg.data.path.text)
+          ? msg.data.path.text
+          : resolve(rootReal, msg.data.path.text);
+        symbols.push({
+          name: symName,
+          kind: mappedKind,
+          path: relative(rootReal, abs).split(sep).join("/"),
+          line: msg.data.line_number ?? 1,
+          preview: rawLine.slice(0, 200),
+        });
+      } catch {
+        // Ignore malformed JSON line
+      }
+    }
+  }
+
+  symbols.sort((a, b) => {
+    if (queryLower) {
+      const aExact = a.name.toLowerCase() === queryLower ? 1 : 0;
+      const bExact = b.name.toLowerCase() === queryLower ? 1 : 0;
+      if (bExact !== aExact) return bExact - aExact;
+      const aStarts = a.name.toLowerCase().startsWith(queryLower) ? 1 : 0;
+      const bStarts = b.name.toLowerCase().startsWith(queryLower) ? 1 : 0;
+      if (bStarts !== aStarts) return bStarts - aStarts;
+    }
+    return a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
+  });
+
+  const totalMatched = symbols.length;
+  const sliced = symbols.slice(0, limit);
+  return {
+    kind: "symbols",
+    query,
+    files: [],
+    symbols: sliced,
+    totalMatched,
+    truncated: totalMatched > sliced.length,
   };
 }

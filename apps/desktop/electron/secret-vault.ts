@@ -33,6 +33,21 @@ export const SUPPORTED_PROVIDER_SECRETS = [
     label: "Harness Cloud Space",
     placeholder: "hc_...",
   },
+  {
+    envVar: "AWS_ACCESS_KEY_ID",
+    label: "AWS Bedrock Access Key",
+    placeholder: "AKIA...",
+  },
+  {
+    envVar: "AWS_SECRET_ACCESS_KEY",
+    label: "AWS Bedrock Secret Key",
+    placeholder: "aws-secret...",
+  },
+  {
+    envVar: "AWS_REGION",
+    label: "AWS Bedrock Region",
+    placeholder: "us-east-1",
+  },
 ] as const;
 
 export type SupportedProviderSecretEnv =

@@ -8,3 +8,7 @@ apps/desktop/resources/bin/harness-daemon*
 *.db-wal
 *.db-shm
 .DS_Store
+.terraform/
+.env
+.env.*
+!.env.example

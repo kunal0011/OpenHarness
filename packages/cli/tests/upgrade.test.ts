@@ -14,7 +14,9 @@ import { PassThrough } from "node:stream";
 import { runCli, parseCliArgs, formatHelpText } from "../src/index";
 import {
   ChecksumMismatchError,
+  SignatureVerificationError,
   TARGET_PLATFORMS,
+  UncompiledSelfOverwriteError,
   compareSemver,
   parseSha256Sums,
   performUpgrade,
@@ -184,6 +186,10 @@ describe("harness upgrade (E10-S3)", () => {
                   name: "SHA256SUMS.txt",
                   browser_download_url: "https://example.test/dl/SHA256SUMS.txt",
                 },
+                {
+                  name: "SHA256SUMS.txt.sig",
+                  browser_download_url: "https://example.test/dl/SHA256SUMS.txt.sig",
+                },
               ],
             }),
             { status: 200 },
@@ -191,6 +197,9 @@ describe("harness upgrade (E10-S3)", () => {
         }
         if (url.endsWith("/SHA256SUMS.txt")) {
           return new Response(`${validHash}  harness-linux-x64\n`, { status: 200 });
+        }
+        if (url.endsWith("/SHA256SUMS.txt.sig")) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
         }
         if (url.endsWith("/harness-linux-x64")) {
           return new Response(newBinary, { status: 200 });
@@ -207,6 +216,7 @@ describe("harness upgrade (E10-S3)", () => {
         arch: "x64",
         isMusl: false,
         fetchFn: mockFetch,
+        verifySignature: async () => true,
       });
 
       expect(res.upgraded).toBe(true);
@@ -247,6 +257,10 @@ describe("harness upgrade (E10-S3)", () => {
                   name: "SHA256SUMS.txt",
                   browser_download_url: "https://example.test/dl/SHA256SUMS.txt",
                 },
+                {
+                  name: "SHA256SUMS.txt.sig",
+                  browser_download_url: "https://example.test/dl/SHA256SUMS.txt.sig",
+                },
               ],
             }),
             { status: 200 },
@@ -256,6 +270,9 @@ describe("harness upgrade (E10-S3)", () => {
           return new Response(`${expectedGoodHash}  harness-darwin-arm64\n`, {
             status: 200,
           });
+        }
+        if (url.endsWith("/SHA256SUMS.txt.sig")) {
+          return new Response(new Uint8Array([9, 9, 9]), { status: 200 });
         }
         if (url.endsWith("/harness-darwin-arm64")) {
           return new Response(tamperedBinary, { status: 200 });
@@ -270,10 +287,107 @@ describe("harness upgrade (E10-S3)", () => {
           platform: "darwin",
           arch: "arm64",
           fetchFn: mockFetch,
+          verifySignature: async () => true,
         }),
       ).rejects.toBeInstanceOf(ChecksumMismatchError);
 
       expect(readFileSync(execPath)).toEqual(originalBytes);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("performUpgrade rejects uncompiled bun self-overwrite and missing/invalid signatures", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-upgrade-sec-"));
+    try {
+      // 1. Uncompiled bun runtime self-overwrite rejected before network/disk mutations
+      const mockFetchForBun: UpgradeFetchFn = async () =>
+        new Response(
+          JSON.stringify({
+            tag_name: "v0.9.0",
+            assets: [
+              {
+                name: "harness-darwin-arm64",
+                browser_download_url: "https://example.test/dl/harness-darwin-arm64",
+              },
+              {
+                name: "SHA256SUMS.txt",
+                browser_download_url: "https://example.test/dl/SHA256SUMS.txt",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+
+      await expect(
+        performUpgrade({
+          currentVersion: "0.1.0",
+          platform: "darwin",
+          arch: "arm64",
+          fetchFn: mockFetchForBun,
+        }),
+      ).rejects.toBeInstanceOf(UncompiledSelfOverwriteError);
+
+      // 2. Missing signature asset rejected with SignatureVerificationError
+      const execPath = join(dir, "harness");
+      const orig = Buffer.from("orig-bin");
+      writeFileSync(execPath, orig);
+
+      await expect(
+        performUpgrade({
+          currentVersion: "0.1.0",
+          execPath,
+          platform: "darwin",
+          arch: "arm64",
+          fetchFn: mockFetchForBun,
+        }),
+      ).rejects.toBeInstanceOf(SignatureVerificationError);
+
+      // 3. Invalid signature (verifySignature returns false) rejected without touching binary
+      const mockFetchInvalidSig: UpgradeFetchFn = async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/releases/latest")) {
+          return new Response(
+            JSON.stringify({
+              tag_name: "v0.9.0",
+              assets: [
+                {
+                  name: "harness-darwin-arm64",
+                  browser_download_url: "https://example.test/dl/harness-darwin-arm64",
+                },
+                {
+                  name: "SHA256SUMS.txt",
+                  browser_download_url: "https://example.test/dl/SHA256SUMS.txt",
+                },
+                {
+                  name: "SHA256SUMS.txt.sig",
+                  browser_download_url: "https://example.test/dl/SHA256SUMS.txt.sig",
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/SHA256SUMS.txt")) {
+          return new Response(`${sha256Hex("x")}  harness-darwin-arm64\n`, { status: 200 });
+        }
+        if (url.endsWith("/SHA256SUMS.txt.sig")) {
+          return new Response("bad-sig", { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      await expect(
+        performUpgrade({
+          currentVersion: "0.1.0",
+          execPath,
+          platform: "darwin",
+          arch: "arm64",
+          fetchFn: mockFetchInvalidSig,
+          verifySignature: async () => false,
+        }),
+      ).rejects.toBeInstanceOf(SignatureVerificationError);
+      expect(readFileSync(execPath)).toEqual(orig);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

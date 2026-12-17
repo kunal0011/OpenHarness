@@ -578,21 +578,38 @@ describe("ApprovalPolicyEngine", () => {
     });
     expect(denied.decision).toBe("deny");
 
-    // Protected path writes (.git/, .harness/) never auto-approved in agent_auto or classifier_auto
+    // Protected path writes (.git/, .harness/) never auto-approved in agent_auto or classifier_auto:
+    // fail closed to "deny" when channel/interactive is undefined, and "ask" on interactive channels.
     policy.setMode("agent_auto");
-    const gitWrite = await policy.evaluate({
+    const gitWriteHeadless = await policy.evaluate({
       tool: writeTool,
       args: { path: ".git/hooks/pre-commit", content: "echo pwned" },
       agentId: "builder",
     });
-    expect(gitWrite.decision).toBe("ask");
+    expect(gitWriteHeadless.decision).toBe("deny");
 
-    const harnessWrite = await policy.evaluate({
+    const gitWriteInteractive = await policy.evaluate({
+      tool: writeTool,
+      args: { path: ".git/hooks/pre-commit", content: "echo pwned" },
+      agentId: "builder",
+      channel: "desktop",
+    });
+    expect(gitWriteInteractive.decision).toBe("ask");
+
+    const harnessWriteHeadless = await policy.evaluate({
       tool: writeTool,
       args: { path: "/repo/.harness/config.json", content: "{}" },
       agentId: "builder",
     });
-    expect(harnessWrite.decision).toBe("ask");
+    expect(harnessWriteHeadless.decision).toBe("deny");
+
+    const harnessWriteInteractive = await policy.evaluate({
+      tool: writeTool,
+      args: { path: "/repo/.harness/config.json", content: "{}" },
+      agentId: "builder",
+      channel: "desktop",
+    });
+    expect(harnessWriteInteractive.decision).toBe("ask");
 
     // Normal allowlisted write is approved in agent_auto
     const normalWrite = await policy.evaluate({

@@ -277,6 +277,11 @@ export async function handleBudgetAlert(
   return { tier, payload, actionsTaken };
 }
 
+/** Alias for {@link handleBudgetAlert} used by the Cloud Run Pub/Sub HTTP server. */
+export const evaluateAndEnforceBudget = handleBudgetAlert;
+
+export { budgetGuardHandler } from "./server";
+
 function roundUsd(amount: number): number {
   return Math.round((amount + Number.EPSILON) * 100) / 100;
 }

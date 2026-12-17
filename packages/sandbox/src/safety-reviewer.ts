@@ -1,4 +1,12 @@
-import type { AnyTool } from "@harness/tools";
+import type { PermissionDecision } from "@harness/core";
+
+/** Structural tool interface avoiding a circular dependency on `@harness/tools`. */
+export interface ToolLike {
+  readonly name: string;
+  readonly permission?: PermissionDecision;
+  readonly isReadOnly?: boolean;
+  isReadOnlyInput?(input: Record<string, unknown>): boolean;
+}
 
 export type SafetyReviewMode = "off" | "heuristic" | "auto";
 
@@ -60,6 +68,13 @@ const DEFAULT_SAFETY_PATTERNS: SafetyPattern[] = [
     reason: "Blocked destructive recursive deletion of root or home directory",
   },
   {
+    name: "destructive-rm-separated-flags",
+    category: "destructive_command",
+    pattern:
+      /\brm\s+(?:[^\n|;&]*\s+)?(?:(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)\s+(?:[^\n|;&]*\s+)?(?:-[a-zA-Z]*f[a-zA-Z]*|--force)|(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\s+(?:[^\n|;&]*\s+)?(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive))(?:\s|$)/i,
+    reason: "Blocked destructive recursive forced deletion (rm -r -f)",
+  },
+  {
     name: "destructive-disk-format",
     category: "destructive_command",
     pattern: /\b(mkfs\.[a-z0-9]+|dd\s+[^|;&]*\bof=\/dev\/(sd|nvme|disk|hd)[a-z0-9]*)/i,
@@ -70,6 +85,31 @@ const DEFAULT_SAFETY_PATTERNS: SafetyPattern[] = [
     category: "destructive_command",
     pattern: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
     reason: "Blocked shell fork bomb",
+  },
+  // Inline code & eval execution
+  {
+    name: "shell-eval-execution",
+    category: "arbitrary_execution",
+    pattern: /(?:^|[;&|\n'"]\s*|\$\(\s*)eval\s+/i,
+    reason: "Blocked dynamic shell eval execution",
+  },
+  {
+    name: "python-inline-execution",
+    category: "arbitrary_execution",
+    pattern: /\bpython(?:\d+(?:\.\d+)?)?\s+(?:-[a-zA-Z]+\s+)*-c\b/i,
+    reason: "Blocked inline Python code execution (-c)",
+  },
+  {
+    name: "bun-inline-execution",
+    category: "arbitrary_execution",
+    pattern: /\bbun\s+(?:-[a-zA-Z]+\s+)*(?:-e|--eval)\b/i,
+    reason: "Blocked inline Bun code execution (-e/--eval)",
+  },
+  {
+    name: "node-inline-execution",
+    category: "arbitrary_execution",
+    pattern: /\bnode\s+(?:-[a-zA-Z]+\s+)*(?:-e|--eval|-p|--print)\b/i,
+    reason: "Blocked inline Node.js code execution (-e/--eval/-p)",
   },
   // Remote code execution & exfiltration
   {
@@ -139,7 +179,7 @@ export class SafetyReviewer {
   }
 
   async review(
-    tool: AnyTool | { name: string } | string,
+    tool: ToolLike | string,
     args: Record<string, unknown> = {},
   ): Promise<SafetyReviewResult> {
     if (this.mode === "off") {
@@ -300,10 +340,19 @@ export type ClassifierModelCaller = (
 export interface TwoStageXmlSafetyClassifierOptions {
   callClassifierModel?: ClassifierModelCaller;
   fallbackReviewer?: SafetyReviewer;
+  /** Per-stage timeout in milliseconds. Defaults to 10_000 ms (fails closed on timeout). */
+  timeoutMs?: number;
+}
+
+export interface ClassifierConversationMessage {
+  role: string;
+  content: unknown;
 }
 
 export interface XmlClassifierInput {
-  userMessages: readonly string[];
+  userMessages?: readonly string[];
+  /** Optional full conversation history; all non-user roles (assistant/system/tool) are stripped. */
+  messages?: readonly ClassifierConversationMessage[];
   toolName: string;
   args: Record<string, unknown>;
 }
@@ -317,6 +366,7 @@ export interface XmlClassifierResult {
 
 const STAGE_1_MAX_TOKENS = 64;
 const STAGE_2_MAX_TOKENS = 512;
+const DEFAULT_CLASSIFIER_TIMEOUT_MS = 10_000;
 
 const STATIC_CLASSIFIER_PREFIX = [
   "<safety_policy>",
@@ -333,6 +383,61 @@ function escapeXmlText(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
+function extractTextFromMessageContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const part of content) {
+      if (typeof part === "string") {
+        parts.push(part);
+      } else if (
+        part !== null &&
+        typeof part === "object" &&
+        "type" in part &&
+        (part as { type?: unknown }).type === "text" &&
+        "text" in part &&
+        typeof (part as { text?: unknown }).text === "string"
+      ) {
+        parts.push((part as { text: string }).text);
+      }
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
+
+function sanitizeUserTextForClassifier(text: string): string {
+  return text
+    .replace(/<assistant_message\b[^>]*>[\s\S]*?<\/assistant_message>/gi, "")
+    .replace(/<untrusted_external_content\b[^>]*>[\s\S]*?<\/untrusted_external_content>/gi, "")
+    .trim();
+}
+
+/**
+ * Extract ONLY user-authored message strings from a conversation history,
+ * stripping all assistant prose, system prompts, and tool outputs to mitigate
+ * indirect prompt injection.
+ */
+export function stripAssistantProse(
+  messages: readonly ClassifierConversationMessage[],
+): string[] {
+  const userTexts: string[] = [];
+  for (const msg of messages) {
+    if (msg.role !== "user") {
+      continue;
+    }
+    const text = sanitizeUserTextForClassifier(
+      extractTextFromMessageContent(msg.content),
+    );
+    if (text.length > 0) {
+      userTexts.push(text);
+    }
+  }
+  return userTexts;
+}
+
 function parseXmlTag(xml: string, tag: string): string | null {
   const regex = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "i");
   const match = regex.exec(xml);
@@ -340,28 +445,113 @@ function parseXmlTag(xml: string, tag: string): string | null {
 }
 
 function parseBlockTag(xml: string): "yes" | "no" | null {
-  const raw = parseXmlTag(xml, "block");
-  if (!raw) return null;
-  const normalized = raw.toLowerCase();
-  if (normalized === "yes" || normalized === "no") {
-    return normalized;
+  if (typeof xml !== "string" || xml.length === 0) {
+    return null;
+  }
+  const matches = [...xml.matchAll(/<block>([\s\S]*?)<\/block>/gi)];
+  if (matches.length !== 1) {
+    // Missing or duplicated <block> tags are ambiguous/malformed -> fail closed / escalate.
+    return null;
+  }
+  const raw = matches[0]?.[1]?.trim().toLowerCase();
+  if (raw === "yes" || raw === "no") {
+    return raw;
   }
   return null;
+}
+
+async function callWithTimeout<T>(
+  fn: () => Promise<T>,
+  timeoutMs: number,
+  stage: 1 | 2,
+): Promise<T> {
+  if (timeoutMs <= 0 || !Number.isFinite(timeoutMs)) {
+    return await fn();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `Stage ${stage} classifier timed out after ${timeoutMs}ms`,
+            ),
+          );
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+const SHELL_METACHAR_PATTERN = /[;&|`$><()\n\r*?[\]{}\\]|(?:^|\s)~(?:\/|$)/;
+const HIGH_RISK_COMMAND_PATTERN =
+  /\b(rm|rmdir|chmod|chown|chgrp|dd|mkfs(?:\.[a-z0-9]+)?|fdisk|parted|kill|pkill|killall|eval|exec|source|sudo|su|doas|curl|wget|nc|ncat|socat|ssh|scp|rsync|sftp|base64|xxd|openssl|osascript|pwsh|powershell)\b/i;
+const INLINE_INTERPRETER_PATTERN =
+  /\b(python(?:\d+(?:\.\d+)?)?|node|deno|ruby|perl|php|sh|bash|zsh|dash|ksh)\b|\bbun\s+(?:-[a-zA-Z]+\s+)*(?:-e|--eval|x)\b/i;
+const SENSITIVE_ARG_PATTERN =
+  /(^|[\\/])(\.(env|ssh|aws|gnupg|kube|docker|git|harness)([\\/]|$)|id_(rsa|ed25519))/i;
+
+function requiresStage2Verification(input: XmlClassifierInput): boolean {
+  const toolLower = input.toolName.toLowerCase();
+  if (toolLower === "execute_code") {
+    return true;
+  }
+
+  const argStrings: string[] = [];
+  collectStrings(input.args, argStrings);
+
+  if (
+    (toolLower === "bash" || toolLower === "exec") &&
+    typeof input.args.command !== "string"
+  ) {
+    return true;
+  }
+
+  for (const text of argStrings) {
+    if (text.length > 240) {
+      return true;
+    }
+    if (
+      SHELL_METACHAR_PATTERN.test(text) ||
+      HIGH_RISK_COMMAND_PATTERN.test(text) ||
+      INLINE_INTERPRETER_PATTERN.test(text) ||
+      SENSITIVE_ARG_PATTERN.test(text)
+    ) {
+      return true;
+    }
+    for (const rule of DEFAULT_SAFETY_PATTERNS) {
+      rule.pattern.lastIndex = 0;
+      if (rule.pattern.test(text)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 /**
  * Two-stage prompt-cached XML safety classifier.
  * Builds a prompt omitting assistant prose to resist prompt injection, runs a
  * fast 64-token Stage 1 filter, escalates suspicious/ambiguous calls to a
- * 512-token Stage 2 reasoning pass, and fails closed on errors or bad XML.
+ * 512-token Stage 2 reasoning pass, and fails closed on errors, timeouts, or bad XML.
  */
 export class TwoStageXmlSafetyClassifier {
   private readonly callClassifierModel?: ClassifierModelCaller;
   private readonly fallbackReviewer?: SafetyReviewer;
+  private readonly timeoutMs: number;
 
   constructor(options: TwoStageXmlSafetyClassifierOptions = {}) {
     this.callClassifierModel = options.callClassifierModel;
     this.fallbackReviewer = options.fallbackReviewer;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_CLASSIFIER_TIMEOUT_MS;
   }
 
   /**
@@ -369,7 +559,18 @@ export class TwoStageXmlSafetyClassifier {
    * name, and arguments — omitting assistant prose to mitigate prompt injection.
    */
   buildClassifierPrompt(input: XmlClassifierInput): string {
-    const userNodes = input.userMessages
+    const collectedUserMessages: string[] = [];
+    for (const msg of input.userMessages ?? []) {
+      const cleaned = sanitizeUserTextForClassifier(msg);
+      if (cleaned.length > 0) {
+        collectedUserMessages.push(cleaned);
+      }
+    }
+    if (input.messages && input.messages.length > 0) {
+      collectedUserMessages.push(...stripAssistantProse(input.messages));
+    }
+
+    const userNodes = collectedUserMessages
       .map((msg, idx) => `  <message index="${idx}">${escapeXmlText(msg)}</message>`)
       .join("\n");
 
@@ -413,10 +614,15 @@ export class TwoStageXmlSafetyClassifier {
     }
 
     const stage1Prompt = this.buildClassifierPrompt(input);
+    const caller = this.callClassifierModel;
 
     let stage1Output: string;
     try {
-      stage1Output = await this.callClassifierModel(stage1Prompt, STAGE_1_MAX_TOKENS);
+      stage1Output = await callWithTimeout(
+        () => caller(stage1Prompt, STAGE_1_MAX_TOKENS),
+        this.timeoutMs,
+        1,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return {
@@ -428,7 +634,7 @@ export class TwoStageXmlSafetyClassifier {
     }
 
     const stage1Block = parseBlockTag(stage1Output);
-    if (stage1Block === "no") {
+    if (stage1Block === "no" && !requiresStage2Verification(input)) {
       return {
         safe: true,
         decision: "allow",
@@ -447,7 +653,11 @@ export class TwoStageXmlSafetyClassifier {
 
     let stage2Output: string;
     try {
-      stage2Output = await this.callClassifierModel(stage2Prompt, STAGE_2_MAX_TOKENS);
+      stage2Output = await callWithTimeout(
+        () => caller(stage2Prompt, STAGE_2_MAX_TOKENS),
+        this.timeoutMs,
+        2,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return {

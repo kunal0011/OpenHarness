@@ -1,20 +1,17 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   ArrowLeft,
-  Check,
-  Code2,
-  FolderOpen,
+  Bot,
+  Clock,
+  Cpu,
+  Globe,
   KeyRound,
-  Keyboard,
   Palette,
-  Plug,
+  RefreshCw,
   RotateCcw,
-  RotateCw,
-  Search,
   Server,
   Shield,
   Sliders,
-  Sparkles,
   Store,
   Trash2,
 } from "lucide-react";
@@ -23,22 +20,40 @@ import {
   WORKBENCH_THEMES,
   type AccentColorId,
   type SettingsCategoryId,
+  type ThemeAppearance,
+  type ThemeContrast,
   type UiDensity,
   type WorkbenchSettings,
   type WorkbenchThemeId,
 } from "../lib/settings-store";
+import {
+  DEFAULT_KEYBINDINGS,
+  formatShortcutHint,
+  type KeybindingCommandId,
+  type KeybindingConflict,
+} from "../lib/keybindings";
+import type { RoomApprovalRecord, RoomAwarenessEntry } from "../lib/daemon-client";
 import type {
   ApprovalMode,
-  LayoutPreset,
+  CronJobRecord,
+  DaemonLogRecord,
+  MarketplaceCatalogItem,
+  MarketplaceRegistryRecord,
   McpServerSummary,
   ProviderSecretStatus,
+  RegisteredAgentSummary,
   RewindScope,
   SkillSummary,
+  SpaceSummary,
 } from "../lib/types";
+import { Icon } from "./Icon";
+import { MarketplaceView } from "./MarketplaceView";
+import { SpacesView } from "./SpacesView";
+import { AutomationsView } from "./AutomationsView";
 
 export interface SettingsViewProps {
   settings: WorkbenchSettings;
-  activeCategory?: SettingsCategoryId;
+  activeCategory: SettingsCategoryId;
   workspaceDir: string | null;
   daemonUrl: string;
   daemonManaged: boolean;
@@ -47,150 +62,131 @@ export interface SettingsViewProps {
   modelId: string;
   availableModels: readonly string[];
   mcpServers: readonly McpServerSummary[];
-  skills?: readonly SkillSummary[];
-  providerSecrets?: readonly ProviderSecretStatus[];
-  keychainAvailable?: boolean;
   globalShortcut?: string;
-  onCategoryChange?: (category: SettingsCategoryId) => void;
+  keychainAvailable?: boolean;
+  providerSecrets?: readonly ProviderSecretStatus[];
+  daemonLogs?: readonly DaemonLogRecord[];
+  keybindings?: Record<KeybindingCommandId, string>;
+  keybindingConflicts?: readonly KeybindingConflict[];
+  invalidKeybindings?: ReadonlyArray<{ command: string; chord: string; reason: string }>;
+  activeRoomSpaceId?: string | null;
+  roomAwareness?: readonly RoomAwarenessEntry[];
+  roomApprovals?: readonly RoomApprovalRecord[];
+  // Optional embedded section data (Extensions / Environments / Automations)
+  marketplaceCatalog?: readonly MarketplaceCatalogItem[];
+  marketplaceRegistries?: readonly MarketplaceRegistryRecord[];
+  registeredAgents?: readonly RegisteredAgentSummary[];
+  skills?: readonly SkillSummary[];
+  spaces?: readonly SpaceSummary[];
+  cronJobs?: readonly CronJobRecord[];
+  onSelectCategory?: (category: SettingsCategoryId) => void;
+  onClose?: () => void;
   onUpdateSettings: (patch: Partial<WorkbenchSettings>) => void;
   onResetSettings: () => void;
   onPickWorkspace?: () => void;
-  onSaveProviderSecret?: (envVar: string, value: string) => Promise<void>;
-  onDeleteProviderSecret?: (envVar: string) => Promise<void>;
-  onChangeGlobalShortcut?: (accelerator: string) => Promise<void>;
   onSwitchDaemonTarget: (url: string, token?: string) => void;
-  onRestartManagedDaemon?: () => void;
+  onRestartDaemon?: () => void;
+  onUpdateOllamaHost?: (host: string) => void;
   onModeChange: (mode: ApprovalMode) => void;
   onModelChange: (modelId: string) => void;
-  onOpenMarketplace?: () => void;
-  onClose?: () => void;
+  onChangeGlobalShortcut?: (shortcut: string) => void;
+  onSaveProviderSecret?: (envVar: string, value: string) => void;
+  onDeleteProviderSecret?: (envVar: string) => void;
+  onTestConnection?: (payload: {
+    provider: string;
+    apiKey?: string;
+    baseUrl?: string;
+  }) => Promise<{ ok: boolean; message?: string }>;
+  onRefreshMarketplace?: () => void;
+  onInstallPlugin?: (id: string, scope: "user" | "project" | "local") => void;
+  onRemovePlugin?: (id: string, scope: "user" | "project" | "local") => void;
+  onAddRegistry?: (
+    name: string,
+    source: Record<string, unknown>,
+    scope: "user" | "project" | "local",
+  ) => void;
+  onRefreshSpaces?: () => void;
+  onCreateSpace?: (input: { name: string; description?: string; repoUrl?: string }) => void;
+  onDeleteSpace?: (spaceId: string) => void;
+  onSelectSpaceSession?: (space: SpaceSummary) => void;
+  onResolveRoomApproval?: (
+    spaceId: string,
+    approvalId: string,
+    decision: "allow" | "deny",
+  ) => void;
+  onAddMcpServer?: (config: {
+    name: string;
+    transport: "stdio" | "sse" | "http" | "ws";
+    command?: string;
+    args?: string[];
+    url?: string;
+  }) => Promise<void> | void;
+  onRemoveMcpServer?: (name: string) => Promise<void> | void;
+  onRefreshCron?: () => void;
+  onCreateCronJob?: (job: CronJobRecord) => void;
+  onRunCronJob?: (id: string) => void;
+  onDeleteCronJob?: (id: string) => void;
 }
 
-const CATEGORIES: ReadonlyArray<{
+const NINE_SECTIONS: ReadonlyArray<{
   id: SettingsCategoryId;
   label: string;
-  subtitle: string;
-  Icon: React.ComponentType<{ size?: number }>;
+  icon: typeof Sliders;
 }> = [
-  {
-    id: "general",
-    label: "General",
-    subtitle: "Workspace startup, defaults, and turn queue behavior",
-    Icon: Sliders,
-  },
-  {
-    id: "appearance",
-    label: "Appearance",
-    subtitle: "Color theme, accent palette, interface density, and typography",
-    Icon: Palette,
-  },
-  {
-    id: "models",
-    label: "Models & Providers",
-    subtitle: "Active LLM selection, Ollama local discovery, and trace display",
-    Icon: Sparkles,
-  },
-  {
-    id: "security",
-    label: "Agents & Security",
-    subtitle: "Tool approval policy modes and ShadowGit checkpointing",
-    Icon: Shield,
-  },
-  {
-    id: "editor",
-    label: "Editor & Terminal",
-    subtitle: "Monaco code editor and integrated PTY terminal preferences",
-    Icon: Code2,
-  },
-  {
-    id: "daemon",
-    label: "Daemon & Cloud",
-    subtitle: "Local Braid sidecar supervision and remote Space attachment",
-    Icon: Server,
-  },
-  {
-    id: "mcp",
-    label: "MCP & Extensions",
-    subtitle: "Connected Model Context Protocol servers, skills, and plugins",
-    Icon: Plug,
-  },
-  {
-    id: "shortcuts",
-    label: "Shortcuts",
-    subtitle: "Native menu accelerators and workbench keybindings",
-    Icon: Keyboard,
-  },
+  { id: "general", label: "General", icon: Sliders },
+  { id: "appearance", label: "Appearance", icon: Palette },
+  { id: "models", label: "Models & Providers", icon: Bot },
+  { id: "security", label: "Access & Approvals", icon: Shield },
+  { id: "environments", label: "Environments", icon: Globe },
+  { id: "extensions", label: "Extensions", icon: Store },
+  { id: "automations", label: "Automations", icon: Clock },
+  { id: "daemon", label: "Connection", icon: Server },
+  { id: "advanced", label: "Advanced", icon: Cpu },
 ];
 
-const APPROVAL_DESCRIPTIONS: Record<
-  ApprovalMode,
-  { title: string; detail: string }
-> = {
-  manual: {
-    title: "Manual Approval",
-    detail: "Prompt before running mutating file writes, bash, or sandbox tools.",
-  },
-  agent_auto: {
-    title: "Agent Auto",
-    detail: "Allow read-only & scoped workspace tools; ask on sensitive actions.",
-  },
-  classifier_auto: {
-    title: "Classifier Auto",
-    detail: "Risk-scored automated evaluation before blocking high-impact operations.",
-  },
-  full_auto: {
-    title: "Full Auto",
-    detail: "Autonomous execution inside OS Seatbelt / bwrap / gVisor sandbox.",
-  },
-};
+function normalizeSection(cat: SettingsCategoryId): SettingsCategoryId {
+  if (cat === "mcp") return "extensions";
+  if (cat === "editor" || cat === "shortcuts") return "advanced";
+  return cat;
+}
 
-const KEYBOARD_SHORTCUTS: ReadonlyArray<{
-  keys: string;
-  action: string;
-  scope: string;
-}> = [
-  { keys: "⌘K", action: "Open Command Palette", scope: "Global" },
-  { keys: "⌘,", action: "Open Settings Center", scope: "Global" },
-  { keys: "⌘N / ⌘⇧N", action: "New Agent Thread / New Window", scope: "Agent HQ" },
-  { keys: "⌘O", action: "Open Workspace Folder…", scope: "Workspace" },
-  { keys: "⌘S", action: "Save Active Editor File", scope: "Monaco Editor" },
-  { keys: "⌘W", action: "Close Active Editor Tab", scope: "Monaco Editor" },
-  { keys: "⌘B", action: "Toggle Left Sidebar", scope: "Layout" },
-  { keys: "⌘J / ⌃`", action: "Toggle Integrated PTY Terminal", scope: "Layout" },
-  { keys: "⌘⇧I / ⌘⇧P", action: "Toggle Diffs / Live Browser Preview", scope: "Layout" },
-  { keys: "⌘⇧Space", action: "Global Quick-Summon Window", scope: "OS Hotkey" },
-  { keys: "⌘1 / ⌘2 / ⌘3", action: "Switch Agent / IDE / Review Preset", scope: "Layout" },
-];
-
-function SettingToggle({
-  id,
+function ToggleRow({
+  label,
+  description,
   checked,
   onChange,
-  label,
 }: {
-  id: string;
+  label: string;
+  description: string;
   checked: boolean;
   onChange: (next: boolean) => void;
-  label: string;
 }): React.JSX.Element {
   return (
-    <button
-      id={id}
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      className={`toggle-switch ${checked ? "is-on" : ""}`}
-      onClick={() => onChange(!checked)}
-    >
-      <span className="toggle-thumb" />
-    </button>
+    <div className="setting-row">
+      <div className="setting-copy">
+        <div className="setting-label">{label}</div>
+        <div className="setting-desc">{description}</div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
+        className={`toggle-switch ${checked ? "is-on" : ""}`}
+        onClick={() => onChange(!checked)}
+      >
+        <span className="toggle-thumb" />
+      </button>
+    </div>
   );
 }
 
+/**
+ * Modular 9-section Settings Center (E09-S04 + E08-S01 + E03-S03).
+ */
 export function SettingsView({
   settings,
-  activeCategory: controlledCategory,
+  activeCategory,
   workspaceDir,
   daemonUrl,
   daemonManaged,
@@ -199,447 +195,400 @@ export function SettingsView({
   modelId,
   availableModels,
   mcpServers,
-  skills = [],
-  providerSecrets = [],
+  globalShortcut = "CommandOrControl+Shift+H",
   keychainAvailable = false,
-  globalShortcut = "CommandOrControl+Shift+Space",
-  onCategoryChange,
+  providerSecrets = [],
+  daemonLogs = [],
+  keybindings,
+  keybindingConflicts = [],
+  invalidKeybindings = [],
+  activeRoomSpaceId,
+  roomAwareness = [],
+  roomApprovals = [],
+  marketplaceCatalog = [],
+  marketplaceRegistries = [],
+  registeredAgents = [],
+  skills = [],
+  spaces = [],
+  cronJobs = [],
+  onSelectCategory,
+  onClose,
   onUpdateSettings,
   onResetSettings,
   onPickWorkspace,
-  onSaveProviderSecret,
-  onDeleteProviderSecret,
-  onChangeGlobalShortcut,
   onSwitchDaemonTarget,
-  onRestartManagedDaemon,
+  onRestartDaemon,
+  onUpdateOllamaHost,
   onModeChange,
   onModelChange,
-  onOpenMarketplace,
-  onClose,
+  onChangeGlobalShortcut,
+  onSaveProviderSecret,
+  onDeleteProviderSecret,
+  onTestConnection,
+  onRefreshMarketplace,
+  onInstallPlugin,
+  onRemovePlugin,
+  onAddRegistry,
+  onRefreshSpaces,
+  onCreateSpace,
+  onDeleteSpace,
+  onSelectSpaceSession,
+  onResolveRoomApproval,
+  onAddMcpServer,
+  onRemoveMcpServer,
+  onRefreshCron,
+  onCreateCronJob,
+  onRunCronJob,
+  onDeleteCronJob,
 }: SettingsViewProps): React.JSX.Element {
-  const [internalCategory, setInternalCategory] =
-    useState<SettingsCategoryId>("appearance");
-  const activeCategory = controlledCategory ?? internalCategory;
-  const selectCategory = (cat: SettingsCategoryId) => {
-    setInternalCategory(cat);
-    onCategoryChange?.(cat);
+  const [internalCat, setInternalCat] = useState<SettingsCategoryId>(
+    normalizeSection(activeCategory),
+  );
+  const currentCat = normalizeSection(onSelectCategory ? activeCategory : internalCat);
+  const setCategory = (cat: SettingsCategoryId) => {
+    if (onSelectCategory) onSelectCategory(cat);
+    else setInternalCat(cat);
   };
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [urlInput, setUrlInput] = useState(daemonUrl);
-  useEffect(() => {
-    setUrlInput(daemonUrl);
-  }, [daemonUrl]);
-  const [tokenInput, setTokenInput] = useState("");
+  const [daemonDraft, setDaemonDraft] = useState(daemonUrl);
+  const [daemonTokenDraft, setDaemonTokenDraft] = useState("");
+  const [ollamaDraft, setOllamaDraft] = useState(settings.ollamaHost);
+  const [shortcutDraft, setShortcutDraft] = useState(globalShortcut);
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
-  const [savingSecretKey, setSavingSecretKey] = useState<string | null>(null);
+  const [providerTestStatuses, setProviderTestStatuses] = useState<
+    Record<string, { state: "idle" | "testing" | "ok" | "error"; text?: string }>
+  >({});
 
-  const q = searchQuery.trim().toLowerCase();
-  const matchesSearch = (categoryLabel: string, ...terms: string[]): boolean => {
-    if (!q) return true;
-    const haystack = `${categoryLabel} ${terms.join(" ")}`.toLowerCase();
-    return haystack.includes(q);
+  const runProviderTest = async (
+    key: string,
+    payload: { provider: string; apiKey?: string; baseUrl?: string },
+  ) => {
+    if (!onTestConnection) return;
+    setProviderTestStatuses((prev) => ({
+      ...prev,
+      [key]: { state: "testing", text: "Testing…" },
+    }));
+    try {
+      const res = await onTestConnection(payload);
+      setProviderTestStatuses((prev) => ({
+        ...prev,
+        [key]: {
+          state: res.ok ? "ok" : "error",
+          text: res.message || (res.ok ? "Connected" : "Connection failed"),
+        },
+      }));
+    } catch (err) {
+      setProviderTestStatuses((prev) => ({
+        ...prev,
+        [key]: {
+          state: "error",
+          text: err instanceof Error ? err.message : "Connection failed",
+        },
+      }));
+    }
   };
-
-  const showCategory = (id: SettingsCategoryId): boolean =>
-    q.length > 0 || activeCategory === id;
-
-  const currentMeta =
-    CATEGORIES.find((c) => c.id === activeCategory) ?? CATEGORIES[0]!;
-
-  const visibleGeneralRows = {
-    workspace: matchesSearch("General", "workspace", "folder", "project", "directory"),
-    layout: matchesSearch("General", "default layout", "agent", "ide", "review"),
-    queue: matchesSearch("General", "turn queue", "followup", "steer"),
-    autoDiff: matchesSearch("General", "auto open diff", "inspector"),
-    welcome: matchesSearch("General", "welcome", "starter prompts"),
-    autoSave: matchesSearch("General", "auto save", "editor", "files"),
-    notifications: matchesSearch("General", "native notifications", "dock", "badge", "alert"),
-    globalHotkey: matchesSearch("General", "global shortcut", "hotkey", "quick summon"),
-    previewUrl: matchesSearch("General", "browser preview", "localhost", "webview"),
-  };
-  const anyGeneral = Object.values(visibleGeneralRows).some(Boolean);
-
-  const visibleAppearanceRows = {
-    theme: matchesSearch("Appearance", "theme", "dark", "light", "midnight", "obsidian", "slate", "daylight"),
-    accent: matchesSearch("Appearance", "accent", "color", "cobalt", "emerald", "violet"),
-    density: matchesSearch("Appearance", "density", "compact", "comfortable", "spacious"),
-    fontSize: matchesSearch("Appearance", "ui font size", "scale", "typography"),
-    motion: matchesSearch("Appearance", "reduced motion", "animation"),
-  };
-  const anyAppearance = Object.values(visibleAppearanceRows).some(Boolean);
-
-  const visibleModelsRows = {
-    activeModel: matchesSearch("Models Providers", "model", "ollama", "claude", "gpt", "gemini"),
-    keychain: matchesSearch("Models Providers", "keychain", "api key", "secret", "vault", "anthropic", "openai", "gemini", "ollama"),
-    ollamaHost: matchesSearch("Models Providers", "ollama", "endpoint", "local host"),
-    thinking: matchesSearch("Models Providers", "thinking", "reasoning trace"),
-    usage: matchesSearch("Models Providers", "token", "usage", "cost"),
-  };
-  const anyModels = Object.values(visibleModelsRows).some(Boolean);
-
-  const visibleSecurityRows = {
-    mode: matchesSearch("Agents Security", "approval mode", "manual", "agent_auto", "classifier_auto", "full_auto"),
-    rewind: matchesSearch("Agents Security", "rewind", "scope", "conversation", "workspace"),
-    checkpoints: matchesSearch("Agents Security", "shadowgit", "checkpoints"),
-  };
-  const anySecurity = Object.values(visibleSecurityRows).some(Boolean);
-
-  const visibleEditorRows = {
-    editorFont: matchesSearch("Editor Terminal", "monaco", "editor font size"),
-    tabSize: matchesSearch("Editor Terminal", "tab size", "indent", "spaces"),
-    wordWrap: matchesSearch("Editor Terminal", "word wrap"),
-    minimap: matchesSearch("Editor Terminal", "minimap"),
-    lineNumbers: matchesSearch("Editor Terminal", "line numbers", "relative"),
-    termFont: matchesSearch("Editor Terminal", "terminal font", "xterm", "pty"),
-    cursorStyle: matchesSearch("Editor Terminal", "cursor style", "blink", "block", "bar"),
-    scrollback: matchesSearch("Editor Terminal", "scrollback", "buffer"),
-  };
-  const anyEditor = Object.values(visibleEditorRows).some(Boolean);
-
-  const visibleDaemonRows = {
-    connection: matchesSearch("Daemon Cloud", "daemon", "cloud space", "url", "token", "restart"),
-  };
-  const anyDaemon = Object.values(visibleDaemonRows).some(Boolean);
-
-  const visibleMcpRows = {
-    servers: matchesSearch("MCP Extensions", "mcp", "server", "skills", "plugins", "marketplace"),
-  };
-  const anyMcp = Object.values(visibleMcpRows).some(Boolean);
-
-  const visibleShortcuts =
-    q.length === 0
-      ? KEYBOARD_SHORTCUTS
-      : KEYBOARD_SHORTCUTS.filter((s) =>
-          matchesSearch("Shortcuts", s.keys, s.action, s.scope),
-        );
-
-  const nothingMatched =
-    q.length > 0 &&
-    !anyGeneral &&
-    !anyAppearance &&
-    !anyModels &&
-    !anySecurity &&
-    !anyEditor &&
-    !anyDaemon &&
-    !anyMcp &&
-    visibleShortcuts.length === 0;
+  const [customAccentDraft, setCustomAccentDraft] = useState(
+    settings.customAccentHex ?? "",
+  );
+  const [mcpNameDraft, setMcpNameDraft] = useState("");
+  const [mcpTransport, setMcpTransport] = useState<"stdio" | "http" | "sse" | "ws">("stdio");
+  const [mcpTargetDraft, setMcpTargetDraft] = useState("");
 
   return (
     <section className="settings-shell" aria-label="Workbench Settings Center">
-      <aside className="settings-nav" aria-label="Settings Categories">
-        <div className="settings-nav-header">
-          <div>
-            <h2 className="settings-title">Settings</h2>
-            <div className="settings-subtitle-sm">Braid Desktop v0.2</div>
-          </div>
+      <aside className="settings-nav" aria-label="Settings sections">
+        <div className="settings-nav-head">
           {onClose && (
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
+              className="btn btn-sm btn-subtle"
               onClick={onClose}
-              title="Back to Workbench"
             >
-              <ArrowLeft size={13} />
+              <Icon icon={ArrowLeft} size="meta" />
               <span>Back</span>
             </button>
           )}
+          <span className="settings-nav-title">Settings</span>
         </div>
 
-        <div className="settings-search-box">
-          <Search size={13} className="muted-icon" />
-          <input
-            aria-label="Search settings"
-            className="settings-search-input"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search settings…"
-          />
-        </div>
-
-        <nav className="settings-cat-list">
-          {CATEGORIES.map(({ id, label, Icon }) => {
-            const active = q.length === 0 && activeCategory === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                className={`settings-cat-btn ${active ? "is-active" : ""}`}
-                onClick={() => {
-                  setSearchQuery("");
-                  selectCategory(id);
-                }}
-              >
-                <Icon size={15} />
-                <span>{label}</span>
-              </button>
-            );
-          })}
+        <nav className="settings-nav-list">
+          {NINE_SECTIONS.map((sec) => (
+            <button
+              key={sec.id}
+              type="button"
+              className={`settings-nav-item ${currentCat === sec.id ? "is-active" : ""}`}
+              aria-current={currentCat === sec.id ? "page" : undefined}
+              onClick={() => setCategory(sec.id)}
+            >
+              <Icon icon={sec.icon} size="meta" />
+              <span>{sec.label}</span>
+            </button>
+          ))}
         </nav>
-
-        <div className="settings-nav-footer">
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={onResetSettings}
-          >
-            <RotateCcw size={12} />
-            <span>Reset Defaults</span>
-          </button>
-        </div>
       </aside>
 
-      <div className="settings-content">
-        <header className="settings-content-header">
-          <h1>{q ? `Search results for “${searchQuery}”` : currentMeta.label}</h1>
-          <p>
-            {q
-              ? "Showing matching preferences across all categories"
-              : currentMeta.subtitle}
-          </p>
-        </header>
+      <main className="settings-content">
+        <div className="settings-content-inner">
+          {currentCat === "general" && (
+            <div className="settings-page">
+              <h1 className="type-display">General</h1>
 
-        {nothingMatched && (
-          <div className="empty-state">
-            No settings matched “{searchQuery}”. Clear search to browse categories.
-          </div>
-        )}
-
-        {showCategory("general") && anyGeneral && (
-          <section className="settings-section" aria-label="General Settings">
-            {q && <h3 className="settings-search-group">General</h3>}
-
-            {visibleGeneralRows.workspace && (
               <div className="setting-row">
-                <div className="setting-info">
+                <div className="setting-copy">
                   <div className="setting-label">Active Workspace Folder</div>
                   <div className="setting-desc">
-                    {workspaceDir ?? "No workspace mounted"}
+                    {workspaceDir || "No workspace folder selected"}
                   </div>
                 </div>
-                <div className="setting-control">
-                  {onPickWorkspace && (
+                {onPickWorkspace && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-subtle"
+                    onClick={onPickWorkspace}
+                  >
+                    Change Folder
+                  </button>
+                )}
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <div className="setting-label">Default Workbench Layout</div>
+                  <div className="setting-desc">
+                    Default workspace view when opening new windows.
+                  </div>
+                </div>
+                <div className="segmented-control">
+                  {(["agent", "review"] as const).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`segmented-btn ${settings.defaultLayout === preset ? "is-active" : ""}`}
+                      onClick={() => onUpdateSettings({ defaultLayout: preset })}
+                    >
+                      {preset === "agent" ? "Agent" : "Review"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <div className="setting-label">Global Quick-Summon Hotkey</div>
+                  <div className="setting-desc">
+                    System-wide shortcut to summon or focus Braid Desktop.
+                  </div>
+                </div>
+                <div className="setting-inline-input">
+                  <input
+                    type="text"
+                    className="text-input"
+                    value={shortcutDraft}
+                    onChange={(e) => setShortcutDraft(e.target.value)}
+                    aria-label="Global Quick-Summon Hotkey"
+                  />
+                  {onChangeGlobalShortcut && (
                     <button
                       type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={onPickWorkspace}
+                      className="btn btn-sm btn-subtle"
+                      onClick={() => onChangeGlobalShortcut(shortcutDraft)}
                     >
-                      <FolderOpen size={13} />
-                      <span>Change Folder…</span>
+                      Save
                     </button>
                   )}
                 </div>
               </div>
-            )}
 
-            {visibleGeneralRows.layout && (
+              <ToggleRow
+                label="Native OS Notifications"
+                description="Notify when background turns complete or request approval."
+                checked={settings.enableNotifications}
+                onChange={(v) => onUpdateSettings({ enableNotifications: v })}
+              />
+
+              <ToggleRow
+                label="Auto-Save Edited Files"
+                description="Automatically persist Code Editor changes to disk after 800ms."
+                checked={settings.autoSaveFiles}
+                onChange={(v) => onUpdateSettings({ autoSaveFiles: v })}
+              />
+
+              <ToggleRow
+                label="Confirm Before Closing Active Turn"
+                description="Prompt before closing a window while an agent turn is still running."
+                checked={settings.confirmBeforeExit}
+                onChange={(v) => onUpdateSettings({ confirmBeforeExit: v })}
+              />
+
+              <ToggleRow
+                label="Automatic Turn Checkpoints"
+                description="Snapshot workspace files before mutating turns for instant rewind."
+                checked={settings.autoCheckpoints}
+                onChange={(v) => onUpdateSettings({ autoCheckpoints: v })}
+              />
+
+              <ToggleRow
+                label="Welcome Starter Suggestions"
+                description="Show 3 repo-aware prompt suggestions on new empty threads."
+                checked={settings.showWelcomePrompts}
+                onChange={(v) => onUpdateSettings({ showWelcomePrompts: v })}
+              />
+            </div>
+          )}
+
+          {currentCat === "appearance" && (
+            <div className="settings-page">
+              <h1 className="type-display">Appearance</h1>
+
               <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-default-layout">
-                    Default Workbench Layout
-                  </label>
+                <div className="setting-copy">
+                  <div className="setting-label">Appearance</div>
                   <div className="setting-desc">
-                    Layout preset applied when opening a new workspace window.
+                    OKLCH theme palette mode (System follows OS appearance automatically).
                   </div>
                 </div>
-                <div className="setting-control">
-                  <select
-                    id="set-default-layout"
-                    className="select-input select-input-sm"
-                    value={settings.defaultLayout}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        defaultLayout: e.target.value as LayoutPreset,
-                      })
-                    }
-                  >
-                    <option value="agent">Agent HQ</option>
-                    <option value="ide">IDE Split</option>
-                    <option value="review">Diff &amp; Review</option>
-                  </select>
+                <div className="segmented-control">
+                  {(["system", "dark", "light"] as ThemeAppearance[]).map((a) => (
+                    <button
+                      key={a}
+                      type="button"
+                      className={`segmented-btn ${settings.appearance === a ? "is-active" : ""}`}
+                      onClick={() =>
+                        onUpdateSettings({
+                          appearance: a,
+                          theme: a === "light" ? "daylight" : "midnight",
+                        })
+                      }
+                    >
+                      {a.charAt(0).toUpperCase() + a.slice(1)}
+                    </button>
+                  ))}
                 </div>
               </div>
-            )}
 
-            {visibleGeneralRows.queue && (
               <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-queue-mode">
-                    Default Turn Queue Mode
-                  </label>
+                <div className="setting-copy">
+                  <div className="setting-label">Contrast</div>
                   <div className="setting-desc">
-                    Choose whether concurrent prompts queue cleanly or steer active execution.
+                    High contrast enforces ≥ 7:1 text contrast and sharper borders.
                   </div>
                 </div>
-                <div className="setting-control">
-                  <select
-                    id="set-queue-mode"
-                    className="select-input select-input-sm"
-                    value={settings.defaultQueueMode}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        defaultQueueMode: e.target.value as "followUp" | "steer",
-                      })
-                    }
-                  >
-                    <option value="followUp">followUp</option>
-                    <option value="steer">steer</option>
-                  </select>
+                <div className="segmented-control">
+                  {(["standard", "high"] as ThemeContrast[]).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`segmented-btn ${settings.contrast === c ? "is-active" : ""}`}
+                      onClick={() => onUpdateSettings({ contrast: c })}
+                    >
+                      {c.charAt(0).toUpperCase() + c.slice(1)}
+                    </button>
+                  ))}
                 </div>
               </div>
-            )}
 
-            {visibleGeneralRows.autoDiff && (
               <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-auto-diff">
-                    Auto-Open Inspector on Proposed Diffs
-                  </label>
+                <div className="setting-copy">
+                  <div className="setting-label">Accent Color</div>
                   <div className="setting-desc">
-                    Automatically reveal the right diff review drawer when the agent proposes file changes.
+                    Used sparingly for focus rings, links, running state, and active indicators.
                   </div>
                 </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-auto-diff"
-                    checked={settings.autoOpenDiffOnProposal}
-                    label="Auto-Open Inspector on Proposed Diffs"
-                    onChange={(v) =>
-                      onUpdateSettings({ autoOpenDiffOnProposal: v })
-                    }
-                  />
-                </div>
-              </div>
-            )}
-
-            {visibleGeneralRows.welcome && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-welcome-prompts">
-                    Show Welcome Starter Prompts
-                  </label>
-                  <div className="setting-desc">
-                    Display quick-action repository starter cards in empty Agent HQ threads.
-                  </div>
-                </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-welcome-prompts"
-                    checked={settings.showWelcomePrompts}
-                    label="Show Welcome Starter Prompts"
-                    onChange={(v) => onUpdateSettings({ showWelcomePrompts: v })}
-                  />
-                </div>
-              </div>
-            )}
-
-            {visibleGeneralRows.autoSave && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-auto-save">
-                    Auto-Save Modified Editor Files
-                  </label>
-                  <div className="setting-desc">
-                    Persist Monaco Editor buffers automatically after brief typing pauses.
-                  </div>
-                </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-auto-save"
-                    checked={settings.autoSaveFiles}
-                    label="Auto-Save Modified Editor Files"
-                    onChange={(v) => onUpdateSettings({ autoSaveFiles: v })}
-                  />
-                </div>
-              </div>
-            )}
-
-            {visibleGeneralRows.notifications && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-native-notifs">
-                    Native OS Notifications &amp; Dock Badges
-                  </label>
-                  <div className="setting-desc">
-                    Alert via macOS/OS notifications and Dock badges when background turns complete or request approval.
-                  </div>
-                </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-native-notifs"
-                    checked={settings.enableNotifications}
-                    label="Native OS Notifications"
-                    onChange={(v) => onUpdateSettings({ enableNotifications: v })}
-                  />
-                </div>
-              </div>
-            )}
-
-            {visibleGeneralRows.globalHotkey && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-global-hotkey">
-                    Global Quick-Summon Hotkey
-                  </label>
-                  <div className="setting-desc">
-                    System-wide OS shortcut to summon Braid from any app.
-                  </div>
-                </div>
-                <div className="setting-control setting-control-wide">
-                  <select
-                    id="set-global-hotkey"
-                    className="select-input select-input-sm"
-                    value={globalShortcut}
-                    onChange={(e) =>
-                      void onChangeGlobalShortcut?.(e.target.value)
-                    }
-                  >
-                    <option value="CommandOrControl+Shift+Space">⌘⇧Space (Default)</option>
-                    <option value="Alt+Space">⌥Space</option>
-                    <option value="CommandOrControl+Alt+H">⌘⌥H</option>
-                    <option value="">Disabled</option>
-                  </select>
-                </div>
-              </div>
-            )}
-
-            {visibleGeneralRows.previewUrl && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-preview-url">
-                    Default Live Preview URL
-                  </label>
-                  <div className="setting-desc">
-                    Initial target loaded when opening the built-in Electron Browser Preview pane.
-                  </div>
-                </div>
-                <div className="setting-control setting-control-wide">
+                <div className="accent-swatch-row">
+                  {(Object.keys(ACCENT_PALETTES) as AccentColorId[]).map((key) => {
+                    const pal = ACCENT_PALETTES[key];
+                    const selected = !settings.customAccentHex && settings.accent === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`accent-swatch-btn ${selected ? "is-active" : ""}`}
+                        style={{ backgroundColor: pal.hex }}
+                        title={pal.label}
+                        aria-label={pal.label}
+                        aria-pressed={selected}
+                        onClick={() =>
+                          onUpdateSettings({
+                            accent: key,
+                            customAccentHex: undefined,
+                          })
+                        }
+                      />
+                    );
+                  })}
                   <input
-                    id="set-preview-url"
-                    className="text-input text-input-sm"
-                    value={settings.defaultPreviewUrl}
-                    onChange={(e) =>
-                      onUpdateSettings({ defaultPreviewUrl: e.target.value })
-                    }
+                    type="text"
+                    className="text-input accent-hex-input"
+                    value={customAccentDraft}
+                    placeholder="#2dd4bf"
+                    aria-label="Custom accent hex"
+                    onChange={(e) => {
+                      setCustomAccentDraft(e.target.value);
+                      if (/^#[0-9a-f]{6}$/i.test(e.target.value.trim())) {
+                        onUpdateSettings({ customAccentHex: e.target.value.trim() });
+                      }
+                    }}
                   />
                 </div>
               </div>
-            )}
-          </section>
-        )}
 
-        {showCategory("appearance") && anyAppearance && (
-          <section className="settings-section" aria-label="Appearance Settings">
-            {q && <h3 className="settings-search-group">Appearance</h3>}
-
-            {visibleAppearanceRows.theme && (
-              <div className="setting-block">
-                <div className="setting-info">
-                  <div className="setting-label">Color Theme</div>
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <div className="setting-label">Interface Density</div>
                   <div className="setting-desc">
-                    Applies immediately across the native workbench, Monaco Editor, and PTY terminal.
+                    Comfortable (32px rows) or Compact (28px rows, 13px body floor).
                   </div>
                 </div>
+                <div className="segmented-control">
+                  {(["comfortable", "compact"] as UiDensity[]).map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className={`segmented-btn ${settings.density === d ? "is-active" : ""}`}
+                      onClick={() => onUpdateSettings({ density: d })}
+                    >
+                      {d.charAt(0).toUpperCase() + d.slice(1)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <div className="setting-label">Text Size</div>
+                  <div className="setting-desc">
+                    Scales all 6 typography steps proportionally ({settings.uiFontSize}px base).
+                  </div>
+                </div>
+                <div className="segmented-control">
+                  {[
+                    { label: "90%", px: 12 },
+                    { label: "100%", px: 13 },
+                    { label: "110%", px: 14 },
+                    { label: "125%", px: 15 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.px}
+                      type="button"
+                      className={`segmented-btn ${settings.uiFontSize === opt.px ? "is-active" : ""}`}
+                      onClick={() => onUpdateSettings({ uiFontSize: opt.px })}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <ToggleRow
+                label="Reduce Motion"
+                description="Disable transitions and shimmer animations across the workbench."
+                checked={settings.reducedMotion}
+                onChange={(v) => onUpdateSettings({ reducedMotion: v })}
+              />
+
+              {/* Quick surface presets (preserves Midnight / Daylight compatibility) */}
+              <div className="setting-group-block">
+                <div className="setting-label">Surface Presets</div>
                 <div className="theme-grid">
                   {WORKBENCH_THEMES.map((t) => {
                     const selected = settings.theme === t.id;
@@ -649,291 +598,198 @@ export function SettingsView({
                         type="button"
                         className={`theme-card ${selected ? "is-active" : ""}`}
                         onClick={() =>
-                          onUpdateSettings({ theme: t.id as WorkbenchThemeId })
+                          onUpdateSettings({
+                            theme: t.id as WorkbenchThemeId,
+                            appearance: t.isLight ? "light" : "dark",
+                            contrast: t.id === "obsidian" ? "high" : "standard",
+                            baseTint: t.id === "slate" ? "cool" : "neutral",
+                          })
                         }
                       >
-                        <div
-                          className="theme-swatch-preview"
-                          style={{
-                            background: t.bg,
-                            borderColor: t.border,
-                          }}
-                        >
-                          <span
-                            className="theme-swatch-sidebar"
-                            style={{ background: t.panel, borderColor: t.border }}
-                          />
-                          <span
-                            className="theme-swatch-accent"
-                            style={{
-                              background:
-                                ACCENT_PALETTES[settings.accent]?.hex ?? "#3b82f6",
-                            }}
-                          />
-                        </div>
-                        <div className="theme-card-meta">
-                          <div className="theme-card-title">
-                            <span>{t.label}</span>
-                            {selected && <Check size={13} className="accent-icon" />}
-                          </div>
-                          <div className="theme-card-desc">{t.description}</div>
-                        </div>
+                        <div className="setting-label">{t.label}</div>
+                        <div className="setting-desc">{t.description}</div>
                       </button>
                     );
                   })}
                 </div>
               </div>
-            )}
+            </div>
+          )}
 
-            {visibleAppearanceRows.accent && (
+          {currentCat === "models" && (
+            <div className="settings-page">
+              <h1 className="type-display">Models &amp; Providers</h1>
+
               <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-label">Accent Color</div>
-                  <div className="setting-desc">
-                    Highlight color for active tabs, focus rings, and primary actions.
-                  </div>
+                <div className="setting-copy">
+                  <div className="setting-label">Active Model</div>
+                  <div className="setting-desc">Default model for new agent turns.</div>
                 </div>
-                <div className="accent-swatches">
-                  {(Object.keys(ACCENT_PALETTES) as AccentColorId[]).map((key) => {
-                    const pal = ACCENT_PALETTES[key];
-                    const selected = settings.accent === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`accent-swatch ${selected ? "is-active" : ""}`}
-                        style={{ background: pal.hex }}
-                        title={pal.label}
-                        aria-label={`Accent ${pal.label}`}
-                        onClick={() => onUpdateSettings({ accent: key })}
-                      >
-                        {selected && <Check size={12} color="#fff" />}
-                      </button>
-                    );
-                  })}
-                </div>
+                <select
+                  className="select-input"
+                  value={modelId}
+                  onChange={(e) => onModelChange(e.target.value)}
+                  aria-label="Active Model"
+                >
+                  {availableModels.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
               </div>
-            )}
 
-            {visibleAppearanceRows.density && (
               <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-label">Interface Density</div>
+                <div className="setting-copy">
+                  <div className="setting-label">Ollama Host URL</div>
                   <div className="setting-desc">
-                    Adjust spacing across message cards, sidebars, and explorer rows.
+                    Local or LAN Ollama server URL (updates live without restarting daemon).
                   </div>
                 </div>
-                <div className="segmented-control" role="group" aria-label="UI Density">
-                  {(["compact", "comfortable", "spacious"] as UiDensity[]).map(
-                    (d) => (
-                      <button
-                        key={d}
-                        type="button"
-                        className={`segmented-btn ${settings.density === d ? "is-active" : ""}`}
-                        onClick={() => onUpdateSettings({ density: d })}
-                      >
-                        {d}
-                      </button>
-                    ),
+                <div className="setting-inline-input">
+                  <input
+                    type="url"
+                    className="text-input"
+                    value={ollamaDraft}
+                    onChange={(e) => setOllamaDraft(e.target.value)}
+                    aria-label="Ollama Host URL"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-subtle"
+                    onClick={() => {
+                      onUpdateSettings({ ollamaHost: ollamaDraft.trim() });
+                      onUpdateOllamaHost?.(ollamaDraft.trim());
+                    }}
+                  >
+                    Apply
+                  </button>
+                  {onTestConnection && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-subtle"
+                      disabled={providerTestStatuses.ollama?.state === "testing"}
+                      onClick={() =>
+                        void runProviderTest("ollama", {
+                          provider: "ollama",
+                          baseUrl: ollamaDraft.trim(),
+                        })
+                      }
+                    >
+                      {providerTestStatuses.ollama?.state === "testing"
+                        ? "Testing…"
+                        : "Test"}
+                    </button>
                   )}
                 </div>
               </div>
-            )}
+              {providerTestStatuses.ollama?.text && (
+                <div
+                  className={`setting-desc ${
+                    providerTestStatuses.ollama.state === "error"
+                      ? "text-danger"
+                      : "text-success"
+                  }`}
+                >
+                  {providerTestStatuses.ollama.text}
+                </div>
+              )}
 
-            {visibleAppearanceRows.fontSize && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-ui-font">
-                    Workbench Font Size ({settings.uiFontSize}px)
-                  </label>
-                  <div className="setting-desc">
-                    Base UI font size across navigation, sidebars, and chat prose.
-                  </div>
-                </div>
-                <div className="setting-control-inline">
-                  <input
-                    id="set-ui-font"
-                    type="range"
-                    min={12}
-                    max={15}
-                    step={1}
-                    value={settings.uiFontSize}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        uiFontSize: Number.parseInt(e.target.value, 10),
-                      })
-                    }
-                  />
-                  <span className="version-tag">{settings.uiFontSize}px</span>
-                </div>
-              </div>
-            )}
+              <ToggleRow
+                label="Expand Thinking Traces by Default"
+                description="Keep model reasoning traces expanded instead of collapsed."
+                checked={settings.showThinkingTraces}
+                onChange={(v) => onUpdateSettings({ showThinkingTraces: v })}
+              />
 
-            {visibleAppearanceRows.motion && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-reduced-motion">
-                    Reduced Motion
-                  </label>
-                  <div className="setting-desc">
-                    Disable UI animations and spinner transitions.
-                  </div>
+              <div className="setting-group-block">
+                <div className="setting-label">
+                  OS Keychain Secret Vault ({keychainAvailable ? "Available" : "Unavailable"})
                 </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-reduced-motion"
-                    checked={settings.reducedMotion}
-                    label="Reduced Motion"
-                    onChange={(v) => onUpdateSettings({ reducedMotion: v })}
-                  />
-                </div>
-              </div>
-            )}
-          </section>
-        )}
-
-        {showCategory("models") && anyModels && (
-          <section className="settings-section" aria-label="Models and Providers">
-            {q && <h3 className="settings-search-group">Models &amp; Providers</h3>}
-
-            {visibleModelsRows.activeModel && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="settings-model-select">
-                    Active Session Model
-                  </label>
-                  <div className="setting-desc">
-                    Includes local Ollama auto-discovered models and configured cloud providers.
-                  </div>
-                </div>
-                <div className="setting-control setting-control-wide">
-                  <select
-                    id="settings-model-select"
-                    className="select-input select-input-sm"
-                    value={modelId}
-                    onChange={(e) => onModelChange(e.target.value)}
-                  >
-                    {availableModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
-
-            {visibleModelsRows.ollamaHost && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-ollama-host">
-                    Preferred Ollama Endpoint
-                  </label>
-                  <div className="setting-desc">
-                    Local Ollama server probed on daemon boot (`OLLAMA_HOST`).
-                  </div>
-                </div>
-                <div className="setting-control setting-control-wide">
-                  <input
-                    id="set-ollama-host"
-                    className="text-input text-input-sm"
-                    value={settings.ollamaHost}
-                    onChange={(e) =>
-                      onUpdateSettings({ ollamaHost: e.target.value })
-                    }
-                  />
-                </div>
-              </div>
-            )}
-
-            {visibleModelsRows.keychain && (
-              <div className="setting-block">
-                <div className="setting-row-top">
-                  <div className="setting-info">
-                    <div className="setting-label">
-                      OS Keychain Secret Vault
-                    </div>
-                    <div className="setting-desc">
-                      Encrypted via Electron <code>safeStorage</code> (macOS Keychain / DPAPI / libsecret) and injected automatically into the supervised daemon. Keys never leave encrypted storage to plaintext.
-                    </div>
-                  </div>
-                  <span className="version-tag">
-                    {keychainAvailable ? "Keychain Active" : "Unavailable in Browser"}
-                  </span>
+                <div className="setting-desc">
+                  Encrypted via host OS Keychain. Saving keys hot-reloads into the running daemon without interrupting turns.
                 </div>
 
-                <div className="vault-list">
-                  {(providerSecrets.length > 0
-                    ? providerSecrets
-                    : [
-                        { envVar: "ANTHROPIC_API_KEY", label: "Anthropic", configured: false },
-                        { envVar: "OPENAI_API_KEY", label: "OpenAI", configured: false },
-                        { envVar: "GOOGLE_GENERATIVE_AI_API_KEY", label: "Google Gemini", configured: false },
-                        { envVar: "OLLAMA_API_KEY", label: "Ollama Cloud", configured: false },
-                        { envVar: "HARNESS_CLOUD_TOKEN", label: "Harness Cloud Space", configured: false },
-                      ]
-                  ).map((item) => {
-                    const draft = secretDrafts[item.envVar] ?? "";
-                    const busy = savingSecretKey === item.envVar;
+                <div className="secret-vault-list">
+                  {providerSecrets.map((sec) => {
+                    const providerKey =
+                      sec.envVar === "ANTHROPIC_API_KEY"
+                        ? "anthropic"
+                        : sec.envVar === "OPENAI_API_KEY"
+                          ? "openai"
+                          : sec.envVar === "GOOGLE_GENERATIVE_AI_API_KEY"
+                            ? "google"
+                            : sec.envVar.toLowerCase();
+                    const testSt = providerTestStatuses[providerKey];
                     return (
-                      <div key={item.envVar} className="vault-row">
-                        <div className="vault-meta">
-                          <div className="vault-title">
-                            <KeyRound size={13} className="accent-icon" />
-                            <span>{item.label}</span>
-                            <code className="md-inline-code">{item.envVar}</code>
+                      <div key={sec.envVar} className="secret-vault-row">
+                        <div className="setting-copy">
+                          <div className="setting-label">
+                            {sec.label} <code>{sec.envVar}</code>
                           </div>
                           <div className="setting-desc">
-                            {item.configured
-                              ? `Stored in OS Keychain (${"maskedHint" in item && item.maskedHint ? item.maskedHint : "encrypted"})`
-                              : "Not stored — falls back to shell environment if present."}
+                            {testSt?.text
+                              ? testSt.text
+                              : sec.configured
+                                ? `Configured (${sec.maskedHint ?? "stored"})`
+                                : "API key connection"}
                           </div>
                         </div>
-
-                        <div className="vault-controls">
+                        <div className="setting-inline-input">
                           <input
                             type="password"
-                            className="text-input text-input-sm vault-input"
-                            value={draft}
+                            className="text-input"
+                            value={secretDrafts[sec.envVar] ?? ""}
                             onChange={(e) =>
                               setSecretDrafts((prev) => ({
                                 ...prev,
-                                [item.envVar]: e.target.value,
+                                [sec.envVar]: e.target.value,
                               }))
                             }
-                            placeholder={
-                              item.configured ? "Enter new key to rotate…" : "Paste API key…"
-                            }
+                            placeholder="Paste API key…"
+                            aria-label={sec.envVar}
                           />
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            disabled={!draft.trim() || busy || !onSaveProviderSecret}
-                            onClick={async () => {
-                              if (!onSaveProviderSecret || !draft.trim()) return;
-                              setSavingSecretKey(item.envVar);
-                              try {
-                                await onSaveProviderSecret(item.envVar, draft.trim());
-                                setSecretDrafts((prev) => ({
-                                  ...prev,
-                                  [item.envVar]: "",
-                                }));
-                              } finally {
-                                setSavingSecretKey(null);
-                              }
-                            }}
-                          >
-                            {item.configured ? "Update" : "Save"}
-                          </button>
-                          {item.configured && onDeleteProviderSecret && (
+                          {onSaveProviderSecret && (
                             <button
                               type="button"
-                              className="btn btn-ghost btn-sm"
-                              disabled={busy}
-                              title={`Remove ${item.envVar} from Keychain`}
-                              onClick={() => void onDeleteProviderSecret(item.envVar)}
+                              className="btn btn-sm btn-subtle"
+                              disabled={!(secretDrafts[sec.envVar] ?? "").trim()}
+                              onClick={() => {
+                                const val = (secretDrafts[sec.envVar] ?? "").trim();
+                                if (!val) return;
+                                onSaveProviderSecret(sec.envVar, val);
+                                setSecretDrafts((prev) => ({ ...prev, [sec.envVar]: "" }));
+                              }}
                             >
-                              <Trash2 size={12} />
+                              <Icon icon={KeyRound} size="meta" />
+                              <span>Save</span>
+                            </button>
+                          )}
+                          {onTestConnection && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-subtle"
+                              disabled={testSt?.state === "testing"}
+                              onClick={() =>
+                                void runProviderTest(providerKey, {
+                                  provider: providerKey,
+                                  ...(secretDrafts[sec.envVar]?.trim()
+                                    ? { apiKey: secretDrafts[sec.envVar]!.trim() }
+                                    : {}),
+                                })
+                              }
+                            >
+                              {testSt?.state === "testing" ? "Testing…" : "Test"}
+                            </button>
+                          )}
+                          {sec.configured && onDeleteProviderSecret && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label={`Remove ${sec.envVar}`}
+                              onClick={() => onDeleteProviderSecret(sec.envVar)}
+                            >
+                              <Icon icon={Trash2} size="meta" />
                             </button>
                           )}
                         </div>
@@ -942,454 +798,384 @@ export function SettingsView({
                   })}
                 </div>
               </div>
-            )}
+            </div>
+          )}
 
-            {visibleModelsRows.thinking && (
+          {currentCat === "security" && (
+            <div className="settings-page">
+              <h1 className="type-display">Access &amp; Approvals</h1>
+
               <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-show-thinking">
-                    Show Collapsible Reasoning Traces
-                  </label>
+                <div className="setting-copy">
+                  <div className="setting-label">Approval Policy</div>
                   <div className="setting-desc">
-                    Render `thinking.delta` chains inside assistant message cards.
+                    Fail-closed permission posture governing edits and shell commands.
                   </div>
                 </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-show-thinking"
-                    checked={settings.showThinkingTraces}
-                    label="Show Collapsible Reasoning Traces"
-                    onChange={(v) => onUpdateSettings({ showThinkingTraces: v })}
-                  />
-                </div>
+                <select
+                  className="select-input"
+                  value={mode}
+                  onChange={(e) => onModeChange(e.target.value as ApprovalMode)}
+                  aria-label="Approval Policy"
+                >
+                  {approvalModes.map((am) => (
+                    <option key={am} value={am}>
+                      {am}
+                    </option>
+                  ))}
+                </select>
               </div>
-            )}
 
-            {visibleModelsRows.usage && (
               <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-show-usage">
-                    Show Token Usage Badges
-                  </label>
+                <div className="setting-copy">
+                  <div className="setting-label">Default Rewind Scope</div>
                   <div className="setting-desc">
-                    Display input/output token telemetry on completed turns.
+                    Choose whether checkpoint rewind restores conversation, workspace files, or both.
                   </div>
-                </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-show-usage"
-                    checked={settings.showTokenUsage}
-                    label="Show Token Usage Badges"
-                    onChange={(v) => onUpdateSettings({ showTokenUsage: v })}
-                  />
-                </div>
-              </div>
-            )}
-          </section>
-        )}
-
-        {showCategory("security") && anySecurity && (
-          <section className="settings-section" aria-label="Agents and Security">
-            {q && <h3 className="settings-search-group">Agents &amp; Security</h3>}
-
-            {visibleSecurityRows.mode && (
-              <div className="setting-block">
-                <div className="setting-info">
-                  <div className="setting-label">Tool Approval Policy Mode</div>
-                  <div className="setting-desc">
-                    Controls how the Gateway &amp; OS sandbox mediate tool execution.
-                  </div>
-                </div>
-                <div className="mode-cards-grid">
-                  {approvalModes.map((m) => {
-                    const meta = APPROVAL_DESCRIPTIONS[m];
-                    const selected = mode === m;
-                    return (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`theme-card ${selected ? "is-active" : ""}`}
-                        onClick={() => onModeChange(m)}
-                      >
-                        <div className="theme-card-title">
-                          <span>{meta.title}</span>
-                          {selected && <Check size={13} className="accent-icon" />}
-                        </div>
-                        <div className="theme-card-desc">{meta.detail}</div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {visibleSecurityRows.rewind && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-rewind-scope">
-                    Default Rewind Scope
-                  </label>
-                  <div className="setting-desc">
-                    Determines whether checkpoint rewind restores conversation, files, or both.
-                  </div>
-                </div>
-                <div className="setting-control">
-                  <select
-                    id="set-rewind-scope"
-                    className="select-input select-input-sm"
-                    value={settings.defaultRewindScope}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        defaultRewindScope: e.target.value as RewindScope,
-                      })
-                    }
-                  >
-                    <option value="both">both</option>
-                    <option value="conversation">conversation</option>
-                    <option value="workspace">workspace</option>
-                  </select>
-                </div>
-              </div>
-            )}
-
-            {visibleSecurityRows.checkpoints && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-auto-cp">
-                    Automatic ShadowGit Checkpoints
-                  </label>
-                  <div className="setting-desc">
-                    Capture isolated workspace snapshots after every completed turn.
-                  </div>
-                </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-auto-cp"
-                    checked={settings.autoCheckpoints}
-                    label="Automatic ShadowGit Checkpoints"
-                    onChange={(v) => onUpdateSettings({ autoCheckpoints: v })}
-                  />
-                </div>
-              </div>
-            )}
-          </section>
-        )}
-
-        {showCategory("editor") && anyEditor && (
-          <section className="settings-section" aria-label="Editor and Terminal">
-            {q && <h3 className="settings-search-group">Editor &amp; Terminal</h3>}
-
-            {visibleEditorRows.editorFont && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-editor-font">
-                    Monaco Editor Font Size ({settings.editorFontSize}px)
-                  </label>
-                  <div className="setting-desc">Monospace font size inside code tabs.</div>
-                </div>
-                <div className="setting-control-inline">
-                  <input
-                    id="set-editor-font"
-                    type="range"
-                    min={11}
-                    max={18}
-                    step={1}
-                    value={settings.editorFontSize}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        editorFontSize: Number.parseInt(e.target.value, 10),
-                      })
-                    }
-                  />
-                  <span className="version-tag">{settings.editorFontSize}px</span>
-                </div>
-              </div>
-            )}
-
-            {visibleEditorRows.tabSize && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-label">Editor Tab Width</div>
-                  <div className="setting-desc">Spaces inserted per indentation level.</div>
                 </div>
                 <div className="segmented-control">
-                  {([2, 4] as const).map((sz) => (
+                  {(["both", "conversation", "workspace"] as RewindScope[]).map((s) => (
                     <button
-                      key={sz}
+                      key={s}
                       type="button"
-                      className={`segmented-btn ${settings.editorTabSize === sz ? "is-active" : ""}`}
-                      onClick={() => onUpdateSettings({ editorTabSize: sz })}
+                      className={`segmented-btn ${settings.defaultRewindScope === s ? "is-active" : ""}`}
+                      onClick={() => onUpdateSettings({ defaultRewindScope: s })}
                     >
-                      {sz} spaces
+                      {s}
                     </button>
                   ))}
                 </div>
               </div>
-            )}
+            </div>
+          )}
 
-            {visibleEditorRows.wordWrap && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-word-wrap">
-                    Editor Word Wrap
-                  </label>
-                  <div className="setting-desc">Wrap long lines in Monaco Editor.</div>
-                </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-word-wrap"
-                    checked={settings.editorWordWrap === "on"}
-                    label="Editor Word Wrap"
-                    onChange={(v) =>
-                      onUpdateSettings({ editorWordWrap: v ? "on" : "off" })
-                    }
-                  />
-                </div>
+          {currentCat === "environments" && (
+            <div className="settings-page">
+              <h1 className="type-display">Environments</h1>
+              <SpacesView
+                spaces={spaces}
+                activeRoomSpaceId={activeRoomSpaceId}
+                roomAwareness={roomAwareness}
+                roomApprovals={roomApprovals}
+                onRefresh={onRefreshSpaces ?? (() => {})}
+                onCreateSpace={onCreateSpace ?? (() => {})}
+                onDeleteSpace={onDeleteSpace ?? (() => {})}
+                onSelectSpaceSession={onSelectSpaceSession ?? (() => {})}
+                onResolveRoomApproval={onResolveRoomApproval}
+              />
+            </div>
+          )}
+
+          {currentCat === "extensions" && (
+            <div className="settings-page">
+              <h1 className="type-display">Extensions</h1>
+              <MarketplaceView
+                catalog={marketplaceCatalog}
+                registries={marketplaceRegistries}
+                agents={registeredAgents}
+                skills={skills}
+                onRefresh={onRefreshMarketplace ?? (() => {})}
+                onInstallPlugin={(pluginId) => onInstallPlugin?.(pluginId, "user")}
+                onRemovePlugin={(pluginId) => onRemovePlugin?.(pluginId, "user")}
+                onAddRegistry={(name, pathOrUrl) =>
+                  onAddRegistry?.(
+                    name,
+                    pathOrUrl.startsWith("http")
+                      ? { source: "url", url: pathOrUrl }
+                      : { source: "directory", path: pathOrUrl },
+                    "user",
+                  )
+                }
+              />
+
+              <div className="setting-group-block">
+                <div className="setting-label">Connected MCP Servers ({mcpServers.length})</div>
+                {mcpServers.length === 0 ? (
+                  <div className="setting-desc">No MCP servers configured.</div>
+                ) : (
+                  mcpServers.map((srv) => (
+                    <div key={srv.name} className="setting-row">
+                      <div className="setting-copy">
+                        <div className="setting-label">{srv.name}</div>
+                        <div className="setting-desc">
+                          {srv.tools.length} tool{srv.tools.length === 1 ? "" : "s"}
+                        </div>
+                        {srv.tools.length > 0 && (
+                          <details className="mcp-tools-details">
+                            <summary className="type-meta">Inspect tools</summary>
+                            <ul className="mcp-tools-list">
+                              {srv.tools.map((t) => (
+                                <li key={t.name} className="mcp-tool-item">
+                                  <code>{t.name}</code>
+                                  {t.description && (
+                                    <span className="type-meta"> — {t.description}</span>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                      {onRemoveMcpServer && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-subtle"
+                          aria-label={`Remove MCP server ${srv.name}`}
+                          onClick={() => void onRemoveMcpServer(srv.name)}
+                        >
+                          <Icon icon={Trash2} size="meta" />
+                          <span>Disconnect</span>
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+
+                {onAddMcpServer && (
+                  <form
+                    className="mini-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const cleanName = mcpNameDraft.trim();
+                      const cleanTarget = mcpTargetDraft.trim();
+                      if (!cleanName || !cleanTarget) return;
+                      if (mcpTransport === "stdio") {
+                        const parts = cleanTarget.split(/\s+/).filter(Boolean);
+                        void onAddMcpServer({
+                          name: cleanName,
+                          transport: "stdio",
+                          command: parts[0],
+                          args: parts.slice(1),
+                        });
+                      } else {
+                        void onAddMcpServer({
+                          name: cleanName,
+                          transport: mcpTransport,
+                          url: cleanTarget,
+                        });
+                      }
+                      setMcpNameDraft("");
+                      setMcpTargetDraft("");
+                    }}
+                  >
+                    <div className="setting-label">Add MCP Server</div>
+                    <div className="setting-inline-input">
+                      <input
+                        type="text"
+                        className="text-input text-input-sm"
+                        value={mcpNameDraft}
+                        onChange={(e) => setMcpNameDraft(e.target.value)}
+                        placeholder="Server name (e.g. github)"
+                        aria-label="MCP Server Name"
+                      />
+                      <select
+                        className="select-input select-input-sm"
+                        value={mcpTransport}
+                        onChange={(e) =>
+                          setMcpTransport(
+                            e.target.value as "stdio" | "http" | "sse" | "ws",
+                          )
+                        }
+                        aria-label="MCP Transport"
+                      >
+                        <option value="stdio">stdio</option>
+                        <option value="http">http</option>
+                        <option value="sse">sse</option>
+                        <option value="ws">ws</option>
+                      </select>
+                      <input
+                        type="text"
+                        className="text-input text-input-sm"
+                        value={mcpTargetDraft}
+                        onChange={(e) => setMcpTargetDraft(e.target.value)}
+                        placeholder={
+                          mcpTransport === "stdio"
+                            ? "Command & args (e.g. npx -y @mcp/server)"
+                            : "Endpoint URL (https://...)"
+                        }
+                        aria-label="MCP Command or URL"
+                      />
+                      <button
+                        type="submit"
+                        className="btn btn-sm btn-primary"
+                        disabled={!mcpNameDraft.trim() || !mcpTargetDraft.trim()}
+                      >
+                        Add Server
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
-            )}
+            </div>
+          )}
 
-            {visibleEditorRows.minimap && (
+          {currentCat === "automations" && (
+            <div className="settings-page">
+              <h1 className="type-display">Automations</h1>
+              <AutomationsView
+                jobs={cronJobs}
+                onRefresh={onRefreshCron ?? (() => {})}
+                onCreateJob={onCreateCronJob ?? (() => {})}
+                onRunJob={onRunCronJob ?? (() => {})}
+                onDeleteJob={onDeleteCronJob ?? (() => {})}
+              />
+            </div>
+          )}
+
+          {currentCat === "daemon" && (
+            <div className="settings-page">
+              <h1 className="type-display">Connection</h1>
+
               <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-minimap">
-                    Editor Minimap
-                  </label>
-                  <div className="setting-desc">Display overview minimap on right edge of code tabs.</div>
+                <div className="setting-copy">
+                  <div className="setting-label">
+                    {daemonManaged ? "Managed Local Daemon" : "Remote Daemon"}
+                  </div>
+                  <div className="setting-desc">Active endpoint: {daemonUrl}</div>
                 </div>
-                <div className="setting-control">
-                  <SettingToggle
-                    id="set-minimap"
-                    checked={settings.editorMinimap}
-                    label="Editor Minimap"
-                    onChange={(v) => onUpdateSettings({ editorMinimap: v })}
-                  />
-                </div>
+                {onRestartDaemon && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-subtle"
+                    onClick={onRestartDaemon}
+                  >
+                    <Icon icon={RefreshCw} size="meta" />
+                    <span>Restart Daemon</span>
+                  </button>
+                )}
               </div>
-            )}
 
-            {visibleEditorRows.lineNumbers && (
               <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-line-numbers">
-                    Line Numbers
-                  </label>
-                  <div className="setting-desc">Gutter numbering mode in Monaco Editor.</div>
+                <div className="setting-copy">
+                  <div className="setting-label">Daemon URL</div>
+                  <div className="setting-desc">
+                    Connect to local daemon or remote Cloud Space gateway.
+                  </div>
                 </div>
-                <div className="setting-control">
-                  <select
-                    id="set-line-numbers"
-                    className="select-input select-input-sm"
-                    value={settings.editorLineNumbers}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        editorLineNumbers: e.target.value as "on" | "relative" | "off",
-                      })
+                <div className="setting-inline-input">
+                  <input
+                    type="url"
+                    className="text-input"
+                    value={daemonDraft}
+                    onChange={(e) => setDaemonDraft(e.target.value)}
+                    aria-label="Daemon URL"
+                  />
+                  <input
+                    type="password"
+                    className="text-input"
+                    value={daemonTokenDraft}
+                    onChange={(e) => setDaemonTokenDraft(e.target.value)}
+                    placeholder="Bearer token (optional)"
+                    aria-label="Daemon Bearer Token"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() =>
+                      onSwitchDaemonTarget(
+                        daemonDraft.trim(),
+                        daemonTokenDraft.trim() || undefined,
+                      )
                     }
                   >
-                    <option value="on">on</option>
-                    <option value="relative">relative</option>
-                    <option value="off">off</option>
-                  </select>
+                    Connect
+                  </button>
                 </div>
               </div>
-            )}
+            </div>
+          )}
 
-            {visibleEditorRows.termFont && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <label className="setting-label" htmlFor="set-term-font">
-                    PTY Terminal Font Size ({settings.terminalFontSize}px)
-                  </label>
-                  <div className="setting-desc">Font size for interactive `xterm.js` shells.</div>
-                </div>
-                <div className="setting-control-inline">
-                  <input
-                    id="set-term-font"
-                    type="range"
-                    min={11}
-                    max={16}
-                    step={1}
-                    value={settings.terminalFontSize}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        terminalFontSize: Number.parseInt(e.target.value, 10),
-                      })
-                    }
-                  />
-                  <span className="version-tag">{settings.terminalFontSize}px</span>
-                </div>
-              </div>
-            )}
+          {currentCat === "advanced" && (
+            <div className="settings-page">
+              <h1 className="type-display">Advanced</h1>
 
-            {visibleEditorRows.cursorStyle && (
-              <div className="setting-row">
-                <div className="setting-info">
-                  <div className="setting-label">Terminal Cursor Style &amp; Blink</div>
-                  <div className="setting-desc">Customize interactive PTY cursor shape.</div>
-                </div>
-                <div className="setting-control-inline">
-                  <div className="segmented-control">
-                    {(["block", "bar", "underline"] as const).map((style) => (
-                      <button
-                        key={style}
-                        type="button"
-                        className={`segmented-btn ${settings.terminalCursorStyle === style ? "is-active" : ""}`}
-                        onClick={() =>
-                          onUpdateSettings({ terminalCursorStyle: style })
-                        }
-                      >
-                        {style}
-                      </button>
-                    ))}
+              <ToggleRow
+                label="Developer Status Bar"
+                description="Show compact footer bar with connection health, background tasks, and terminal trigger."
+                checked={settings.showDeveloperStatusBar}
+                onChange={(v) => onUpdateSettings({ showDeveloperStatusBar: v })}
+              />
+
+              <ToggleRow
+                label="Auto-Open Inspector on Changes"
+                description="Automatically reveal the Changes inspector when the agent produces a diff or artifact."
+                checked={settings.autoOpenDiffOnProposal}
+                onChange={(v) => onUpdateSettings({ autoOpenDiffOnProposal: v })}
+              />
+
+              <div className="setting-group-block">
+                <div className="setting-label">Keyboard Shortcuts (~/.harness/keybindings.json)</div>
+                {keybindingConflicts.length > 0 && (
+                  <div className="setting-desc">
+                    Conflicts detected:{" "}
+                    {keybindingConflicts
+                      .map((c) => `${c.chord} (${c.commands.join(", ")})`)
+                      .join("; ")}
                   </div>
-                  <SettingToggle
-                    id="set-term-blink"
-                    checked={settings.terminalCursorBlink}
-                    label="Terminal Cursor Blink"
-                    onChange={(v) =>
-                      onUpdateSettings({ terminalCursorBlink: v })
-                    }
-                  />
-                </div>
-              </div>
-            )}
-          </section>
-        )}
-
-        {showCategory("daemon") && anyDaemon && (
-          <section className="settings-section" aria-label="Daemon and Cloud Settings">
-            {q && <h3 className="settings-search-group">Daemon &amp; Cloud</h3>}
-
-            {visibleDaemonRows.connection && (
-              <div className="setting-block">
-                <div className="setting-row-top">
-                  <div className="setting-info">
-                    <div className="setting-label">Gateway Daemon Connection</div>
-                    <div className="setting-desc">
-                      Switch between the supervised local Bun sidecar or a remote Cloud Space URL.
-                    </div>
+                )}
+                {invalidKeybindings.length > 0 && (
+                  <div className="setting-desc">
+                    Ignored invalid overrides:{" "}
+                    {invalidKeybindings
+                      .map((inv) => `${inv.command}: ${inv.reason}`)
+                      .join("; ")}
                   </div>
-                  <span className="version-tag">
-                    {daemonManaged ? "Managed Local" : "Remote"}
-                  </span>
-                </div>
-
-                <form
-                  className="mini-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!urlInput.trim()) return;
-                    onSwitchDaemonTarget(
-                      urlInput.trim(),
-                      tokenInput.trim() || undefined,
+                )}
+                <div className="shortcuts-list">
+                  {Object.values(DEFAULT_KEYBINDINGS).map((kb) => {
+                    const resolvedChord = keybindings?.[kb.id] ?? kb.chord;
+                    const isOverridden = resolvedChord !== kb.chord;
+                    return (
+                      <div key={kb.id} className="shortcut-row">
+                        <span className="type-ui">
+                          {kb.label}
+                          {isOverridden ? " (custom)" : ""}
+                        </span>
+                        <kbd className="approval-kbd">
+                          {formatShortcutHint(resolvedChord)}
+                        </kbd>
+                      </div>
                     );
-                  }}
-                >
-                  <label className="field-label" htmlFor="set-daemon-url">
-                    Daemon / Cloud URL
-                  </label>
-                  <input
-                    id="set-daemon-url"
-                    className="text-input text-input-sm"
-                    value={urlInput}
-                    onChange={(e) => setUrlInput(e.target.value)}
-                  />
-                  <label className="field-label" htmlFor="set-daemon-token">
-                    Bearer Token (optional)
-                  </label>
-                  <input
-                    id="set-daemon-token"
-                    type="password"
-                    className="text-input text-input-sm"
-                    value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value)}
-                    placeholder="Auto-injected for managed sidecar"
-                  />
-                  <div className="catalog-actions">
-                    <button type="submit" className="btn btn-primary btn-sm">
-                      Connect Target
-                    </button>
-                    {onRestartManagedDaemon && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={onRestartManagedDaemon}
-                      >
-                        <RotateCw size={12} />
-                        <span>Restart Local Daemon</span>
-                      </button>
-                    )}
-                  </div>
-                </form>
-              </div>
-            )}
-          </section>
-        )}
-
-        {showCategory("mcp") && anyMcp && (
-          <section className="settings-section" aria-label="MCP and Extensions">
-            {q && <h3 className="settings-search-group">MCP &amp; Extensions</h3>}
-
-            {visibleMcpRows.servers && (
-              <div className="setting-block">
-                <div className="setting-row-top">
-                  <div className="setting-info">
-                    <div className="setting-label">
-                      MCP Servers ({mcpServers.length}) &amp; Skills ({skills.length})
-                    </div>
-                    <div className="setting-desc">
-                      Manage connected Model Context Protocol tools, plugins, and workspace skills.
-                    </div>
-                  </div>
-                  {onOpenMarketplace && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={onOpenMarketplace}
-                    >
-                      <Store size={13} />
-                      <span>Open Marketplace</span>
-                    </button>
-                  )}
+                  })}
                 </div>
+              </div>
 
-                <div className="catalog-card">
-                  {mcpServers.length === 0 ? (
-                    <p className="catalog-desc">
-                      No external MCP servers attached to this runtime yet.
-                    </p>
+              <div className="setting-group-block">
+                <div className="setting-label">Daemon Logs ({daemonLogs.length})</div>
+                <div className="daemon-logs-box logs-mono">
+                  {daemonLogs.length === 0 ? (
+                    <div className="setting-desc">No daemon logs recorded yet.</div>
                   ) : (
-                    mcpServers.map((srv) => (
-                      <div key={srv.name} className="mcp-server-row">
-                        <span>{srv.name}</span>
-                        <span className="version-tag">{srv.tools.length} tools</span>
+                    daemonLogs.slice(-80).map((entry, i) => (
+                      <div key={i} className={`log-line is-${entry.stream}`}>
+                        <span className="log-stream">[{entry.stream}]</span>{" "}
+                        <span className="log-text">{entry.line}</span>
                       </div>
                     ))
                   )}
                 </div>
               </div>
-            )}
-          </section>
-        )}
 
-        {showCategory("shortcuts") && visibleShortcuts.length > 0 && (
-          <section className="settings-section" aria-label="Keyboard Shortcuts">
-            {q && <h3 className="settings-search-group">Shortcuts</h3>}
-
-            <div className="shortcuts-table">
-              {visibleShortcuts.map((item) => (
-                <div key={item.keys} className="shortcut-row">
-                  <div className="shortcut-action">
-                    <span>{item.action}</span>
-                    <span className="version-tag">{item.scope}</span>
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <div className="setting-label">Reset All Preferences</div>
+                  <div className="setting-desc">
+                    Restore default appearance, layout, and workbench settings.
                   </div>
-                  <kbd className="kbd-chip">{item.keys}</kbd>
                 </div>
-              ))}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-subtle"
+                  onClick={onResetSettings}
+                >
+                  <Icon icon={RotateCcw} size="meta" />
+                  <span>Reset Defaults</span>
+                </button>
+              </div>
             </div>
-          </section>
-        )}
-      </div>
+          )}
+        </div>
+      </main>
     </section>
   );
 }

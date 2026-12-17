@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { redactSecrets } from "./memory";
+import type { MaybePromise } from "./types";
 
 /** Persisted shared memory artifact record. */
 export interface SharedArtifactRecord {
@@ -73,17 +74,21 @@ export interface ListAuditLogsInput {
   limit?: number;
 }
 
-/** Structural store interface satisfied by `SqliteStore` for shared artifacts and audit logs. */
+/** Structural store interface satisfied by `SqliteStore` and `StorageAdapter` for shared artifacts and audit logs. */
 export interface SharedArtifactStoreLike {
-  upsertSharedArtifact(input: UpsertSharedArtifactInput): SharedArtifactRecord;
+  upsertSharedArtifact(
+    input: UpsertSharedArtifactInput,
+  ): MaybePromise<SharedArtifactRecord>;
   getSharedArtifact(
     spaceId: string,
     path: string,
     allowedAclTags?: readonly string[],
-  ): SharedArtifactRecord | null;
-  querySharedArtifacts(input: QuerySharedArtifactsInput): SharedArtifactRecord[];
-  appendAuditLog(entry: AppendAuditLogInput): AuditLogRecord;
-  listAuditLogs(input: ListAuditLogsInput): AuditLogRecord[];
+  ): MaybePromise<SharedArtifactRecord | null>;
+  querySharedArtifacts(
+    input: QuerySharedArtifactsInput,
+  ): MaybePromise<SharedArtifactRecord[]>;
+  appendAuditLog(entry: AppendAuditLogInput): MaybePromise<AuditLogRecord>;
+  listAuditLogs(input: ListAuditLogsInput): MaybePromise<AuditLogRecord[]>;
 }
 
 /** Error thrown when a shared artifact path violates traversal or character safety rules. */
@@ -204,7 +209,7 @@ export class SharedArtifactManager {
     this.rejectLeakedSecrets = options.rejectLeakedSecrets ?? false;
   }
 
-  writeArtifact(input: WriteArtifactInput): SharedArtifactRecord {
+  async writeArtifact(input: WriteArtifactInput): Promise<SharedArtifactRecord> {
     const safePath = validateSafeArtifactPath(input.path);
     const sanitizedContent = this.redactFn(input.content);
 
@@ -216,7 +221,7 @@ export class SharedArtifactManager {
       .update(input.content, "utf8")
       .digest("hex");
 
-    const record = this.store.upsertSharedArtifact({
+    const record = await this.store.upsertSharedArtifact({
       spaceId: input.spaceId,
       path: safePath,
       content: sanitizedContent,
@@ -227,7 +232,7 @@ export class SharedArtifactManager {
       approvedByUserId: input.approvedByUserId ?? null,
     });
 
-    this.store.appendAuditLog({
+    await this.store.appendAuditLog({
       spaceId: input.spaceId,
       roomEpoch: input.roomEpoch ?? null,
       actorAgentId: input.actorType === "agent" ? input.actorId : null,
@@ -243,23 +248,27 @@ export class SharedArtifactManager {
     return record;
   }
 
-  readArtifact(input: ReadArtifactInput): SharedArtifactRecord | null {
+  async readArtifact(
+    input: ReadArtifactInput,
+  ): Promise<SharedArtifactRecord | null> {
     const safePath = validateSafeArtifactPath(input.path);
     if (input.allowedAclTags.length === 0) {
       return null;
     }
-    return this.store.getSharedArtifact(
+    return await this.store.getSharedArtifact(
       input.spaceId,
       safePath,
       input.allowedAclTags,
     );
   }
 
-  searchArtifacts(input: SearchArtifactsInput): SharedArtifactRecord[] {
+  async searchArtifacts(
+    input: SearchArtifactsInput,
+  ): Promise<SharedArtifactRecord[]> {
     if (input.allowedAclTags.length === 0) {
       return [];
     }
-    return this.store.querySharedArtifacts({
+    return await this.store.querySharedArtifacts({
       spaceId: input.spaceId,
       allowedAclTags: input.allowedAclTags,
       query: input.query,
@@ -267,7 +276,10 @@ export class SharedArtifactManager {
     });
   }
 
-  listAuditTrail(spaceId: string, limit?: number): AuditLogRecord[] {
-    return this.store.listAuditLogs({ spaceId, limit });
+  async listAuditTrail(
+    spaceId: string,
+    limit?: number,
+  ): Promise<AuditLogRecord[]> {
+    return await this.store.listAuditLogs({ spaceId, limit });
   }
 }

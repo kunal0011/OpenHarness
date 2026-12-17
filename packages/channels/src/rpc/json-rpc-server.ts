@@ -7,6 +7,7 @@ import type {
   EventBus,
   HarnessEvent,
   LaneScheduler,
+  MaybePromise,
   PermissionDecision,
   RewindScope,
   SessionId,
@@ -16,6 +17,7 @@ import type {
   Unsubscribe,
 } from "@harness/core";
 import type { ShadowGit } from "@harness/storage";
+import { hydrateTurnsFromJsonlEntries } from "@harness/gateway";
 import {
   capturePostTurnSnapshot,
   ensureBaselineSnapshot,
@@ -74,7 +76,7 @@ export interface JsonRpcServerOptions {
   marketplaceManager?: MarketplaceManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
-  getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
   compaction?: CompactionPipeline;
   contextBudget?: CompactionBudget;
   currentMode?: ApprovalMode;
@@ -85,6 +87,8 @@ export interface JsonRpcServerOptions {
     requestId: string;
     decision: PermissionDecision;
     reason?: string;
+    scope?: string;
+    rulePattern?: string;
   }) => boolean | void | Promise<boolean | void>;
   onDiffResolve?: (payload: {
     sessionId: SessionId;
@@ -148,7 +152,7 @@ export class JsonRpcServer {
   private readonly marketplaceManager?: MarketplaceManagerLike;
   private readonly store?: SessionStoreLike;
   private readonly tree?: TranscriptTreeLike;
-  private readonly getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  private readonly getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
   private readonly compaction?: CompactionPipeline;
   private readonly contextBudget?: CompactionBudget;
   private currentMode?: ApprovalMode;
@@ -173,6 +177,10 @@ export class JsonRpcServer {
   private closeResolvers: Array<() => void> = [];
   private onDataHandler: ((chunk: Buffer | string) => void) | null = null;
   private onEndHandler: (() => void) | null = null;
+  private onDrainHandler: (() => void) | null = null;
+  private draining = false;
+  private readonly writeQueue: Array<{ line: string; droppable: boolean }> = [];
+  private drainWaiters: Array<() => void> = [];
 
   constructor(options: JsonRpcServerOptions) {
     this.engine = options.engine;
@@ -239,6 +247,13 @@ export class JsonRpcServer {
       void this.drainAndStop();
     };
 
+    this.onDrainHandler = () => {
+      this.flushWriteQueue();
+    };
+    if (typeof (this.output as { on?: unknown }).on === "function") {
+      this.output.on("drain", this.onDrainHandler);
+    }
+
     this.input.on("data", this.onDataHandler);
     this.input.on("end", this.onEndHandler);
     this.input.on("close", this.onEndHandler);
@@ -265,6 +280,15 @@ export class JsonRpcServer {
       this.input.off("end", this.onEndHandler);
       this.input.off("close", this.onEndHandler);
       this.onEndHandler = null;
+    }
+    if (this.onDrainHandler && typeof (this.output as { off?: unknown }).off === "function") {
+      this.output.off("drain", this.onDrainHandler);
+    }
+    this.onDrainHandler = null;
+    this.draining = false;
+    this.writeQueue.length = 0;
+    for (const resolveDrain of this.drainWaiters.splice(0, this.drainWaiters.length)) {
+      resolveDrain();
     }
 
     for (const [requestId, pendingPerm] of this.pendingPermissions.entries()) {
@@ -414,12 +438,62 @@ export class JsonRpcServer {
     while (this.pending.size > 0) {
       await Promise.allSettled([...this.pending]);
     }
+    if (!this.closed && (this.draining || this.writeQueue.length > 0)) {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          this.drainWaiters.push(resolve);
+        }),
+        new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+      ]);
+    }
     this.stop();
+  }
+
+  private flushWriteQueue(): void {
+    if (this.closed) {
+      this.writeQueue.length = 0;
+      this.draining = false;
+      for (const resolveDrain of this.drainWaiters.splice(0, this.drainWaiters.length)) {
+        resolveDrain();
+      }
+      return;
+    }
+    while (this.writeQueue.length > 0) {
+      const next = this.writeQueue.shift()!;
+      const canContinue = this.output.write(next.line);
+      if (!canContinue) {
+        this.draining = true;
+        return;
+      }
+    }
+    this.draining = false;
+    for (const resolveDrain of this.drainWaiters.splice(0, this.drainWaiters.length)) {
+      resolveDrain();
+    }
   }
 
   private writeMessage(msg: JsonRpcResponse | JsonRpcNotification): void {
     if (this.closed) return;
-    this.output.write(`${JSON.stringify(msg)}\n`);
+    const line = `${JSON.stringify(msg)}\n`;
+    const isNotification = "method" in msg && !("id" in msg);
+    if (this.draining) {
+      if (this.writeQueue.length >= 10_000) {
+        const dropIdx = this.writeQueue.findIndex((item) => item.droppable);
+        if (dropIdx !== -1) {
+          this.writeQueue.splice(dropIdx, 1);
+        } else if (isNotification) {
+          return;
+        } else {
+          this.writeQueue.shift();
+        }
+      }
+      this.writeQueue.push({ line, droppable: isNotification });
+      return;
+    }
+    const ok = this.output.write(line);
+    if (ok === false) {
+      this.draining = true;
+    }
   }
 
   private sendResult(id: JsonRpcId, result: unknown): void {
@@ -532,6 +606,30 @@ export class JsonRpcServer {
     switch (method) {
       case "ping": {
         return { ok: true, timestamp: Date.now() };
+      }
+
+      case "session/turns": {
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.length > 0
+            ? params.sessionId
+            : this.activeSessionId;
+        const tree = this.getTree ? await this.getTree(sessionId) : this.tree;
+        const headEntryId =
+          (await this.store?.getSession(sessionId))?.headEntryId ?? null;
+        let entries: readonly {
+          id: string;
+          timestamp: number;
+          data: Record<string, unknown>;
+        }[] = [];
+        if (tree && headEntryId) {
+          try {
+            entries = await tree.getBranch(headEntryId);
+          } catch {
+            entries = [];
+          }
+        }
+        const turns = hydrateTurnsFromJsonlEntries(sessionId, entries);
+        return { ok: true, sessionId, turns };
       }
 
       case "shutdown": {
@@ -669,13 +767,48 @@ export class JsonRpcServer {
           { payload: input },
         );
 
-        // Catch immediate enqueue errors (e.g. QueueOverflowError) without blocking on turn drain.
-        const outcome = await Promise.race([
-          steerPromise.then(() => ({ queued: true, sessionId })),
-          Promise.resolve().then(() => ({ queued: true, sessionId })),
-        ]);
-        void steerPromise.catch(() => {});
-        return outcome;
+        let immediateError: unknown;
+        let hasImmediateError = false;
+        let resolvedEarly = false;
+
+        const tracked = steerPromise.then(
+          () => {
+            resolvedEarly = true;
+          },
+          (err: unknown) => {
+            hasImmediateError = true;
+            immediateError = err;
+            return err;
+          },
+        );
+
+        // Yield one microtask so synchronous/immediate enqueue rejections (e.g. QueueOverflowError)
+        // surface cleanly before returning `{ queued: true }`.
+        await Promise.resolve();
+        if (hasImmediateError) {
+          throw immediateError instanceof RpcMethodError
+            ? immediateError
+            : new RpcMethodError(
+                JSON_RPC_ERRORS.INTERNAL_ERROR,
+                immediateError instanceof Error
+                  ? immediateError.message
+                  : String(immediateError),
+              );
+        }
+
+        // Surface deferred async rejections (e.g. LaneDisposedError mid-turn) via error notification.
+        if (!resolvedEarly) {
+          void tracked.then((maybeErr) => {
+            if (hasImmediateError && !this.closed) {
+              this.sendNotification("error", {
+                sessionId,
+                message:
+                  maybeErr instanceof Error ? maybeErr.message : String(maybeErr),
+              });
+            }
+          });
+        }
+        return { queued: true, sessionId };
       }
 
       case "turn.cancel": {
@@ -807,10 +940,11 @@ export class JsonRpcServer {
         const shadowHistory = shadowGit
           ? await runWithShadowLock(shadowGit, () => shadowGit.getHistory())
           : null;
-        const tree = this.getTree ? this.getTree(sessionId) : this.tree;
-        const headEntryId = this.store?.getSession(sessionId)?.headEntryId ?? null;
+        const tree = this.getTree ? await this.getTree(sessionId) : this.tree;
+        const headEntryId =
+          (await this.store?.getSession(sessionId))?.headEntryId ?? null;
         const entries =
-          tree && headEntryId ? tree.getBranch(headEntryId) : [];
+          tree && headEntryId ? await tree.getBranch(headEntryId) : [];
         return {
           sessionId,
           headEntryId,
@@ -883,7 +1017,7 @@ export class JsonRpcServer {
           typeof params.sessionId === "string" && params.sessionId.length > 0
             ? params.sessionId
             : this.activeSessionId;
-        const checkpoints = this.checkpointManager.listCheckpoints(sessionId);
+        const checkpoints = await this.checkpointManager.listCheckpoints(sessionId);
         return { ok: true, sessionId, checkpoints };
       }
 
@@ -928,15 +1062,27 @@ export class JsonRpcServer {
         const decision = params.decision;
         const reason =
           typeof params.reason === "string" ? params.reason : undefined;
+        const scope =
+          typeof params.scope === "string" && params.scope.trim().length > 0
+            ? params.scope.trim()
+            : undefined;
+        const rulePattern =
+          typeof params.rulePattern === "string" && params.rulePattern.trim().length > 0
+            ? params.rulePattern.trim()
+            : undefined;
         if (
           !requestId ||
           typeof decision !== "string" ||
           !VALID_PERMISSION_DECISIONS.has(decision as PermissionDecision) ||
-          (params.reason !== undefined && typeof params.reason !== "string")
+          (params.reason !== undefined && typeof params.reason !== "string") ||
+          (params.scope !== undefined &&
+            (typeof params.scope !== "string" || params.scope.trim().length === 0)) ||
+          (params.rulePattern !== undefined &&
+            (typeof params.rulePattern !== "string" || params.rulePattern.trim().length === 0))
         ) {
           throw new RpcMethodError(
             JSON_RPC_ERRORS.INVALID_PARAMS,
-            "permission/resolve requires string 'requestId', decision ('allow' | 'ask' | 'deny'), and optional string 'reason'",
+            "permission/resolve requires string 'requestId', decision ('allow' | 'ask' | 'deny'), and optional string 'reason', 'scope', and 'rulePattern'",
           );
         }
 
@@ -960,6 +1106,8 @@ export class JsonRpcServer {
             requestId,
             decision: typedDecision,
             ...(reason !== undefined ? { reason } : {}),
+            ...(scope !== undefined ? { scope } : {}),
+            ...(rulePattern !== undefined ? { rulePattern } : {}),
           };
         }
 
@@ -968,6 +1116,8 @@ export class JsonRpcServer {
             requestId,
             decision: typedDecision,
             ...(reason !== undefined ? { reason } : {}),
+            ...(scope !== undefined ? { scope } : {}),
+            ...(rulePattern !== undefined ? { rulePattern } : {}),
           });
           const resolved = cbResult !== false;
           return {
@@ -976,6 +1126,8 @@ export class JsonRpcServer {
             requestId,
             decision: typedDecision,
             ...(reason !== undefined ? { reason } : {}),
+            ...(scope !== undefined ? { scope } : {}),
+            ...(rulePattern !== undefined ? { rulePattern } : {}),
           };
         }
 
@@ -985,6 +1137,8 @@ export class JsonRpcServer {
           requestId,
           decision: typedDecision,
           ...(reason !== undefined ? { reason } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(rulePattern !== undefined ? { rulePattern } : {}),
         };
       }
 

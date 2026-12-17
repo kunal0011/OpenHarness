@@ -13,6 +13,7 @@ import { EventBus, LaneScheduler, type HarnessEvent } from "@harness/core";
 import {
   CheckpointManager,
   JsonlTree,
+  LocalSqliteStorageAdapter,
   ShadowGit,
   SqliteStore,
 } from "../src/index";
@@ -201,7 +202,7 @@ describe("CheckpointManager", () => {
         workspaceDir: workspace,
         promptPreview: "Add step three",
       });
-      expect(manager.listCheckpoints(sessionId).map((c) => c.id)).toEqual([
+      expect((await manager.listCheckpoints(sessionId)).map((c) => c.id)).toEqual([
         cp1.id,
         cp2.id,
         cp3.id,
@@ -368,6 +369,62 @@ describe("CheckpointManager", () => {
     } finally {
       laneScheduler.dispose();
       store.close();
+    }
+  });
+
+  it("works directly with async StorageAdapter (LocalSqliteStorageAdapter)", async () => {
+    const root = makeTempDir("harness-cp-adapter-");
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "state");
+    mkdirSync(workspace, { recursive: true });
+
+    const sqlite = new SqliteStore(join(stateDir, "store.db"));
+    const adapter = new LocalSqliteStorageAdapter(sqlite);
+    const tree = new JsonlTree(join(stateDir, "sess.jsonl"));
+    const manager = new CheckpointManager({
+      store: adapter,
+      tree,
+      workspaceDir: workspace,
+    });
+
+    try {
+      await adapter.createSession({ id: "s-async-cp", workspaceDir: workspace });
+      const u1 = tree.appendEntry(null, {
+        type: "message",
+        role: "user",
+        message: { role: "user", content: "hello adapterKeyword" },
+      });
+      const cp1 = await manager.createCheckpoint({
+        sessionId: "s-async-cp",
+        entryId: u1.id,
+        promptPreview: "hello",
+      });
+      const u2 = tree.appendEntry(cp1.entryId, {
+        type: "message",
+        role: "user",
+        message: { role: "user", content: "second secondKeyword" },
+      });
+      await adapter.updateSession("s-async-cp", { headEntryId: u2.id });
+      await manager.createCheckpoint({
+        sessionId: "s-async-cp",
+        entryId: u2.id,
+        promptPreview: "second",
+      });
+
+      const list = await manager.listCheckpoints("s-async-cp");
+      expect(list).toHaveLength(2);
+
+      const rewound = await manager.rewind("s-async-cp", cp1.id, "conversation");
+      expect(rewound.ok).toBe(true);
+      expect(rewound.canRedo).toBe(true);
+      expect(await adapter.sessionSearch("adapterKeyword", { sessionId: "s-async-cp" })).toHaveLength(1);
+      expect(await adapter.sessionSearch("secondKeyword", { sessionId: "s-async-cp" })).toHaveLength(0);
+
+      const redid = await manager.redoRewind("s-async-cp", "conversation");
+      expect(redid.ok).toBe(true);
+      expect(await adapter.sessionSearch("secondKeyword", { sessionId: "s-async-cp" })).toHaveLength(1);
+    } finally {
+      sqlite.close();
     }
   });
 });

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Layers } from "lucide-react";
 import type { CanvasSurfaceItem } from "../lib/types";
+import { EmptyState } from "./EmptyState";
 
 declare module "react" {
   namespace JSX {
@@ -21,6 +23,8 @@ export interface SandboxCspOptions {
   connectDomains?: string[];
   frameDomains?: string[];
   baseUriDomains?: string[];
+  /** Only explicitly trusted host canvases may opt into `connect-src`. Untrusted LLM metadata is ignored. */
+  trustConnectDomains?: boolean;
 }
 
 const SAFE_CSP_DOMAIN_RE =
@@ -67,7 +71,9 @@ export function buildCanvasSandboxCsp(options: SandboxCspOptions = {}): string {
     directives.push(`font-src ${joined}`);
   }
 
-  const connectDomains = sanitizeCspDomains(options.connectDomains);
+  const connectDomains = options.trustConnectDomains
+    ? sanitizeCspDomains(options.connectDomains)
+    : [];
   if (connectDomains.length > 0) {
     directives.push(`connect-src ${connectDomains.join(" ")}`);
   }
@@ -107,24 +113,34 @@ export function buildCanvasSrcdoc(surface: {
   resourceUri?: string;
   html?: string;
   metadata?: Record<string, unknown>;
-}): string {
+}, nonce?: string): string {
   const uiMeta =
     surface.metadata &&
     typeof surface.metadata.ui === "object" &&
     surface.metadata.ui !== null
       ? (surface.metadata.ui as { csp?: SandboxCspOptions })
       : undefined;
-  const csp = buildCanvasSandboxCsp(uiMeta?.csp);
+  // Never honor untrusted LLM-supplied `connectDomains` in srcdoc iframes (`V4-E08-S04`).
+  const csp = buildCanvasSandboxCsp({
+    ...uiMeta?.csp,
+    connectDomains: undefined,
+    trustConnectDomains: false,
+  });
   const cspTag = `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(csp)}">`;
+  const nonceMeta = nonce
+    ? `<meta name="harness-canvas-nonce" content="${escapeAttr(nonce)}">`
+    : "";
+  const injectedHead = `${cspTag}${nonceMeta}`;
   const rawHtml =
     typeof surface.html === "string" && surface.html.trim().length > 0
       ? surface.html
       : `<div><h3>${escapeHtml(surface.title || "MCP App")}</h3><p>${escapeHtml(surface.resourceUri || "")}</p></div>`;
 
-  if (/<head[^>]*>/i.test(rawHtml)) {
-    return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${cspTag}`);
+  const headTagRe = /<head(?:\s[^>]*)?>/i;
+  if (headTagRe.test(rawHtml)) {
+    return rawHtml.replace(headTagRe, (match) => `${match}${injectedHead}`);
   }
-  return `<!DOCTYPE html><html><head><meta charset="utf-8">${cspTag}</head><body>${rawHtml}</body></html>`;
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">${injectedHead}</head><body>${rawHtml}</body></html>`;
 }
 
 /**
@@ -159,6 +175,7 @@ export interface CanvasHostProps {
     frame: Record<string, unknown>,
   ) => Promise<unknown> | unknown;
   onOpenSidecar?: (uri: string) => void;
+  onCommentToSteer?: (surface: CanvasSurfaceItem, comment: string) => void;
 }
 
 export function CanvasHost({
@@ -168,7 +185,10 @@ export function CanvasHost({
   onSelectCanvas,
   onCanvasRpc,
   onOpenSidecar,
+  onCommentToSteer,
 }: CanvasHostProps): React.JSX.Element {
+  const [steerCanvasId, setSteerCanvasId] = useState<string | null>(null);
+  const [steerDraft, setSteerDraft] = useState("");
   const [observedVisible, setObservedVisible] = useState<Set<string>>(
     () => new Set(visibleCanvasIds ?? surfaces.slice(0, 2).map((s) => s.canvasId)),
   );
@@ -177,6 +197,19 @@ export function CanvasHost({
   );
   const iframeRefs = useRef(new Map<string, HTMLIFrameElement>());
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
+  const canvasNoncesRef = useRef(new Map<string, string>());
+
+  const getCanvasNonce = (canvasId: string): string => {
+    let existing = canvasNoncesRef.current.get(canvasId);
+    if (!existing) {
+      existing =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${canvasId}-${Math.random().toString(36).slice(2)}`;
+      canvasNoncesRef.current.set(canvasId, existing);
+    }
+    return existing;
+  };
 
   const effectiveVisible = useMemo(() => {
     const merged = new Set<string>(
@@ -239,25 +272,34 @@ export function CanvasHost({
 
       for (const [canvasId, iframe] of iframeRefs.current.entries()) {
         if (iframe.contentWindow === event.source) {
+          const expectedNonce = canvasNoncesRef.current.get(canvasId);
+          const replyPort = event.ports?.[0];
+          const targetOrigin =
+            event.origin && event.origin !== "null" ? event.origin : "*";
+          const sendReply = (payload: Record<string, unknown>) => {
+            const scopedPayload = expectedNonce
+              ? { ...payload, __canvasNonce: expectedNonce }
+              : payload;
+            if (replyPort) {
+              replyPort.postMessage(scopedPayload);
+            } else if (iframe.contentWindow) {
+              iframe.contentWindow.postMessage(scopedPayload, targetOrigin);
+            }
+          };
           try {
             const response = await onCanvasRpc(canvasId, frame);
-            if (response !== undefined && iframe.contentWindow) {
-              iframe.contentWindow.postMessage(response, "*");
+            if (response !== undefined && typeof response === "object" && response !== null) {
+              sendReply(response as Record<string, unknown>);
             }
           } catch (err) {
-            if (iframe.contentWindow) {
-              iframe.contentWindow.postMessage(
-                {
-                  jsonrpc: "2.0",
-                  id: (frame.id as string | number | null) ?? null,
-                  error: {
-                    code: -32603,
-                    message: err instanceof Error ? err.message : String(err),
-                  },
-                },
-                "*",
-              );
-            }
+            sendReply({
+              jsonrpc: "2.0",
+              id: (frame.id as string | number | null) ?? null,
+              error: {
+                code: -32603,
+                message: err instanceof Error ? err.message : String(err),
+              },
+            });
           }
           break;
         }
@@ -269,10 +311,10 @@ export function CanvasHost({
 
   if (surfaces.length === 0) {
     return (
-      <div className="pane-empty">
-        No active Plugin Canvas surfaces. MCP Apps (`ui://`), Sidecar panes
-        (`sidecar://`), and Generative UI embeds render here.
-      </div>
+      <EmptyState
+        icon={Layers}
+        message="No active Plugin Canvas surfaces. MCP Apps (ui://), Sidecar panes (sidecar://), and Generative UI embeds render here."
+      />
     );
   }
 
@@ -302,6 +344,20 @@ export function CanvasHost({
                 </span>
               </div>
               <div className="canvas-card-actions">
+                {onCommentToSteer && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      setSteerCanvasId(
+                        steerCanvasId === surface.canvasId ? null : surface.canvasId,
+                      );
+                      setSteerDraft("");
+                    }}
+                  >
+                    Ask Braid to change this
+                  </button>
+                )}
                 {onSelectCanvas && (
                   <button
                     type="button"
@@ -313,6 +369,38 @@ export function CanvasHost({
                 )}
               </div>
             </div>
+
+            {steerCanvasId === surface.canvasId && onCommentToSteer && (
+              <div className="comment-steer-row">
+                <input
+                  type="text"
+                  className="comment-steer-input"
+                  value={steerDraft}
+                  onChange={(e) => setSteerDraft(e.target.value)}
+                  placeholder={`Ask Braid to adjust "${surface.title}"…`}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && steerDraft.trim()) {
+                      onCommentToSteer(surface, steerDraft.trim());
+                      setSteerCanvasId(null);
+                      setSteerDraft("");
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!steerDraft.trim()}
+                  onClick={() => {
+                    if (!steerDraft.trim()) return;
+                    onCommentToSteer(surface, steerDraft.trim());
+                    setSteerCanvasId(null);
+                    setSteerDraft("");
+                  }}
+                >
+                  Send
+                </button>
+              </div>
+            )}
 
             {isDehydrated ? (
               <div className="canvas-dehydrated">
@@ -340,7 +428,7 @@ export function CanvasHost({
                 title={surface.title || surface.canvasId}
                 sandbox="allow-scripts"
                 referrerPolicy="no-referrer"
-                srcDoc={buildCanvasSrcdoc(surface)}
+                srcDoc={buildCanvasSrcdoc(surface, getCanvasNonce(surface.canvasId))}
               />
             ) : surface.kind === "sidecar" ? (
               <div className="canvas-sidecar-card">
@@ -370,7 +458,7 @@ export function CanvasHost({
                       title={`${surface.title}-embed`}
                       sandbox="allow-scripts"
                       referrerPolicy="no-referrer"
-                      srcDoc={buildCanvasSrcdoc(surface)}
+                      srcDoc={buildCanvasSrcdoc(surface, getCanvasNonce(surface.canvasId))}
                     />
                   )}
                 </div>

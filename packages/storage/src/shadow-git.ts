@@ -1,7 +1,37 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+
+const DEFAULT_GIT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
+
+const SHADOW_GIT_EXCLUDE_PATTERNS = [
+  "node_modules/",
+  ".env",
+  ".env.*",
+  "!.env.example",
+  "!.env.sample",
+  "!.env.template",
+  "!.env.*.example",
+  "!.env.*.sample",
+  "!.env.*.template",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  "*.jks",
+  "*.keystore",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  ".git-credentials",
+  ".npmrc",
+  ".netrc",
+  "application_default_credentials.json",
+  "*service-account*.json",
+];
 
 export interface ShadowGitOptions {
   /** Explicit directory for the external shadow git repository. */
@@ -10,6 +40,12 @@ export interface ShadowGitOptions {
   baseSnapshotsDir?: string;
   /** Optional default workspace directory to bind on construction. */
   workspaceDir?: string;
+  /** Bounded timeout in ms for git subprocesses (defaults to 30000ms). */
+  gitTimeoutMs?: number;
+  /** Maximum file size in bytes included in snapshots (defaults to 10 MiB; <= 0 or Infinity disables). */
+  maxFileSizeBytes?: number;
+  /** Additional gitignore-style patterns excluded from shadow snapshots. */
+  extraExcludePatterns?: string[];
 }
 
 export interface SnapshotResult {
@@ -75,12 +111,24 @@ function sanitizeRefName(refName: string): string {
  * Workspace snapshot & undo/redo engine backed by an external shadow git
  * repository (`--git-dir` + `--work-tree`), keeping any user `.git` directory
  * in the workspace completely untouched.
+ *
+ * All operations resolve `{ workspaceDir, snapshotDir }` per call without
+ * mutating shared workspace state across concurrent sessions.
  */
 export class ShadowGit {
   private readonly explicitSnapshotDir: string | null;
   private readonly baseSnapshotsDir: string;
-  private workspaceDir: string | null;
-  private resolvedSnapshotDir: string | null;
+  private readonly defaultWorkspaceDir: string | null;
+  private readonly gitTimeoutMs: number;
+  private readonly maxFileSizeBytes: number;
+  private readonly excludePatterns: readonly string[];
+  /**
+   * Backwards-compatible fallback ONLY for single-workspace callers that construct
+   * `new ShadowGit({ snapshotDir })` with no `workspaceDir` and call `captureSnapshot(ws)`
+   * followed by `undo()` without repeating `ws`. Never overwrites `defaultWorkspaceDir`
+   * and never bleeds when callers pass explicit `workspace` per call.
+   */
+  private singleWorkspaceFallback: string | null = null;
 
   constructor(options: ShadowGitOptions = {}) {
     this.explicitSnapshotDir = options.snapshotDir
@@ -89,44 +137,69 @@ export class ShadowGit {
     this.baseSnapshotsDir = resolve(
       options.baseSnapshotsDir ?? join(homedir(), ".harness", "snapshots"),
     );
-    this.workspaceDir = options.workspaceDir
+    this.defaultWorkspaceDir = options.workspaceDir
       ? resolve(options.workspaceDir)
       : null;
-    this.resolvedSnapshotDir =
-      this.explicitSnapshotDir ??
-      (this.workspaceDir
-        ? deriveSnapshotDir(this.baseSnapshotsDir, this.workspaceDir)
-        : null);
+    this.gitTimeoutMs =
+      options.gitTimeoutMs !== undefined &&
+      Number.isFinite(options.gitTimeoutMs) &&
+      options.gitTimeoutMs > 0
+        ? options.gitTimeoutMs
+        : DEFAULT_GIT_TIMEOUT_MS;
+    this.maxFileSizeBytes =
+      options.maxFileSizeBytes === undefined
+        ? DEFAULT_MAX_FILE_SIZE_BYTES
+        : !Number.isFinite(options.maxFileSizeBytes) ||
+            options.maxFileSizeBytes <= 0
+          ? Number.POSITIVE_INFINITY
+          : options.maxFileSizeBytes;
+    this.excludePatterns = [
+      ...SHADOW_GIT_EXCLUDE_PATTERNS,
+      ...(options.extraExcludePatterns ?? []),
+    ];
   }
 
-  /** Returns the resolved external shadow git directory, if bound. */
-  getSnapshotDir(): string | null {
-    return this.resolvedSnapshotDir;
+  /** Returns the resolved external shadow git directory for `workspace` (or default), if bound. */
+  getSnapshotDir(workspace?: string): string | null {
+    if (this.explicitSnapshotDir) {
+      return this.explicitSnapshotDir;
+    }
+    const ws = workspace
+      ? resolve(workspace)
+      : (this.defaultWorkspaceDir ?? this.singleWorkspaceFallback);
+    return ws ? deriveSnapshotDir(this.baseSnapshotsDir, ws) : null;
   }
 
   private resolveTargetDirs(workspace?: string): {
     workspaceDir: string;
     snapshotDir: string;
   } {
-    const ws = workspace ? resolve(workspace) : this.workspaceDir;
+    const ws = workspace
+      ? resolve(workspace)
+      : (this.defaultWorkspaceDir ?? this.singleWorkspaceFallback);
     if (!ws) {
       throw new Error(
         "ShadowGit workspace directory is not set; pass workspace to captureSnapshot(workspace)",
       );
     }
-    this.workspaceDir = ws;
-    this.resolvedSnapshotDir =
-      this.explicitSnapshotDir ??
-      deriveSnapshotDir(this.baseSnapshotsDir, ws);
+    if (
+      workspace &&
+      this.defaultWorkspaceDir === null &&
+      this.singleWorkspaceFallback === null
+    ) {
+      this.singleWorkspaceFallback = ws;
+    }
+    const snapshotDir =
+      this.explicitSnapshotDir ?? deriveSnapshotDir(this.baseSnapshotsDir, ws);
     return {
       workspaceDir: ws,
-      snapshotDir: this.resolvedSnapshotDir,
+      snapshotDir,
     };
   }
 
   private async execGit(
     args: string[],
-    opts: { snapshotDir?: string; workTree?: string } = {},
+    opts: { snapshotDir?: string; workTree?: string; timeoutMs?: number } = {},
   ): Promise<string> {
     const cmd: string[] = [
       "git",
@@ -147,35 +220,167 @@ export class ShadowGit {
     }
     cmd.push(...args);
 
-    const proc = Bun.spawn(cmd, {
+    const spawnOptions: Parameters<typeof Bun.spawn>[1] & { detached?: boolean } = {
       ...(opts.workTree ? { cwd: opts.workTree } : {}),
       env: buildSanitizedGitEnv(),
       stdout: "pipe",
       stderr: "pipe",
-    });
+      ...(process.platform !== "win32" ? { detached: true } : {}),
+    };
 
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+    const proc = Bun.spawn(cmd, spawnOptions);
+
+    const killGroup = () => {
+      if (
+        process.platform !== "win32" &&
+        Number.isInteger(proc.pid) &&
+        proc.pid > 0
+      ) {
+        try {
+          process.kill(-proc.pid, "SIGKILL");
+          return;
+        } catch {
+          // Process group may already have exited or not be a group leader; fall back.
+        }
+      }
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore if already exited
+      }
+    };
+
+    const timeoutMs = opts.timeoutMs ?? this.gitTimeoutMs;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const ioPromise = Promise.all([
+      new Response(proc.stdout as ReadableStream<Uint8Array> | null).text(),
+      new Response(proc.stderr as ReadableStream<Uint8Array> | null).text(),
       proc.exited,
     ]);
+    // Avoid unhandled rejection if timeoutPromise wins the race.
+    ioPromise.catch(() => {});
 
-    if (code !== 0) {
-      throw new Error(
-        `ShadowGit command failed (${code}): git ${args.join(" ")}\n${stderr.trim()}`,
-      );
+    const timeoutPromise =
+      timeoutMs > 0
+        ? new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              killGroup();
+              reject(
+                new Error(
+                  `ShadowGit command timed out after ${timeoutMs}ms: git ${args.join(" ")}`,
+                ),
+              );
+            }, timeoutMs);
+          })
+        : null;
+
+    try {
+      const [stdout, stderr, code] = timeoutPromise
+        ? await Promise.race([ioPromise, timeoutPromise])
+        : await ioPromise;
+
+      if (timedOut) {
+        throw new Error(
+          `ShadowGit command timed out after ${timeoutMs}ms: git ${args.join(" ")}`,
+        );
+      }
+
+      if (code !== 0) {
+        throw new Error(
+          `ShadowGit command failed (${code}): git ${args.join(" ")}\n${stderr.trim()}`,
+        );
+      }
+      return stdout.trim();
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
     }
-    return stdout.trim();
+  }
+
+  private excludeFilePath(snapshotDir: string): string {
+    return join(snapshotDir, "info", "exclude");
+  }
+
+  private escapeGitignorePath(relPath: string): string {
+    const escaped = relPath.replace(/[\\#!\*\?\[\]]/g, (ch) => `\\${ch}`);
+    return `/${escaped}`;
+  }
+
+  private ensureExcludeFile(
+    snapshotDir: string,
+    extraRelativePaths: readonly string[] = [],
+  ): string {
+    const excludeFile = this.excludeFilePath(snapshotDir);
+    mkdirSync(join(snapshotDir, "info"), { recursive: true });
+    const lines = [
+      ...this.excludePatterns,
+      ...extraRelativePaths.map((p) => this.escapeGitignorePath(p)),
+    ];
+    writeFileSync(excludeFile, `${lines.join("\n")}\n`, "utf8");
+    return excludeFile;
   }
 
   private async ensureShadowRepo(snapshotDir: string): Promise<void> {
     const headPath = join(snapshotDir, "HEAD");
-    if (existsSync(headPath)) return;
+    if (existsSync(headPath)) {
+      this.ensureExcludeFile(snapshotDir);
+      return;
+    }
 
     mkdirSync(snapshotDir, { recursive: true });
     await this.execGit(["init", "--bare", snapshotDir]);
     // Clear bare flag so `--work-tree` operations (`add`, `reset --hard`) are permitted.
     await this.execGit(["config", "core.bare", "false"], { snapshotDir });
+    this.ensureExcludeFile(snapshotDir);
+  }
+
+  private async findOversizedRelPaths(
+    snapshotDir: string,
+    workspaceDir: string,
+    excludeFile: string,
+  ): Promise<string[]> {
+    if (!Number.isFinite(this.maxFileSizeBytes)) {
+      return [];
+    }
+    const raw = await this.execGit(
+      [
+        "ls-files",
+        "--others",
+        "--modified",
+        `--exclude-from=${excludeFile}`,
+        "-z",
+      ],
+      { snapshotDir, workTree: workspaceDir },
+    );
+    if (!raw) {
+      return [];
+    }
+    const relPaths = raw.split("\0").filter((p) => p.length > 0);
+    const oversized: string[] = [];
+    const batchSize = 32;
+    for (let i = 0; i < relPaths.length; i += batchSize) {
+      const batch = relPaths.slice(i, i + batchSize);
+      const results = await Promise.all(
+        batch.map(async (relPath) => {
+          try {
+            const st = await lstat(join(workspaceDir, relPath));
+            return st.isFile() && st.size > this.maxFileSizeBytes
+              ? relPath
+              : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const hit of results) {
+        if (hit) oversized.push(hit);
+      }
+    }
+    return oversized;
   }
 
   private timelinePath(snapshotDir: string): string {
@@ -218,11 +423,21 @@ export class ShadowGit {
   ): Promise<SnapshotResult> {
     const { workspaceDir, snapshotDir } = this.resolveTargetDirs(workspace);
     await this.ensureShadowRepo(snapshotDir);
+    const excludeFile = this.ensureExcludeFile(snapshotDir);
 
     const existing = this.loadTimeline(snapshotDir);
     const commits = existing
       ? existing.commits.slice(0, existing.cursor + 1)
       : [];
+
+    const oversizedRelPaths = await this.findOversizedRelPaths(
+      snapshotDir,
+      workspaceDir,
+      excludeFile,
+    );
+    if (oversizedRelPaths.length > 0) {
+      this.ensureExcludeFile(snapshotDir, oversizedRelPaths);
+    }
 
     await this.execGit(["add", "-A"], {
       snapshotDir,
@@ -259,12 +474,13 @@ export class ShadowGit {
     };
   }
 
-  /** Restores the workspace to the previous captured snapshot. */
-  async undo(): Promise<UndoRedoResult> {
-    if (!this.resolvedSnapshotDir) {
+  /** Restores `workspace` (or default workspace) to the previous captured snapshot. */
+  async undo(workspace?: string): Promise<UndoRedoResult> {
+    const snapshotDir = this.getSnapshotDir(workspace);
+    if (!snapshotDir) {
       return { ok: false, index: -1, total: 0, reason: "No snapshots recorded" };
     }
-    const timeline = this.loadTimeline(this.resolvedSnapshotDir);
+    const timeline = this.loadTimeline(snapshotDir);
     if (!timeline || timeline.commits.length === 0) {
       return { ok: false, index: -1, total: 0, reason: "No snapshots recorded" };
     }
@@ -289,13 +505,15 @@ export class ShadowGit {
       };
     }
 
-    const workTree = this.workspaceDir ?? timeline.workspaceDir;
+    const workTree = workspace
+      ? resolve(workspace)
+      : (this.defaultWorkspaceDir ?? timeline.workspaceDir);
     await this.execGit(["reset", "--hard", targetCommit], {
-      snapshotDir: this.resolvedSnapshotDir,
+      snapshotDir,
       workTree,
     });
 
-    this.saveTimeline(this.resolvedSnapshotDir, {
+    this.saveTimeline(snapshotDir, {
       workspaceDir: workTree,
       commits: timeline.commits,
       cursor: nextCursor,
@@ -310,11 +528,12 @@ export class ShadowGit {
   }
 
   /** Re-applies the next captured snapshot after an `undo()`. */
-  async redo(): Promise<UndoRedoResult> {
-    if (!this.resolvedSnapshotDir) {
+  async redo(workspace?: string): Promise<UndoRedoResult> {
+    const snapshotDir = this.getSnapshotDir(workspace);
+    if (!snapshotDir) {
       return { ok: false, index: -1, total: 0, reason: "No snapshots recorded" };
     }
-    const timeline = this.loadTimeline(this.resolvedSnapshotDir);
+    const timeline = this.loadTimeline(snapshotDir);
     if (!timeline || timeline.commits.length === 0) {
       return { ok: false, index: -1, total: 0, reason: "No snapshots recorded" };
     }
@@ -339,13 +558,15 @@ export class ShadowGit {
       };
     }
 
-    const workTree = this.workspaceDir ?? timeline.workspaceDir;
+    const workTree = workspace
+      ? resolve(workspace)
+      : (this.defaultWorkspaceDir ?? timeline.workspaceDir);
     await this.execGit(["reset", "--hard", targetCommit], {
-      snapshotDir: this.resolvedSnapshotDir,
+      snapshotDir,
       workTree,
     });
 
-    this.saveTimeline(this.resolvedSnapshotDir, {
+    this.saveTimeline(snapshotDir, {
       workspaceDir: workTree,
       commits: timeline.commits,
       cursor: nextCursor,
@@ -360,13 +581,17 @@ export class ShadowGit {
   }
 
   /** Returns the recorded snapshot commit timeline and current cursor index. */
-  async getHistory(): Promise<ShadowHistory> {
-    if (!this.resolvedSnapshotDir) {
-      return { workspaceDir: this.workspaceDir, commits: [], cursor: -1 };
+  async getHistory(workspace?: string): Promise<ShadowHistory> {
+    const resolvedWs = workspace
+      ? resolve(workspace)
+      : (this.defaultWorkspaceDir ?? this.singleWorkspaceFallback);
+    const snapshotDir = this.getSnapshotDir(workspace);
+    if (!snapshotDir) {
+      return { workspaceDir: resolvedWs, commits: [], cursor: -1 };
     }
-    const timeline = this.loadTimeline(this.resolvedSnapshotDir);
+    const timeline = this.loadTimeline(snapshotDir);
     if (!timeline) {
-      return { workspaceDir: this.workspaceDir, commits: [], cursor: -1 };
+      return { workspaceDir: resolvedWs, commits: [], cursor: -1 };
     }
     return {
       workspaceDir: timeline.workspaceDir,
@@ -376,13 +601,11 @@ export class ShadowGit {
   }
 
   private resolveSnapshotDirOnly(workspace?: string): string {
-    if (workspace) {
-      return this.resolveTargetDirs(workspace).snapshotDir;
+    const dir = this.getSnapshotDir(workspace);
+    if (dir) {
+      return dir;
     }
-    if (this.resolvedSnapshotDir) {
-      return this.resolvedSnapshotDir;
-    }
-    return this.resolveTargetDirs().snapshotDir;
+    return this.resolveTargetDirs(workspace).snapshotDir;
   }
 
   /**
@@ -401,8 +624,8 @@ export class ShadowGit {
   }
 
   /**
-   * Restores the workspace cleanly to `commitHash` (`reset --hard` + `clean -fd`)
-   * without truncating `commits[]` in `harness-timeline.json`.
+   * Non-destructively restores tracked snapshot files to `commitHash` without
+   * running `git clean -fd` so untracked user files in the workspace stay untouched.
    */
   async checkoutSnapshot(
     commitHash: string,
@@ -413,14 +636,37 @@ export class ShadowGit {
       return { ok: false, commitHash };
     }
 
+    // Determine files tracked at HEAD vs target `commitHash` so ONLY files
+    // introduced in snapshot commits after `commitHash` are removed — never
+    // wiping unrelated untracked user files (`git clean -fd` removed per E13-S01).
+    let addedSinceTarget: string[] = [];
+    try {
+      const diffAdded = await this.execGit(
+        ["diff", "--name-only", "--diff-filter=A", commitHash, "HEAD"],
+        { snapshotDir },
+      );
+      if (diffAdded) {
+        addedSinceTarget = diffAdded
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+      }
+    } catch {
+      addedSinceTarget = [];
+    }
+
     await this.execGit(["reset", "--hard", commitHash], {
       snapshotDir,
       workTree: workspaceDir,
     });
-    await this.execGit(["clean", "-fd"], {
-      snapshotDir,
-      workTree: workspaceDir,
-    });
+
+    const { rmSync } = await import("node:fs");
+    for (const relPath of addedSinceTarget) {
+      const absPath = join(workspaceDir, relPath);
+      if (existsSync(absPath)) {
+        rmSync(absPath, { force: true });
+      }
+    }
 
     return { ok: true, commitHash };
   }
@@ -449,20 +695,21 @@ export class ShadowGit {
     return { filesChanged, unifiedDiff };
   }
 
+  /** Alias for {@link diffSnapshots} matching E01 spec naming. */
+  diffBetween(
+    fromHash: string,
+    toHash: string,
+    workspace?: string,
+  ): Promise<{ filesChanged: string[]; unifiedDiff: string }> {
+    return this.diffSnapshots(fromHash, toHash, workspace);
+  }
+
   /**
    * Returns the current `HEAD` commit hash in the shadow repository,
    * or `null` if the shadow repository has not been initialized yet.
    */
   async getHeadCommit(workspace?: string): Promise<string | null> {
-    let snapshotDir: string | null = null;
-    if (workspace) {
-      snapshotDir = this.resolveTargetDirs(workspace).snapshotDir;
-    } else if (this.resolvedSnapshotDir) {
-      snapshotDir = this.resolvedSnapshotDir;
-    } else if (this.workspaceDir) {
-      snapshotDir = this.resolveTargetDirs().snapshotDir;
-    }
-
+    const snapshotDir = this.getSnapshotDir(workspace);
     if (!snapshotDir || !existsSync(join(snapshotDir, "HEAD"))) {
       return null;
     }

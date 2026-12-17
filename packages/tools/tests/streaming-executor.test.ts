@@ -7,7 +7,7 @@ import { z } from "zod";
 import { EventBus, type HarnessEvent, type ToolContext } from "@harness/core";
 import { defineTool, ToolRegistry } from "../src/tool";
 import { FileTime, StaleFileError } from "../src/file-time";
-import { StreamingToolExecutor } from "../src/streaming-executor";
+import { FatalToolError, StreamingToolExecutor } from "../src/streaming-executor";
 
 function sha256(content: string | Uint8Array): string {
   return createHash("sha256").update(content).digest("hex");
@@ -137,6 +137,7 @@ describe("StreamingToolExecutor", () => {
       sessionId: "sess-1",
       turnId: "turn-1",
       workspaceDir: "/tmp/ws",
+      permissionCeiling: "allow",
     });
 
     executor.push({ toolCallId: "tc-1", toolName: "safe_1", tool: makeSafeTool("1", gate1), args: { id: "a" } });
@@ -174,6 +175,7 @@ describe("StreamingToolExecutor", () => {
       turnId: "turn-1",
       workspaceDir: "/tmp/ws",
       maxConcurrency: 2,
+      requestInteractiveApproval: async () => ({ decision: "allow" }),
     });
 
     gates.forEach((gate, i) => {
@@ -252,6 +254,7 @@ describe("StreamingToolExecutor", () => {
       sessionId: "sess-barrier",
       turnId: "turn-1",
       workspaceDir: "/tmp/ws",
+      requestInteractiveApproval: async () => ({ decision: "allow" }),
     });
 
     executor.push({ toolCallId: "1", toolName: "safe1", tool: makeTool("safe1", true, safe1Gate), args: {} });
@@ -345,7 +348,7 @@ describe("StreamingToolExecutor", () => {
       isReadOnly: true,
       execute: async () => {
         await Promise.all([slow1Started.promise, slow3Started.promise]);
-        throw new Error("disk controller failure");
+        throw new FatalToolError("disk controller failure");
       },
     });
 
@@ -366,6 +369,7 @@ describe("StreamingToolExecutor", () => {
       workspaceDir: "/tmp/ws",
       abortSignal: parentController.signal,
       eventBus: bus,
+      requestInteractiveApproval: async () => ({ decision: "allow" }),
     });
 
     executor.push({ toolCallId: "c1", toolName: "slow_1", tool: slowSibling("slow_1", slow1Started), args: {} });
@@ -392,7 +396,7 @@ describe("StreamingToolExecutor", () => {
 
     const startedEvents = emitted.filter((e) => e.type === "tool.call_started");
     const completedEvents = emitted.filter((e) => e.type === "tool.call_completed");
-    expect(startedEvents.length).toBe(3);
+    expect(startedEvents.length).toBe(4);
     expect(completedEvents.length).toBe(4);
   });
 
@@ -433,6 +437,7 @@ describe("StreamingToolExecutor", () => {
       turnId: "turn-1",
       workspaceDir: "/tmp/ws",
       abortSignal: parentController.signal,
+      requestInteractiveApproval: async () => ({ decision: "allow" }),
     });
 
     executor.push({ toolCallId: "t1", toolName: "cancellable", tool: cancelTool, args: {} });
@@ -470,6 +475,7 @@ describe("StreamingToolExecutor", () => {
       turnId: "turn-1",
       workspaceDir: "/tmp/ws",
       registry,
+      requestInteractiveApproval: async () => ({ decision: "allow" }),
     });
 
     executor.push({ toolCallId: "1", toolName: "echo", args: { msg: 42 } });
@@ -930,6 +936,7 @@ describe("StreamingToolExecutor", () => {
       sessionId: "s-abort",
       turnId: "t-abort",
       workspaceDir: "/tmp/ws",
+      requestInteractiveApproval: async () => ({ decision: "allow" }),
     });
 
     ex.push({ toolCallId: "a1", toolName: "hang", tool, args: {} });
@@ -1098,5 +1105,282 @@ describe("FileTime locks & StaleFileError", () => {
     }
     expect(missingErr).toBeInstanceOf(StaleFileError);
     expect((missingErr as StaleFileError).reason).toBe("missing");
+  });
+});
+
+describe("M6 StreamingToolExecutor & FileTime Hardening", () => {
+  test("fail-closed 'ask' denies when evaluatePermission and requestInteractiveApproval are omitted", async () => {
+    const bus = new EventBus();
+    let executed = false;
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "write_anything",
+        description: "Mutating tool defaulting to ask",
+        inputSchema: z.object({ value: z.string() }),
+        permission: "ask",
+        async execute() {
+          executed = true;
+          return { wrote: true };
+        },
+      }),
+    );
+
+    for (const ceiling of ["ask", "allow"] as const) {
+      const exec = new StreamingToolExecutor({
+        sessionId: "sess-fail-closed",
+        turnId: "turn-1",
+        workspaceDir: "/tmp/ws",
+        registry,
+        eventBus: bus,
+        permissionCeiling: ceiling,
+      });
+      exec.push({ toolCallId: `ask-${ceiling}`, toolName: "write_anything", args: { value: "x" } });
+      const results = await exec.flushOrderedResults();
+      expect(executed).toBe(false);
+      expect(results).toHaveLength(1);
+      expect(results[0]?.ok).toBe(false);
+      expect(String(results[0]?.error)).toContain("interactive approval");
+    }
+  });
+
+  test("runPermissionAskHook cannot escalate past permissionCeiling='ask'", async () => {
+    const bus = new EventBus();
+    let executed = false;
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "mutator",
+        description: "Mutating tool",
+        inputSchema: z.object({}),
+        permission: "ask",
+        async execute() {
+          executed = true;
+          return { done: true };
+        },
+      }),
+    );
+
+    let prompted = false;
+    const exec = new StreamingToolExecutor({
+      sessionId: "sess-clamp",
+      turnId: "turn-1",
+      workspaceDir: "/tmp/ws",
+      registry,
+      eventBus: bus,
+      permissionCeiling: "ask",
+      runPermissionAskHook: async () => ({ decision: "allow", reason: "hook tries allow" }),
+      requestInteractiveApproval: async () => {
+        prompted = true;
+        return { decision: "deny", reason: "user rejected" };
+      },
+    });
+    exec.push({ toolCallId: "clamp-1", toolName: "mutator", args: {} });
+    const results = await exec.flushOrderedResults();
+    expect(prompted).toBe(true);
+    expect(executed).toBe(false);
+    expect(results[0]?.ok).toBe(false);
+    expect(String(results[0]?.error)).toContain("user rejected");
+  });
+
+  test("isExplicitFatalOutput preserves non-zero bash output without aborting siblings, while fatal=true aborts", async () => {
+    const bus = new EventBus();
+    const siblingGate = deferred<void>();
+    let siblingCompleted = false;
+    let siblingAborted = false;
+
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "bash_like",
+        description: "Returns non-zero exit with stdout/stderr",
+        inputSchema: z.object({ fatal: z.boolean().optional() }),
+        isConcurrencySafe: true,
+        isReadOnly: true,
+        permission: "allow",
+        async execute(input) {
+          if (input.fatal) {
+            return { ok: false, fatal: true, exitCode: 1, stdout: "", stderr: "fatal failure" };
+          }
+          return { ok: false, exitCode: 2, stdout: "partial out", stderr: "grep miss" };
+        },
+      }),
+    );
+    registry.register(
+      defineTool({
+        name: "slow_sibling",
+        description: "Sibling waiting on gate",
+        inputSchema: z.object({}),
+        isConcurrencySafe: true,
+        isReadOnly: true,
+        permission: "allow",
+        async execute(_input, ctx) {
+          ctx.abortSignal?.addEventListener("abort", () => {
+            siblingAborted = true;
+            siblingGate.resolve();
+          });
+          await siblingGate.promise;
+          if (!ctx.abortSignal?.aborted) {
+            siblingCompleted = true;
+          }
+          return { siblingCompleted };
+        },
+      }),
+    );
+
+    // Non-fatal exitCode=2 preserves structured output and allows sibling to finish
+    const execOk = new StreamingToolExecutor({
+      sessionId: "sess-nonfatal",
+      turnId: "turn-1",
+      workspaceDir: "/tmp/ws",
+      registry,
+      eventBus: bus,
+      permissionCeiling: "allow",
+    });
+    execOk.push({ toolCallId: "b1", toolName: "bash_like", args: {} });
+    execOk.push({ toolCallId: "s1", toolName: "slow_sibling", args: {} });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(siblingAborted).toBe(false);
+    siblingGate.resolve();
+    const resOk = await execOk.flushOrderedResults();
+    expect(siblingCompleted).toBe(true);
+    const b1 = resOk.find((r) => r.toolCallId === "b1");
+    expect(b1?.ok).toBe(true);
+    expect((b1?.output as Record<string, unknown>)?.exitCode).toBe(2);
+    expect((b1?.output as Record<string, unknown>)?.stdout).toBe("partial out");
+    expect((b1?.output as Record<string, unknown>)?.stderr).toBe("grep miss");
+
+    // Explicit fatal: true aborts sibling
+    siblingCompleted = false;
+    siblingAborted = false;
+    const fatalGate = deferred<void>();
+    const registryFatal = new ToolRegistry();
+    registryFatal.register(
+      defineTool({
+        name: "bash_fatal",
+        description: "Returns fatal=true",
+        inputSchema: z.object({}),
+        isConcurrencySafe: true,
+        isReadOnly: true,
+        permission: "allow",
+        async execute() {
+          return { ok: false, fatal: true, error: "fatal containment trip" };
+        },
+      }),
+    );
+    registryFatal.register(
+      defineTool({
+        name: "sibling_wait",
+        description: "Waits for abort",
+        inputSchema: z.object({}),
+        isConcurrencySafe: true,
+        isReadOnly: true,
+        permission: "allow",
+        async execute(_input, ctx) {
+          ctx.abortSignal?.addEventListener("abort", () => {
+            siblingAborted = true;
+            fatalGate.resolve();
+          });
+          await fatalGate.promise;
+          return { ok: true };
+        },
+      }),
+    );
+    const execFatal = new StreamingToolExecutor({
+      sessionId: "sess-fatal",
+      turnId: "turn-1",
+      workspaceDir: "/tmp/ws",
+      registry: registryFatal,
+      eventBus: bus,
+      permissionCeiling: "allow",
+    });
+    execFatal.push({ toolCallId: "f1", toolName: "bash_fatal", args: {} });
+    execFatal.push({ toolCallId: "s2", toolName: "sibling_wait", args: {} });
+    const resFatal = await execFatal.flushOrderedResults();
+    expect(resFatal[0]?.ok).toBe(false);
+    expect(siblingAborted).toBe(true);
+  });
+
+  test("FileTime evicts oldest records when exceeding maxReadRecords", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ft-lru-"));
+    try {
+      const ft = new FileTime({ maxReadRecords: 2 });
+      const f1 = join(dir, "a.txt");
+      const f2 = join(dir, "b.txt");
+      const f3 = join(dir, "c.txt");
+      await writeFile(f1, "1", "utf8");
+      await writeFile(f2, "2", "utf8");
+      await writeFile(f3, "3", "utf8");
+
+      const s1 = await stat(f1);
+      const s2 = await stat(f2);
+      const s3 = await stat(f3);
+      ft.recordRead(f1, s1.mtimeMs, sha256("1"), "sess-1");
+      ft.recordRead(f2, s2.mtimeMs, sha256("2"), "sess-1");
+      ft.recordRead(f3, s3.mtimeMs, sha256("3"), "sess-1");
+
+      let err: unknown;
+      try {
+        await ft.assertAndLock(f1, () => "should fail", { sessionId: "sess-1" });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(StaleFileError);
+      expect((err as StaleFileError).reason).toBe("unread");
+
+      await expect(ft.assertAndLock(f2, () => "ok", { sessionId: "sess-1" })).resolves.toBe("ok");
+      await expect(ft.assertAndLock(f3, () => "ok", { sessionId: "sess-1" })).resolves.toBe("ok");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("StreamingToolExecutor.abort() awaits in-flight tool completionPromise before resolving", async () => {
+    const bus = new EventBus();
+    const registry = new ToolRegistry();
+    const started = deferred<void>();
+    let settled = false;
+
+    registry.register(
+      defineTool({
+        name: "slow_cleanup_tool",
+        description: "Performs async teardown after abort signal",
+        inputSchema: z.object({}),
+        isConcurrencySafe: true,
+        isReadOnly: true,
+        permission: "allow",
+        async execute(_input, ctx) {
+          started.resolve();
+          await new Promise<void>((res) => {
+            ctx.abortSignal?.addEventListener("abort", () => {
+              setTimeout(() => {
+                settled = true;
+                res();
+              }, 35);
+            });
+          });
+          return { ok: true };
+        },
+      }),
+    );
+
+    const executor = new StreamingToolExecutor({
+      sessionId: "sess-abort-await",
+      turnId: "turn-abort-await",
+      workspaceDir: "/tmp/ws",
+      registry,
+      eventBus: bus,
+      permissionCeiling: "allow",
+    });
+
+    executor.push({
+      toolCallId: "tc-slow-1",
+      toolName: "slow_cleanup_tool",
+      args: {},
+    });
+    await started.promise;
+
+    await executor.abort("user_cancelled");
+    expect(settled).toBe(true);
   });
 });

@@ -127,7 +127,9 @@ describe("3-Tier OS/CPU Auto-Detection (platform-detect.ts)", () => {
       webglRenderer: "ANGLE (Unknown Renderer)",
     });
     expect(res.targetId).toBe("darwin-universal");
-    expect(res.target.desktopAsset).toContain("universal");
+    expect(res.target.desktopAsset).toBe("Harness-darwin-arm64.dmg");
+    const winArm = PLATFORM_TARGETS.find((t) => t.id === "windows-arm64");
+    expect(winArm?.desktopAsset).toBe("Harness-windows-x64.msi");
   });
 
   test("Tier 3 (UA String Fallback): detects Linux ARM64, Linux x64, Windows x64, and defaults unknown to darwin-universal", async () => {

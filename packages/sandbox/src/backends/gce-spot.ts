@@ -19,6 +19,11 @@ export interface GceSpotStartConfig {
   provisioningModel: "SPOT";
   dockerFlags: string[];
   metadata: Record<string, string>;
+  netnsIsolation?: boolean;
+  blockMetadataServer?: boolean;
+  blockRfc1918?: boolean;
+  envdTokenSource?: "secret-manager" | "tmpfs-token-file";
+  envdPort?: number;
 }
 
 export interface GceSpotStopConfig {
@@ -69,6 +74,9 @@ export interface GceSpotGvisorProviderOptions {
   spaceId: string;
   workspaceDir: string;
   idleTimeoutMs?: number;
+  netnsIsolation?: boolean;
+  envdPort?: number;
+  envdTokenSecretName?: string;
   gceClient: GceSpotClient;
   gcsSyncClient: GcsSyncClient;
   envdExecClient: EnvdExecClient;
@@ -85,11 +93,25 @@ export function createEnvdWssExecClient(config: {
   return {
     exec: (cmd, opts) =>
       new Promise<Omit<SandboxExecResult, "backend">>((resolve, reject) => {
+        const bearerToken = config.token?.trim();
+        if (!bearerToken) {
+          reject(
+            new Error(
+              "EnvdWssExecClient requires a non-empty bearer token (fail-closed)",
+            ),
+          );
+          return;
+        }
         const execId = randomUUID();
         const timeoutMs = opts.timeoutMs ?? 30_000;
         const maxOutputBytes = opts.maxOutputBytes ?? 1_048_576;
-        const ws = new WebSocket(config.url, {
-          headers: { Authorization: `Bearer ${config.token}` },
+        const sanitizedEnv = sanitizeSandboxEnv(opts.env);
+        const BunWebSocket = WebSocket as unknown as new (
+          url: string | URL,
+          options?: { headers?: Record<string, string>; protocols?: string[] },
+        ) => WebSocket;
+        const ws = new BunWebSocket(config.url, {
+          headers: { Authorization: `Bearer ${bearerToken}` },
         });
 
         let stdout = "";
@@ -137,7 +159,7 @@ export function createEnvdWssExecClient(config: {
               id: execId,
               cmd,
               cwd: opts.cwd,
-              env: opts.env,
+              env: sanitizedEnv,
             }),
           );
         });
@@ -208,6 +230,9 @@ export class GceSpotGvisorProvider implements MicroVmProvider {
   readonly spaceId: string;
   readonly workspaceDir: string;
   readonly idleTimeoutMs: number;
+  readonly netnsIsolation: boolean;
+  readonly envdPort: number;
+  readonly envdTokenSecretName: string;
 
   private readonly gceClient: GceSpotClient;
   private readonly gcsSyncClient: GcsSyncClient;
@@ -232,6 +257,13 @@ export class GceSpotGvisorProvider implements MicroVmProvider {
       typeof options.idleTimeoutMs === "number" && options.idleTimeoutMs > 0
         ? options.idleTimeoutMs
         : DEFAULT_IDLE_TIMEOUT_MS;
+    this.netnsIsolation = options.netnsIsolation ?? true;
+    this.envdPort =
+      typeof options.envdPort === "number" && options.envdPort > 0
+        ? options.envdPort
+        : 49983;
+    this.envdTokenSecretName =
+      options.envdTokenSecretName?.trim() || "harness-envd-token";
     this.gceClient = options.gceClient;
     this.gcsSyncClient = options.gcsSyncClient;
     this.envdExecClient = options.envdExecClient;
@@ -295,11 +327,28 @@ export class GceSpotGvisorProvider implements MicroVmProvider {
       instanceName: this.instanceName,
       machineType: this.machineType,
       provisioningModel: "SPOT",
-      dockerFlags: ["--runtime=runsc"],
+      dockerFlags: [
+        "--runtime=runsc",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+      ],
       metadata: {
         "gvisor-runtime": "runsc",
         "mount-mode": this.mountMode,
+        "netns-isolation": this.netnsIsolation ? "netns-ebpf" : "disabled",
+        "metadata-blocked": this.netnsIsolation ? "169.254.169.254" : "false",
+        "rfc1918-blocked": this.netnsIsolation ? "true" : "false",
+        "envd-token-secret": this.envdTokenSecretName,
+        "envd-token-source": "secret-manager",
+        "envd-port": String(this.envdPort),
+        "block-project-ssh-keys": "true",
       },
+      netnsIsolation: this.netnsIsolation,
+      blockMetadataServer: this.netnsIsolation,
+      blockRfc1918: this.netnsIsolation,
+      envdTokenSource: "secret-manager",
+      envdPort: this.envdPort,
     });
 
     if (this.mountMode !== "posix-pack") {
@@ -332,6 +381,7 @@ export class GceSpotGvisorProvider implements MicroVmProvider {
 
     const sanitizedOpts: SandboxExecOptions = {
       ...opts,
+      allowNetwork: opts.allowNetwork ?? false,
       env: sanitizeSandboxEnv(opts.env),
     };
 

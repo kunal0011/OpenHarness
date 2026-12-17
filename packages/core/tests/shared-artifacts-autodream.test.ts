@@ -38,13 +38,13 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     }
   });
 
-  function setup() {
+  async function setup() {
     const dir = mkdtempSync(join(tmpdir(), "harness-shared-artifacts-"));
     tempDirs.push(dir);
     const store = new SqliteStore(join(dir, "artifacts.db"));
     stores.push(store);
     const spaceManager = new SpaceManager({ store });
-    const space = spaceManager.createSpace({
+    const space = await spaceManager.createSpace({
       spaceId: "space-artifacts-1",
       name: "Shared Artifacts Space",
       ownerId: "user-owner",
@@ -53,11 +53,11 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     return { dir, store, spaceManager, space, manager };
   }
 
-  test("enforces optimistic etag locking (EtagConflictError on stale/mismatched expectedEtag)", () => {
-    const { space, manager } = setup();
+  test("enforces optimistic etag locking (EtagConflictError on stale/mismatched expectedEtag)", async () => {
+    const { space, manager } = await setup();
 
     // Creating with non-existent path and bogus expectedEtag fails
-    expect(() =>
+    await expect(
       manager.writeArtifact({
         spaceId: space.spaceId,
         path: "docs/spec.md",
@@ -67,10 +67,10 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
         actorType: "human",
         onBehalfOfUserId: "user-owner",
       }),
-    ).toThrow(EtagConflictError);
+    ).rejects.toThrow(EtagConflictError);
 
     // Creating with expectedEtag: null succeeds
-    const created = manager.writeArtifact({
+    const created = await manager.writeArtifact({
       spaceId: space.spaceId,
       path: "docs/spec.md",
       content: "v1",
@@ -83,7 +83,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     expect(created.etag).toBeTruthy();
 
     // Re-creating with expectedEtag: null throws EtagConflictError
-    expect(() =>
+    await expect(
       manager.writeArtifact({
         spaceId: space.spaceId,
         path: "docs/spec.md",
@@ -93,10 +93,10 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
         actorType: "human",
         onBehalfOfUserId: "user-owner",
       }),
-    ).toThrow(EtagConflictError);
+    ).rejects.toThrow(EtagConflictError);
 
     // Updating with matching etag succeeds and rotates etag
-    const updated = manager.writeArtifact({
+    const updated = await manager.writeArtifact({
       spaceId: space.spaceId,
       path: "docs/spec.md",
       content: "v2",
@@ -109,7 +109,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     expect(updated.etag).not.toBe(created.etag);
 
     // Stale etag from v1 now fails with EtagConflictError
-    expect(() =>
+    await expect(
       manager.writeArtifact({
         spaceId: space.spaceId,
         path: "docs/spec.md",
@@ -119,7 +119,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
         actorType: "human",
         onBehalfOfUserId: "user-owner",
       }),
-    ).toThrow(EtagConflictError);
+    ).rejects.toThrow(EtagConflictError);
   });
 
   test("rejects path traversal, NFKC fullwidth traversal, absolute paths, backslashes, and null bytes", () => {
@@ -150,12 +150,12 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     );
   });
 
-  test("redacts leaked secrets by default or throws ArtifactSecretLeakError in strict mode, and logs dual-identity audit trail", () => {
-    const { store, space, manager } = setup();
+  test("redacts leaked secrets by default or throws ArtifactSecretLeakError in strict mode, and logs dual-identity audit trail", async () => {
+    const { store, space, manager } = await setup();
     const leakedSecret = "sk-proj-secret1234567890abcdef";
     const rawContent = `API token: ${leakedSecret}\nNotes: keep safe`;
 
-    const redacted = manager.writeArtifact({
+    const redacted = await manager.writeArtifact({
       spaceId: space.spaceId,
       path: "notes/keys.md",
       content: rawContent,
@@ -169,7 +169,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     expect(redacted.content).not.toContain(leakedSecret);
     expect(redacted.content).toContain("[REDACTED]");
 
-    const audit = manager.listAuditTrail(space.spaceId);
+    const audit = await manager.listAuditTrail(space.spaceId);
     expect(audit).toHaveLength(1);
     expect(audit[0]!.actorAgentId).toBe("agent-coder-7");
     expect(audit[0]!.onBehalfOfUserId).toBe("user-alice");
@@ -186,7 +186,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
       store,
       rejectLeakedSecrets: true,
     });
-    expect(() =>
+    await expect(
       strictManager.writeArtifact({
         spaceId: space.spaceId,
         path: "notes/blocked.md",
@@ -195,10 +195,10 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
         actorType: "agent",
         onBehalfOfUserId: "user-alice",
       }),
-    ).toThrow(ArtifactSecretLeakError);
+    ).rejects.toThrow(ArtifactSecretLeakError);
 
     expect(
-      strictManager.readArtifact({
+      await strictManager.readArtifact({
         spaceId: space.spaceId,
         path: "notes/blocked.md",
         allowedAclTags: ["space:owner", "space:member"],
@@ -206,10 +206,10 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     ).toBeNull();
   });
 
-  test("confused-deputy prevention: owner-only artifact is invisible to CoderAgent acting for viewer", () => {
-    const { space, manager } = setup();
+  test("confused-deputy prevention: owner-only artifact is invisible to CoderAgent acting for viewer", async () => {
+    const { space, manager } = await setup();
 
-    manager.writeArtifact({
+    await manager.writeArtifact({
       spaceId: space.spaceId,
       path: "secret-roadmap.md",
       content: "Project Helios acquisition budget is $50M",
@@ -219,7 +219,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
       onBehalfOfUserId: "user-owner",
     });
 
-    manager.writeArtifact({
+    await manager.writeArtifact({
       spaceId: space.spaceId,
       path: "team-notes.md",
       content: "Project Helios sprint retrospective",
@@ -229,7 +229,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
       onBehalfOfUserId: "user-editor",
     });
 
-    manager.writeArtifact({
+    await manager.writeArtifact({
       spaceId: space.spaceId,
       path: "public-readme.md",
       content: "Project Helios public overview",
@@ -244,7 +244,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
     expect(viewerAgentPerms.aclTags).toEqual(["space:public", "space:viewer"]);
 
     // Confused-deputy search for "Helios" MUST only return space:viewer/space:public rows
-    const searchResults = manager.searchArtifacts({
+    const searchResults = await manager.searchArtifacts({
       spaceId: space.spaceId,
       allowedAclTags: viewerAgentPerms.aclTags,
       query: "Helios",
@@ -253,7 +253,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
 
     // Direct read of owner-only artifact MUST return null
     expect(
-      manager.readArtifact({
+      await manager.readArtifact({
         spaceId: space.spaceId,
         path: "secret-roadmap.md",
         allowedAclTags: viewerAgentPerms.aclTags,
@@ -262,7 +262,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
 
     // Empty allowedAclTags returns empty immediately
     expect(
-      manager.searchArtifacts({
+      await manager.searchArtifacts({
         spaceId: space.spaceId,
         allowedAclTags: [],
         query: "Helios",
@@ -271,7 +271,7 @@ describe("SharedArtifactManager & SqliteStore shared_artifacts / audit_log", () 
 
     // Owner CAN see all three
     const ownerPerms = evaluateEffectivePermissions("ResearchAgent", "owner");
-    const ownerResults = manager.searchArtifacts({
+    const ownerResults = await manager.searchArtifacts({
       spaceId: space.spaceId,
       allowedAclTags: ownerPerms.aclTags,
       query: "Helios",
@@ -301,7 +301,7 @@ describe("AutoDreamConsolidator", () => {
     }
   });
 
-  function setupDream(opts?: {
+  async function setupDream(opts?: {
     minIntervalMs?: number;
     minSessions?: number;
     lockStaleMs?: number;
@@ -313,7 +313,7 @@ describe("AutoDreamConsolidator", () => {
     const store = new SqliteStore(join(dir, "dream.db"));
     stores.push(store);
     const spaceManager = new SpaceManager({ store });
-    const space = spaceManager.createSpace({
+    const space = await spaceManager.createSpace({
       spaceId: "space-dream",
       name: "Dream Space",
       ownerId: "user-owner",
@@ -335,7 +335,7 @@ describe("AutoDreamConsolidator", () => {
   }
 
   test("evaluates all 3 gates in order: interval, sessions, locked", async () => {
-    const { stateDir, dream } = setupDream({
+    const { stateDir, dream } = await setupDream({
       minIntervalMs: 60_000,
       minSessions: 3,
       lockStaleMs: 30_000,
@@ -409,7 +409,7 @@ describe("AutoDreamConsolidator", () => {
   });
 
   test("enforces 200-line and 25 KB caps during 4-phase consolidation and audits provenance", async () => {
-    const { workspaceDir, space, artifactManager, dream } = setupDream({
+    const { workspaceDir, space, artifactManager, dream } = await setupDream({
       minIntervalMs: 0,
       minSessions: 2,
     });
@@ -440,7 +440,7 @@ describe("AutoDreamConsolidator", () => {
     );
 
     // Audit trail persisted via SharedArtifactManager
-    const audits = artifactManager.listAuditTrail(space.spaceId);
+    const audits = await artifactManager.listAuditTrail(space.spaceId);
     expect(audits.length).toBeGreaterThanOrEqual(1);
     expect(audits[0]!.targetResource).toBe("MEMORY.md");
 
@@ -461,7 +461,7 @@ describe("AutoDreamConsolidator", () => {
   });
 
   test("integrates with CronScheduler via noAgent preCheck without waking LLM", async () => {
-    const { workspaceDir, space, dream } = setupDream({
+    const { workspaceDir, space, dream } = await setupDream({
       minIntervalMs: 0,
       minSessions: 2,
     });
@@ -497,5 +497,43 @@ describe("AutoDreamConsolidator", () => {
     expect(llmCalls).toBe(0);
     expect((executed.result as { ran: boolean }).ran).toBe(true);
     expect(existsSync(join(workspaceDir, "MEMORY.md"))).toBe(true);
+  });
+
+  test("supports distributed lock coordination via SqliteStore without double-running", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-autodream-dist-"));
+    tempDirs.push(dir);
+    const stateDir = join(dir, "state");
+    const workspaceDir = join(dir, "workspace");
+    const store = new SqliteStore(join(dir, "dist.db"));
+    stores.push(store);
+
+    const dreamA = new AutoDreamConsolidator({
+      stateDir,
+      workspaceDir,
+      minIntervalMs: 0,
+      minSessions: 1,
+      lockStaleMs: 30_000,
+      distributedLock: store,
+      ownerId: "replica-a",
+    });
+    const dreamB = new AutoDreamConsolidator({
+      stateDir,
+      workspaceDir,
+      minIntervalMs: 0,
+      minSessions: 1,
+      lockStaleMs: 30_000,
+      distributedLock: store,
+      ownerId: "replica-b",
+    });
+
+    dreamA.recordSessionTouched("s1");
+    expect(store.acquireDistributedLock("autodream", "replica-a", 30_000, 1000)).toBe(true);
+    const blocked = await dreamB.run({ now: 2000 });
+    expect(blocked.ran).toBe(false);
+    expect(blocked.reason).toContain("distributed lock");
+    store.releaseDistributedLock("autodream", "replica-a");
+
+    const allowed = await dreamB.run({ now: 2000, recentSignals: ["Distributed fact"] });
+    expect(allowed.ran).toBe(true);
   });
 });

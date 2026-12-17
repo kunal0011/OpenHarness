@@ -1,6 +1,7 @@
 import type {
   HarnessEvent,
   HarnessEventByType,
+  HarnessEventEnvelopeV2,
   HarnessEventType,
   SessionId,
 } from "./types";
@@ -67,13 +68,90 @@ function compileFilter(filter: EventFilter): (event: HarnessEvent) => boolean {
   };
 }
 
+/** Options for {@link EventBus}. */
+export interface EventBusOptions {
+  /** Maximum per-session sequence counters retained in memory (LRU). Defaults to `10_000`. */
+  maxSessionSeqEntries?: number;
+  /** Optional error hook invoked when a subscriber throws synchronously or rejects. */
+  onHandlerError?: (error: unknown, event: HarnessEvent) => void;
+}
+
+const DEFAULT_MAX_SESSION_SEQ_ENTRIES = 10_000;
+
 /**
  * Transport-agnostic typed pub/sub bus for harness runtime events.
- * Supports wildcard, event-type, session-scoped, and predicate filtering.
+ * Supports wildcard, event-type, session-scoped, and predicate filtering,
+ * and assigns atomic, monotonic, gap-free per-session `seq` numbers (`v: 2`).
  */
 export class EventBus {
   private readonly subscriptions = new Map<number, Subscription>();
+  private readonly seqBySession = new Map<SessionId, number>();
+  private readonly maxSessionSeqEntries: number;
+  private readonly onHandlerError?: (error: unknown, event: HarnessEvent) => void;
   private nextId = 1;
+
+  constructor(options: EventBusOptions = {}) {
+    this.maxSessionSeqEntries = Math.max(
+      1,
+      Math.floor(options.maxSessionSeqEntries ?? DEFAULT_MAX_SESSION_SEQ_ENTRIES),
+    );
+    this.onHandlerError = options.onHandlerError;
+  }
+
+  private setSessionSeq(sessionId: SessionId, seq: number): void {
+    if (this.seqBySession.has(sessionId)) {
+      this.seqBySession.delete(sessionId);
+    }
+    this.seqBySession.set(sessionId, seq);
+    while (this.seqBySession.size > this.maxSessionSeqEntries) {
+      const oldest = this.seqBySession.keys().next().value;
+      if (oldest === undefined) break;
+      this.seqBySession.delete(oldest);
+    }
+  }
+
+  /**
+   * Allocates and returns the next strictly increasing, gap-free sequence
+   * number (`1, 2, 3...`) for `sessionId`.
+   */
+  nextSeq(sessionId: SessionId): number {
+    const next = (this.seqBySession.get(sessionId) ?? 0) + 1;
+    this.setSessionSeq(sessionId, next);
+    return next;
+  }
+
+  /**
+   * Returns the latest sequence number assigned for `sessionId` (0 if none).
+   */
+  getSeq(sessionId: SessionId): number {
+    return this.seqBySession.get(sessionId) ?? 0;
+  }
+
+  /**
+   * Hydrates the high-water sequence counter for `sessionId` (e.g. from SQLite
+   * `MAX(seq)` on boot) so subsequent emissions continue monotonically.
+   */
+  hydrateSeq(sessionId: SessionId, maxSeq: number): void {
+    if (!Number.isFinite(maxSeq) || maxSeq <= 0) {
+      return;
+    }
+    const normalized = Math.floor(maxSeq);
+    const current = this.seqBySession.get(sessionId) ?? 0;
+    if (normalized > current) {
+      this.setSessionSeq(sessionId, normalized);
+    }
+  }
+
+  /**
+   * Resets the sequence counter for `sessionId`, or for all sessions when omitted.
+   */
+  resetSeq(sessionId?: SessionId): void {
+    if (sessionId === undefined) {
+      this.seqBySession.clear();
+      return;
+    }
+    this.seqBySession.delete(sessionId);
+  }
 
   /**
    * Subscribe to all events via wildcard `"*"`.
@@ -126,18 +204,60 @@ export class EventBus {
   }
 
   /**
-   * Emit an event synchronously to all currently matching subscribers.
+   * Stamps `v: 2` and a monotonic per-session `seq` on `event` and emits it
+   * synchronously to all currently matching subscribers.
    */
-  emit<T extends HarnessEvent>(event: T): void {
+  emit<T extends HarnessEvent>(event: T): HarnessEventEnvelopeV2<T> {
+    let seq: number;
+    if (
+      typeof event.seq === "number" &&
+      Number.isFinite(event.seq) &&
+      event.seq > 0
+    ) {
+      seq = Math.floor(event.seq);
+      this.hydrateSeq(event.sessionId, seq);
+    } else {
+      seq = this.nextSeq(event.sessionId);
+    }
+
+    let envelope: HarnessEventEnvelopeV2<T>;
+    if (Object.isExtensible(event) && !Object.isFrozen(event)) {
+      const mutable = event as HarnessEventEnvelopeV2<T>;
+      mutable.v = 2;
+      mutable.seq = seq;
+      envelope = mutable;
+    } else {
+      envelope = {
+        ...event,
+        v: 2,
+        seq,
+      } as HarnessEventEnvelopeV2<T>;
+    }
+
     const snapshot = Array.from(this.subscriptions.values());
     for (const sub of snapshot) {
       if (!this.subscriptions.has(sub.id)) {
         continue;
       }
-      if (sub.predicate(event)) {
-        sub.handler(event);
+      try {
+        if (sub.predicate(envelope)) {
+          const result = sub.handler(envelope);
+          if (
+            result !== null &&
+            result !== undefined &&
+            typeof (result as Promise<unknown>).catch === "function"
+          ) {
+            (result as Promise<unknown>).catch((err) => {
+              this.onHandlerError?.(err, envelope);
+            });
+          }
+        }
+      } catch (err) {
+        this.onHandlerError?.(err, envelope);
       }
     }
+
+    return envelope;
   }
 
   /**

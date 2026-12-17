@@ -1,6 +1,8 @@
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, open, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { resolveSafeRealPath } from "@harness/sandbox";
 
 export const DEFAULT_MAX_INLINE_BYTES = 16_384;
 export const DEFAULT_PREVIEW_BYTES = 1_024;
@@ -45,6 +47,8 @@ export interface ReadToolResultSliceOptions {
   filePath?: string;
   offset?: number;
   limit?: number;
+  /** Optional session ID scoping offloaded result reads. */
+  sessionId?: string;
 }
 
 /** Type guard for {@link OffloadedResultHandle}. */
@@ -58,6 +62,13 @@ export function isOffloadedResultHandle(
     typeof (value as Record<string, unknown>).filePath === "string" &&
     typeof (value as Record<string, unknown>).toolCallId === "string"
   );
+}
+
+function sanitizeSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+/, "");
+  return cleaned.length > 0 ? cleaned : "default";
 }
 
 function sanitizeToolCallId(toolCallId: string): string {
@@ -160,12 +171,13 @@ export class ResultOffloader {
 
   /**
    * Return `output` inline if its serialized UTF-8 byte size is within `maxInlineBytes`;
-   * otherwise persist it to `<offloadDir>/<toolCallId>.txt` and return an
-   * {@link OffloadedResultHandle}.
+   * otherwise persist it to `<offloadDir>/<sessionId>/<toolCallId>.txt` (when `sessionId`
+   * is provided) or `<offloadDir>/<toolCallId>.txt`, returning an {@link OffloadedResultHandle}.
    */
   async maybeOffload<T>(
     toolCallId: string,
     output: T,
+    sessionIdOrOpts?: string | { sessionId?: string },
   ): Promise<T | OffloadedResultHandle> {
     const serialized = serializeOutput(output);
     const buf = Buffer.from(serialized, "utf8");
@@ -174,10 +186,28 @@ export class ResultOffloader {
       return output;
     }
 
+    const rawSessionId =
+      typeof sessionIdOrOpts === "string"
+        ? sessionIdOrOpts
+        : sessionIdOrOpts?.sessionId;
+    const safeSessionId =
+      rawSessionId && rawSessionId.trim().length > 0
+        ? sanitizeSegment(rawSessionId.trim())
+        : undefined;
+    const targetDir = safeSessionId
+      ? join(this.offloadDir, safeSessionId)
+      : this.offloadDir;
+
     const safeId = sanitizeToolCallId(toolCallId);
-    const filePath = join(this.offloadDir, `${safeId}.txt`);
-    await mkdir(this.offloadDir, { recursive: true });
+    const filePath = join(targetDir, `${safeId}.txt`);
+    await mkdir(targetDir, { recursive: true });
     await writeFile(filePath, buf);
+
+    const realOffloadDir = resolveSafeRealPath(this.offloadDir);
+    const realFilePath = resolveSafeRealPath(filePath);
+    if (!isInsideDir(realOffloadDir, realFilePath)) {
+      throw new Error(`Refusing to offload outside offloadDir "${this.offloadDir}"`);
+    }
 
     const previewSliceLen = Math.min(buf.byteLength, this.previewBytes);
     const previewSafeLen = utf8SafeByteLength(
@@ -269,23 +299,57 @@ export class ResultOffloader {
   }
 
   private resolveTargetPath(options: ReadToolResultSliceOptions): string {
+    const realOffloadDir = resolveSafeRealPath(this.offloadDir);
+    const safeSessionId =
+      options.sessionId && options.sessionId.trim().length > 0
+        ? sanitizeSegment(options.sessionId.trim())
+        : undefined;
+
+    const assertWithinAllowedScope = (candidate: string, label: string): string => {
+      const realCandidate = (() => {
+        try {
+          return realpathSync(candidate);
+        } catch {
+          return resolveSafeRealPath(candidate);
+        }
+      })();
+      if (!isInsideDir(realOffloadDir, realCandidate)) {
+        throw new Error(
+          `Access denied: "${label}" resolves outside offloadDir "${this.offloadDir}"`,
+        );
+      }
+      if (safeSessionId) {
+        const rel = relative(realOffloadDir, realCandidate);
+        const parts = rel.split(/[\\/]/).filter(Boolean);
+        // Either inside `<realOffloadDir>/<safeSessionId>/...` or legacy flat `<realOffloadDir>/<file>.txt`
+        if (parts.length > 1 && parts[0] !== safeSessionId) {
+          throw new Error(
+            `Access denied: offloaded result belongs to another session`,
+          );
+        }
+      }
+      return realCandidate;
+    };
+
     if (options.toolCallId) {
       const safeId = sanitizeToolCallId(options.toolCallId);
-      const candidate = resolve(this.offloadDir, `${safeId}.txt`);
-      if (!isInsideDir(this.offloadDir, candidate)) {
-        throw new Error(`Invalid toolCallId path "${options.toolCallId}"`);
+      if (safeSessionId) {
+        const sessionCandidate = resolve(
+          this.offloadDir,
+          safeSessionId,
+          `${safeId}.txt`,
+        );
+        if (existsSync(sessionCandidate)) {
+          return assertWithinAllowedScope(sessionCandidate, options.toolCallId);
+        }
       }
-      return candidate;
+      const flatCandidate = resolve(this.offloadDir, `${safeId}.txt`);
+      return assertWithinAllowedScope(flatCandidate, options.toolCallId);
     }
 
     if (options.filePath) {
       const candidate = resolve(this.offloadDir, options.filePath);
-      if (!isInsideDir(this.offloadDir, candidate)) {
-        throw new Error(
-          `Access denied: "${options.filePath}" is outside offloadDir "${this.offloadDir}"`,
-        );
-      }
-      return candidate;
+      return assertWithinAllowedScope(candidate, options.filePath);
     }
 
     throw new Error("Either toolCallId or filePath must be provided");

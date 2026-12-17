@@ -1,12 +1,26 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { LanguageModel } from "ai";
+import { generateText, type LanguageModel, type ModelMessage } from "ai";
 import {
   AcpAdapter,
   DiscordAdapter,
   JsonRpcServer,
+  LazyLspManager,
   SlackAdapter,
   TelegramAdapter,
   WhatsAppAdapter,
@@ -21,18 +35,27 @@ import {
 } from "@harness/channels";
 import {
   AgentEngine,
+  AutoDreamConsolidator,
+  CompactionPipeline,
   CostTracker,
   EventBus,
   LaneScheduler,
   ModelRegistry,
+  NotificationQueue,
+  SessionRuntimeRegistry,
+  SharedArtifactManager,
   SpaceManager,
+  TaskRegistry,
   discoverOllamaModels,
   ensureLoopbackNoProxy,
+  queryOllamaModelInfo,
   type ApprovalMode,
+  type EffortLevel,
   type HarnessEvent,
   type ModelCapabilities,
   type PermissionDecision,
   type SessionId,
+  type TurnItem,
 } from "@harness/core";
 import {
   AgentRegistry,
@@ -40,13 +63,21 @@ import {
   MarketplaceManager,
   MarketplaceSourceSchema,
   McpManager,
+  McpServer,
+  McpbLoader,
   PluginHost,
   PluginScopeSchema,
   SkillLoader,
   TokenVault,
+  buildFrozenSkillsIndexXml,
+  createActivateSkillTool,
+  createSkillManageTool,
+  discoverMcpConfigs,
+  loadInstalledPlugins,
   type MarketplaceSource,
   type PluginScope,
 } from "@harness/extensibility";
+import { WorkspaceTrustStore } from "../../extensibility/src/trust-policy";
 import {
   CronScheduler,
   DEFAULT_GATEWAY_HOST,
@@ -56,24 +87,37 @@ import {
 } from "@harness/gateway";
 import {
   CoordinatorMode,
+  FileLockManager,
+  SharedTaskGraph,
   SubagentOrchestrator,
+  SwarmMailbox,
   WorktreeManager,
+  type CacheSafeParams,
+  type ResolvedAgentPersona,
 } from "@harness/orchestration";
 import {
   ApprovalPolicyEngine,
+  EgressProxy,
   PermissionEngine,
+  PlaceholderRegistry,
   SafetyReviewer,
+  TwoStageXmlSafetyClassifier,
   createSandboxBackend,
   type SandboxBackend,
   type SandboxBackendName,
+  type SandboxExecOptions,
 } from "@harness/sandbox";
 import {
   CheckpointManager,
+  FileHistory,
   JsonlTree,
+  LocalSqliteStorageAdapter,
   ShadowGit,
   SqliteStore,
 } from "@harness/storage";
 import {
+  FileTime,
+  ProcessManager,
   ResultOffloader,
   StreamingToolExecutor,
   ToolRegistry,
@@ -81,16 +125,39 @@ import {
   createSpawnSubagentTool,
   type BashCommandRunner,
   type CodeSandboxRunner,
+  type LspDiagnosticItem,
   type StreamingToolExecutorOptions,
 } from "@harness/tools";
 
+import {
+  discoverHealthyDaemon,
+  getDaemonDiscoveryPath,
+  probeDaemonHealth,
+  readDaemonDiscovery,
+  removeDaemonDiscovery,
+  resolveDaemonBindPort,
+  writeDaemonDiscovery,
+} from "./daemon-discovery";
 import {
   performUpgrade,
   type PerformUpgradeOptions,
 } from "./upgrade";
 
+export {
+  discoverHealthyDaemon,
+  getDaemonDiscoveryPath,
+  probeDaemonHealth,
+  readDaemonDiscovery,
+  removeDaemonDiscovery,
+  resolveDaemonBindPort,
+  writeDaemonDiscovery,
+  type DaemonDiscoveryRecord,
+  type DaemonHealthProbeResult,
+  type DiscoverDaemonResult,
+} from "./daemon-discovery";
+
 const CLI_VERSION = "0.2.0";
-const DEFAULT_MODEL = "anthropic/claude-sonnet-4-5";
+const DEFAULT_MODEL = "anthropic/claude-sonnet-4-6";
 
 function hasConfiguredCloudProviderEnv(
   env: Record<string, string | undefined> = process.env,
@@ -118,12 +185,10 @@ function pickPreferredLocalOllamaModel(
 export const DEFAULT_DESKTOP_CORS_ORIGINS: readonly string[] = [
   "http://localhost:1420",
   "http://127.0.0.1:1420",
-  "null",
-  "file://*",
-  "app://*",
   "tauri://localhost",
   "http://tauri.localhost",
   "https://tauri.localhost",
+  "app://localhost",
 ];
 
 export type CliSandboxFlag = SandboxBackendName | "auto" | "off";
@@ -152,6 +217,8 @@ const CLI_SUBCOMMANDS = new Set<ParsedCliArgs["command"]>([
   "web",
   "gateway",
   "marketplace",
+  "doctor",
+  "mcp-serve",
   "upgrade",
   "undo",
   "redo",
@@ -185,6 +252,8 @@ export interface CliRuntimeOverrides {
   cronScheduler?: CronScheduler;
   orchestrator?: SubagentOrchestrator;
   coordinator?: CoordinatorMode;
+  trustStore?: WorkspaceTrustStore;
+  skipMcpDiscovery?: boolean;
   agentAllowlists?: Record<string, string[]>;
   requestInteractiveApproval?: StreamingToolExecutorOptions["requestInteractiveApproval"];
   stdin?: NodeJS.ReadableStream;
@@ -203,6 +272,8 @@ export interface ParsedCliArgs {
     | "web"
     | "gateway"
     | "marketplace"
+    | "doctor"
+    | "mcp-serve"
     | "upgrade"
     | "undo"
     | "redo"
@@ -222,6 +293,9 @@ export interface ParsedCliArgs {
   scope?: PluginScope;
   targetVersion?: string;
   check?: boolean;
+  attach?: boolean;
+  noAttach?: boolean;
+  stdio?: boolean;
   positional?: string[];
   prompt?: string;
   error?: string;
@@ -244,6 +318,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let scope: PluginScope | undefined;
   let targetVersion: string | undefined;
   let check = false;
+  let attach = false;
+  let noAttach = false;
+  let stdio = false;
   let promptFlag: string | undefined;
   const positional: string[] = [];
 
@@ -265,6 +342,21 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
     if (token === "--check") {
       check = true;
+      i += 1;
+      continue;
+    }
+    if (token === "--attach") {
+      attach = true;
+      i += 1;
+      continue;
+    }
+    if (token === "--no-attach") {
+      noAttach = true;
+      i += 1;
+      continue;
+    }
+    if (token === "--stdio") {
+      stdio = true;
       i += 1;
       continue;
     }
@@ -442,6 +534,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     ...(scope ? { scope } : {}),
     ...(targetVersion ? { targetVersion } : {}),
     ...(check ? { check } : {}),
+    ...(attach ? { attach } : {}),
+    ...(noAttach ? { noAttach } : {}),
+    ...(stdio ? { stdio } : {}),
     ...(positional.length > 0 ? { positional } : {}),
     prompt,
   };
@@ -458,6 +553,8 @@ export function formatHelpText(): string {
     "  harness acp [options]              Start IDE ACP stdio JSON-RPC 2.0 adapter",
     "  harness web [--port <n>]           Start Gateway with thin Web UI bundle",
     "  harness gateway [--port <n>]       Start local-first HTTP/SSE/WS Gateway",
+    "  harness doctor [--json]            Run local runtime, provider, binary, and storage diagnostics",
+    "  harness mcp-serve [--stdio]        Expose Harness tools over MCP JSON-RPC 2.0",
     "  harness marketplace <subcmd>       Manage plugin marketplaces & installs",
     "  harness upgrade [options]          Verify SHA-256 and self-update CLI binary",
     "  harness undo [--json]              Undo last ShadowGit workspace snapshot",
@@ -475,6 +572,8 @@ export function formatHelpText(): string {
     "      --host <addr>                  Bind address for gateway/web (default: 127.0.0.1)",
     "      --port <n>                     Bind port for gateway/web (default: 18789)",
     "      --token <secret>               Bearer token for gateway/web auth (or HARNESS_DAEMON_TOKEN)",
+    "      --attach                       Attach CLI command (`ask`) to a healthy running daemon",
+    "      --no-attach                    Disable automatic daemon attach for `tui`, `acp`, or `ask`",
     "      --check                        Check for latest release without installing (upgrade)",
     "      --json                         Emit structured JSON output",
     "  -h, --help                         Show this help message",
@@ -501,10 +600,42 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
-function createDefaultRegistry(
-  resultOffloader: ResultOffloader,
-  sandboxBackend?: SandboxBackend,
-): ToolRegistry {
+function createDefaultRegistry(deps: {
+  resultOffloader: ResultOffloader;
+  fileTime: FileTime;
+  processManager: ProcessManager;
+  fileHistory?: FileHistory;
+  store?: SqliteStore;
+  lspManager?: LazyLspManager;
+  bashBaseEnv?: Record<string, string>;
+  sandboxBackend?: SandboxBackend;
+  sandboxRequired?: boolean;
+  fileLockManager?: FileLockManager;
+  approvalPolicy?: ApprovalPolicyEngine;
+  safetyReviewer?: SafetyReviewer;
+  pluginHost?: PluginHost;
+  tokenVault?: TokenVault;
+  getInteractiveApprovalHandler?: () =>
+    | StreamingToolExecutorOptions["requestInteractiveApproval"]
+    | undefined;
+}): ToolRegistry {
+  const {
+    resultOffloader,
+    fileTime,
+    processManager,
+    fileHistory,
+    store,
+    lspManager,
+    bashBaseEnv,
+    sandboxBackend,
+    sandboxRequired,
+    fileLockManager,
+    approvalPolicy,
+    safetyReviewer,
+    pluginHost,
+    tokenVault,
+    getInteractiveApprovalHandler,
+  } = deps;
   const registry = new ToolRegistry();
 
   const bashRunner: BashCommandRunner | undefined = sandboxBackend
@@ -514,7 +645,11 @@ function createDefaultRegistry(
           cwd,
           readWritePaths: [cwd, tmpdir()],
           timeoutMs,
-          env,
+          env: {
+            ...bashBaseEnv,
+            ...env,
+            HARNESS_TOOL_SUBPROCESS: "1",
+          },
           abortSignal,
         });
         return {
@@ -531,25 +666,50 @@ function createDefaultRegistry(
   const sandboxRunner: CodeSandboxRunner | undefined = sandboxBackend
     ? async (cmd, opts) => {
         const startedAt = Date.now();
-        const socketPath = opts.env?.HARNESS_RPC_SOCKET;
+        const allowLoopbackPorts = new Set<number>(opts.allowLoopbackPorts ?? []);
+        const rpcUrl = opts.env?.HARNESS_RPC_URL;
+        if (rpcUrl) {
+          try {
+            const parsedUrl = new URL(rpcUrl);
+            const portNum = Number.parseInt(parsedUrl.port, 10);
+            if (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) {
+              allowLoopbackPorts.add(portNum);
+            }
+          } catch {
+            // Ignore malformed RPC URL
+          }
+        }
         const scriptPath = cmd[2];
         const readOnlyPaths = [dirname(process.execPath)];
         if (scriptPath) {
           readOnlyPaths.push(dirname(scriptPath));
         }
         const readWritePaths = [opts.cwd, tmpdir()];
-        if (socketPath) {
-          readWritePaths.push(dirname(socketPath));
-        }
+        const allowEnvKeys = (
+          opts as { allowEnvKeys?: readonly string[] }
+        ).allowEnvKeys;
         const commandLine = cmd.map(shellQuote).join(" ");
-        const res = await sandboxBackend.exec(commandLine, {
+        const execOpts: SandboxExecOptions & {
+          allowEnvKeys?: readonly string[];
+        } = {
           cwd: opts.cwd,
-          env: opts.env,
+          env: {
+            ...bashBaseEnv,
+            ...opts.env,
+            HARNESS_TOOL_SUBPROCESS: "1",
+          },
           readOnlyPaths,
           readWritePaths,
+          ...(allowLoopbackPorts.size > 0
+            ? { allowLoopbackPorts: [...allowLoopbackPorts] }
+            : {}),
+          ...(allowEnvKeys && allowEnvKeys.length > 0
+            ? { allowEnvKeys }
+            : {}),
           timeoutMs: opts.timeoutMs,
           abortSignal: opts.abortSignal,
-        });
+        };
+        const res = await sandboxBackend.exec(commandLine, execOpts);
         return {
           exitCode: res.exitCode,
           stdout: res.stdout,
@@ -563,9 +723,154 @@ function createDefaultRegistry(
 
   for (const t of createBuiltinTools({
     registry,
+    fileTime,
     resultOffloader,
+    processManager,
     bashRunner,
+    bashBaseEnv,
+    sandboxBackend,
+    sandboxRequired,
     sandboxRunner,
+    acquireFileLock: fileLockManager
+      ? (filePath, holderId) => {
+          const lease = fileLockManager.acquireForWrite(filePath, holderId);
+          return {
+            release: () => {
+              lease.release();
+            },
+          };
+        }
+      : undefined,
+    canInvokeToolInCode: (tool) =>
+      tool.name !== "execute_code" && tool.permission !== "deny",
+    evaluateCodePermission: approvalPolicy
+      ? (tool, args, ceiling) =>
+          approvalPolicy.evaluate({
+            tool,
+            args,
+            ceiling,
+            sessionId: "execute_code",
+            agentId: "default",
+          })
+      : undefined,
+    runCodePermissionAskHook: pluginHost
+      ? (ctx) => pluginHost.runPermissionAsk(ctx)
+      : undefined,
+    reviewCodeSafety: safetyReviewer
+      ? (tool, args) => safetyReviewer.review(tool, args)
+      : undefined,
+    requestCodeInteractiveApproval: async (req) => {
+      const handler = getInteractiveApprovalHandler?.();
+      if (!handler) {
+        return {
+          decision: "deny",
+          reason: "Interactive approval unavailable inside execute_code",
+        };
+      }
+      return await handler(req);
+    },
+    runCodePreToolCallHook: pluginHost
+      ? async (ctx) => {
+          const outcome = await pluginHost.runPreToolCall({
+            sessionId: ctx.sessionId,
+            turnId: "execute_code",
+            toolCallId: ctx.toolCallId,
+            toolName: ctx.toolName,
+            args: ctx.args,
+          });
+          return {
+            block: outcome.blocked,
+            reason: outcome.reason,
+            args: outcome.args,
+          };
+        }
+      : undefined,
+    runCodePostToolCallHook: pluginHost
+      ? async (ctx) => {
+          await pluginHost.runPostToolCall({
+            sessionId: ctx.sessionId,
+            turnId: "execute_code",
+            toolCallId: ctx.toolCallId,
+            toolName: ctx.toolName,
+            args: ctx.args,
+            ok: ctx.error === undefined,
+            result: ctx.output,
+            error: ctx.error,
+          });
+        }
+      : undefined,
+    redactCodeOutput: tokenVault
+      ? (value) => tokenVault.redactObject(value)
+      : undefined,
+    sessionSearchStore: store
+      ? {
+          searchMessages: (query, opts) =>
+            store.sessionSearch(query, opts).map((hit) => ({
+              sessionId: hit.sessionId,
+              entryId: hit.entryId,
+              role: hit.role,
+              snippet: hit.snippet,
+              createdAt: hit.createdAt,
+              rank: hit.rank,
+            })),
+        }
+      : undefined,
+    onBeforeEdit: fileHistory
+      ? async ({ sessionId, filePath }) => {
+          await fileHistory.recordBeforeEdit(sessionId, filePath);
+        }
+      : undefined,
+    onBashFilesChanged: fileHistory
+      ? async ({ sessionId, changedPaths }) => {
+          await fileHistory.snapshotFiles(sessionId, changedPaths);
+        }
+      : undefined,
+    onAfterEdit: lspManager
+      ? async ({ workspaceDir, filePath, content }) => {
+          const res = await lspManager.notifyFileEditedAndCollectErrors(
+            filePath,
+            content,
+            { workspaceDir },
+          );
+          if (!res.available || res.diagnostics.length === 0) {
+            return null;
+          }
+          return {
+            diagnostics: res.diagnostics.map((d) => ({
+              file: d.filePath,
+              line: d.line,
+              character: d.column,
+              severity: d.severity === 1 ? "error" : "warning",
+              message: d.message,
+            })),
+            xmlBlock: res.xmlBlock,
+          };
+        }
+      : undefined,
+    diagnosticsProvider: lspManager
+      ? ({ workspaceDir, path: filterPath }) => {
+          const diags = lspManager.getWorkspaceDiagnostics(workspaceDir);
+          const mapped: LspDiagnosticItem[] = diags
+            .filter((d) => !filterPath || resolve(workspaceDir, d.filePath) === filterPath)
+            .map((d) => ({
+              file: d.filePath,
+              line: d.line,
+              character: d.column,
+              severity:
+                d.severity === 1
+                  ? "error"
+                  : d.severity === 2
+                    ? "warning"
+                    : d.severity === 3
+                      ? "info"
+                      : "hint",
+              message: d.message,
+              ...(d.source ? { source: d.source } : {}),
+              ...(d.code !== undefined ? { code: d.code } : {}),
+            }));
+          return mapped;
+        }
+      : undefined,
   })) {
     registry.register(t);
   }
@@ -604,20 +909,48 @@ async function resolveSandbox(
   }
 }
 
-function registerEnvMessagingAdapters(gateway: GatewayServer): void {
+function registerEnvMessagingAdapters(gateway: GatewayServer): () => void {
+  const stopCallbacks: Array<() => void> = [];
+
   const telegramToken = process.env.HARNESS_TELEGRAM_BOT_TOKEN?.trim();
+  const telegramWebhookSecret =
+    process.env.HARNESS_TELEGRAM_WEBHOOK_SECRET?.trim() || undefined;
   if (telegramToken) {
-    gateway.registerAdapter(new TelegramAdapter({ botToken: telegramToken }));
+    const tg = new TelegramAdapter({
+      botToken: telegramToken,
+      ...(telegramWebhookSecret
+        ? { webhookSecretToken: telegramWebhookSecret }
+        : {}),
+    });
+    gateway.registerAdapter(tg);
+    if (process.env.HARNESS_TELEGRAM_LONG_POLLING === "1") {
+      tg.startLongPolling();
+      stopCallbacks.push(() => tg.stopLongPolling());
+    }
   }
 
   const slackToken = process.env.HARNESS_SLACK_BOT_TOKEN?.trim();
+  const slackSigningSecret =
+    process.env.HARNESS_SLACK_SIGNING_SECRET?.trim() || undefined;
   if (slackToken) {
-    gateway.registerAdapter(new SlackAdapter({ botToken: slackToken }));
+    gateway.registerAdapter(
+      new SlackAdapter({
+        botToken: slackToken,
+        ...(slackSigningSecret ? { signingSecret: slackSigningSecret } : {}),
+      }),
+    );
   }
 
   const discordToken = process.env.HARNESS_DISCORD_BOT_TOKEN?.trim();
+  const discordPublicKey =
+    process.env.HARNESS_DISCORD_PUBLIC_KEY?.trim() || undefined;
   if (discordToken) {
-    gateway.registerAdapter(new DiscordAdapter({ botToken: discordToken }));
+    gateway.registerAdapter(
+      new DiscordAdapter({
+        botToken: discordToken,
+        ...(discordPublicKey ? { publicKey: discordPublicKey } : {}),
+      }),
+    );
   }
 
   const whatsappToken = (
@@ -625,14 +958,199 @@ function registerEnvMessagingAdapters(gateway: GatewayServer): void {
     process.env.HARNESS_WHATSAPP_BOT_TOKEN
   )?.trim();
   const whatsappPhoneId = process.env.HARNESS_WHATSAPP_PHONE_NUMBER_ID?.trim();
+  const whatsappAppSecret =
+    process.env.HARNESS_WHATSAPP_APP_SECRET?.trim() || undefined;
   if (whatsappToken && whatsappPhoneId) {
     gateway.registerAdapter(
       new WhatsAppAdapter({
         accessToken: whatsappToken,
         phoneNumberId: whatsappPhoneId,
+        ...(whatsappAppSecret ? { appSecret: whatsappAppSecret } : {}),
       }),
     );
   }
+
+  return () => {
+    for (const stop of stopCallbacks) {
+      try {
+        stop();
+      } catch {
+        // Best-effort adapter teardown
+      }
+    }
+  };
+}
+
+function resolveOrCreateTokenVaultKey(stateDir: string): string {
+  const envKey = process.env.HARNESS_TOKEN_VAULT_KEY?.trim();
+  if (envKey) {
+    return envKey;
+  }
+  const keyPath = join(stateDir, ".vault-key");
+  mkdirSync(stateDir, { recursive: true });
+  try {
+    const existing = readFileSync(keyPath, "utf8").trim();
+    if (!existing) {
+      throw new Error(`TokenVault keyfile at "${keyPath}" is empty`);
+    }
+    const mode = statSync(keyPath).mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      chmodSync(keyPath, 0o600);
+    }
+    return existing;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw new Error(
+        `Failed to read TokenVault encryption key at "${keyPath}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  const generated = randomBytes(32).toString("base64");
+  let fd: number | undefined;
+  try {
+    fd = openSync(keyPath, "wx", 0o600);
+    writeFileSync(fd, `${generated}\n`, "utf8");
+    chmodSync(keyPath, 0o600);
+    return generated;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "EEXIST") {
+      const raced = readFileSync(keyPath, "utf8").trim();
+      if (!raced) {
+        throw new Error(`TokenVault keyfile at "${keyPath}" is empty`);
+      }
+      return raced;
+    }
+    throw new Error(
+      `Failed to generate persistent TokenVault encryption key at "${keyPath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    if (fd !== undefined) {
+      closeSync(fd);
+    }
+  }
+}
+
+async function loadSessionModelMessages(
+  store: SqliteStore,
+  getTree: (sessionId: SessionId) => JsonlTree,
+  sessionId: SessionId,
+): Promise<ModelMessage[]> {
+  const session = store.getSession(sessionId);
+  const headEntryId = session?.headEntryId ?? null;
+  if (!headEntryId) {
+    return [];
+  }
+  const tree = getTree(sessionId);
+  const branch = await tree.getBranch(headEntryId);
+  let startIndex = 0;
+  let messages: ModelMessage[] = [];
+  for (let i = branch.length - 1; i >= 0; i -= 1) {
+    const entry = branch[i];
+    if (
+      entry?.data.type === "compaction" &&
+      Array.isArray(entry.data.messages)
+    ) {
+      messages = [...(entry.data.messages as ModelMessage[])];
+      startIndex = i + 1;
+      break;
+    }
+  }
+  for (let i = startIndex; i < branch.length; i += 1) {
+    const entry = branch[i];
+    if (
+      entry?.data.type === "message" &&
+      entry.data.message &&
+      typeof entry.data.message === "object"
+    ) {
+      messages.push(entry.data.message as ModelMessage);
+    }
+  }
+  return messages;
+}
+
+function readBoundedTaskLog(
+  filePath: string,
+  offset = 0,
+  limit = 65_536,
+): string | null {
+  if (!existsSync(filePath)) {
+    return null;
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const size = fstatSync(fd).size;
+    const safeOffset = Math.max(0, Math.min(offset, size));
+    const safeLimit = Math.max(0, Math.min(limit, size - safeOffset));
+    if (safeLimit === 0) {
+      return "";
+    }
+    const buf = Buffer.allocUnsafe(safeLimit);
+    const bytesRead = readSync(fd, buf, 0, safeLimit, safeOffset);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      closeSync(fd);
+    }
+  }
+}
+
+function extractDispatchResultText(payload: Record<string, unknown>): string {
+  const result = payload.result;
+  if (typeof result === "string") {
+    return result;
+  }
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const text = (result as Record<string, unknown>).text;
+    if (typeof text === "string") {
+      return text;
+    }
+  }
+  if (typeof payload.text === "string") {
+    return payload.text;
+  }
+  return JSON.stringify(payload);
+}
+
+function connectDaemonEventBridge(
+  record: { wsUrl: string; token?: string },
+  eventBus: EventBus,
+): () => void {
+  const WsCtor = WebSocket as unknown as new (
+    url: string,
+    opts?: { headers?: Record<string, string> },
+  ) => WebSocket;
+  const ws = new WsCtor(
+    record.wsUrl,
+    record.token ? { headers: { Authorization: `Bearer ${record.token}` } } : undefined,
+  );
+  ws.addEventListener("message", (msg) => {
+    try {
+      const raw = typeof msg.data === "string" ? msg.data : String(msg.data);
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (
+        parsed.type === "event" &&
+        parsed.event &&
+        typeof parsed.event === "object"
+      ) {
+        eventBus.emit(parsed.event as HarnessEvent);
+      }
+    } catch {
+      // Ignore malformed WS frame
+    }
+  });
+  return () => {
+    try {
+      ws.close();
+    } catch {
+      // Best-effort WS teardown
+    }
+  };
 }
 
 export async function createRuntime(
@@ -658,7 +1176,10 @@ export async function createRuntime(
   const ownsTokenVault = !overrides.tokenVault;
   const tokenVault =
     overrides.tokenVault ??
-    new TokenVault({ dbPath: join(stateDir, "vault.db") });
+    new TokenVault({
+      dbPath: join(stateDir, "vault.db"),
+      encryptionKey: resolveOrCreateTokenVaultKey(stateDir),
+    });
 
   const cleanupEarlyOnError = () => {
     if (ownsTokenVault) tokenVault.close();
@@ -675,119 +1196,75 @@ export async function createRuntime(
         workspaceDir,
       });
 
+    const fileHistory = new FileHistory({
+      baseDir: join(stateDir, "file-history"),
+    });
+    const fileTime = new FileTime();
+    const sessionRuntimeRegistry = new SessionRuntimeRegistry();
+
+    let engineRef: AgentEngine | null = null;
+    const notificationQueue = new NotificationQueue({
+      wakeOnTaskComplete: true,
+      isSessionActive: (sid) => laneScheduler.isActive(sid),
+      onIdleWake: (sid, formattedBlock) => {
+        if (!engineRef) return;
+        const wakeEngine = engineRef;
+        const wakePromise = laneScheduler.scheduleIdleWake(sid, async () => {
+          await wakeEngine.runTurn(sid, formattedBlock, {
+            channel: "cli",
+            bypassLane: true,
+          });
+        });
+        void wakePromise?.catch(() => {});
+      },
+    });
+    const taskRegistry = new TaskRegistry({
+      store,
+      eventBus,
+      notificationQueue,
+    });
+    await taskRegistry.reconcileOnBoot();
+
+    const processManager = new ProcessManager({
+      taskRegistry,
+      outputBaseDir: join(stateDir, "tasks"),
+    });
+
+    const lspManager = new LazyLspManager();
+
+    // Optional EgressProxy when allowlist is configured (`E14-S04`)
+    let egressProxy: EgressProxy | undefined;
+    let bashBaseEnv: Record<string, string> | undefined;
+    const rawEgressAllowlist = process.env.HARNESS_EGRESS_ALLOWLIST?.trim();
+    if (rawEgressAllowlist) {
+      const allowedHosts = rawEgressAllowlist
+        .split(",")
+        .map((h) => h.trim())
+        .filter(Boolean);
+      if (allowedHosts.length > 0) {
+        egressProxy = new EgressProxy({
+          policy: {
+            mode: "allowlist",
+            allowedDomains: allowedHosts,
+            blockPrivateIps: true,
+          },
+          placeholderRegistry: new PlaceholderRegistry(),
+          tokenVault,
+        });
+        const addr = await egressProxy.start();
+        bashBaseEnv = {
+          HTTP_PROXY: addr.url,
+          HTTPS_PROXY: addr.url,
+          http_proxy: addr.url,
+          https_proxy: addr.url,
+        };
+      }
+    }
+
     const { sandboxBackend, sandboxActive } = await resolveSandbox(
       parsed.sandbox,
       overrides,
     );
-
-    const permissionEngine =
-      overrides.permissionEngine ?? new PermissionEngine();
-    const safetyReviewer = overrides.safetyReviewer ?? new SafetyReviewer();
-
-    const approvalPolicy =
-      overrides.approvalPolicy ??
-      new ApprovalPolicyEngine({
-        permissionEngine,
-        safetyReviewer,
-        grantStore: store,
-        eventBus,
-        initialMode: parsed.mode ?? "manual",
-        sandboxActive,
-        agentAllowlists: overrides.agentAllowlists,
-      });
-
-    if (overrides.approvalPolicy) {
-      if (parsed.sandbox === "off" || overrides.sandboxActive === false) {
-        approvalPolicy.setSandboxActive(false);
-      } else if (overrides.sandboxActive === true) {
-        approvalPolicy.setSandboxActive(true);
-      }
-      if (parsed.mode) {
-        approvalPolicy.setMode(parsed.mode);
-      }
-    }
-
-    const pluginHost = overrides.pluginHost ?? new PluginHost();
-    const marketplaceManager =
-      overrides.marketplaceManager ??
-      new MarketplaceManager({
-        stateDir,
-        workspaceDir,
-        tokenVault,
-      });
-    const installedPlugins = await marketplaceManager.listInstalled();
-    const agentRegistry = overrides.agentRegistry ?? new AgentRegistry();
-    agentRegistry.discover({
-      workspaceDir,
-      userDir: join(stateDir, "agents"),
-      pluginDirs: installedPlugins.map((p) => ({
-        pluginId: p.pluginId,
-        dir: p.installPath,
-      })),
-    });
-    const skillLoader =
-      overrides.skillLoader ??
-      new SkillLoader({
-        roots: [
-          join(workspaceDir, ".harness", "skills"),
-          join(stateDir, "skills"),
-          ...installedPlugins.map((p) => join(p.installPath, "skills")),
-        ],
-      });
-
-    const resultOffloader =
-      overrides.resultOffloader ??
-      new ResultOffloader({
-        offloadDir: join(stateDir, "tool-results"),
-      });
-
-    const registry =
-      overrides.toolRegistry ??
-      createDefaultRegistry(resultOffloader, sandboxBackend);
-
-    const ownsMcpManager = !overrides.mcpManager;
-    const mcpManager =
-      overrides.mcpManager ??
-      new McpManager({
-        registry,
-        tokenVault,
-        eventBus,
-      });
-
-    const appBridgeHost =
-      overrides.appBridgeHost ??
-      new AppBridgeHost({
-        mcpManager,
-      });
-
-    const spaceManager =
-      overrides.spaceManager ??
-      new SpaceManager({
-        store,
-      });
-
-    const roomManager = overrides.roomManager ?? new RoomManager();
-
-    const trees = new Map<SessionId, JsonlTree>();
-    const getTree = (sessionId: SessionId): JsonlTree => {
-      const existing = trees.get(sessionId);
-      if (existing) return existing;
-      const tree = new JsonlTree(join(stateDir, "sessions", `${sessionId}.jsonl`));
-      trees.set(sessionId, tree);
-      return tree;
-    };
-
-    const checkpointManager =
-      overrides.checkpointManager ??
-      new CheckpointManager({
-        store,
-        getTree,
-        shadowGit,
-        runWithShadowLock,
-        laneScheduler,
-        eventBus,
-        workspaceDir,
-      });
 
     const modelRegistry = overrides.modelRegistry ?? new ModelRegistry();
     let discoveredOllama: ModelCapabilities[] = [];
@@ -828,19 +1305,416 @@ export async function createRuntime(
       | StreamingToolExecutorOptions["requestInteractiveApproval"]
       | undefined = overrides.requestInteractiveApproval;
 
+    const configuredClassifierModelId =
+      process.env.HARNESS_CLASSIFIER_MODEL?.trim() || undefined;
+    let classifierModel: LanguageModel | undefined;
+    if (configuredClassifierModelId) {
+      try {
+        classifierModel = modelRegistry.resolve(configuredClassifierModelId).model;
+      } catch {
+        classifierModel = undefined;
+      }
+    } else if (
+      overrides.model ||
+      hasConfiguredCloudProviderEnv(process.env) ||
+      discoveredOllama.length > 0
+    ) {
+      classifierModel = initialModel;
+    }
+
+    const permissionEngine =
+      overrides.permissionEngine ?? new PermissionEngine();
+    const fallbackSafetyReviewer =
+      overrides.safetyReviewer ?? new SafetyReviewer();
+    const xmlSafetyClassifier = new TwoStageXmlSafetyClassifier({
+      fallbackReviewer: fallbackSafetyReviewer,
+      ...(classifierModel
+        ? {
+            callClassifierModel: async (prompt: string, maxTokens: number) => {
+              const res = await generateText({
+                model: classifierModel,
+                prompt,
+                maxOutputTokens: maxTokens,
+              });
+              return res.text;
+            },
+          }
+        : {}),
+    });
+    const safetyReviewer =
+      overrides.safetyReviewer ??
+      new SafetyReviewer({
+        modelReviewer: async ({ toolName, args }) => {
+          const classified = await xmlSafetyClassifier.classify({
+            toolName,
+            args,
+          });
+          return {
+            safe: classified.safe,
+            reason: classified.reason,
+          };
+        },
+      });
+
+    const approvalPolicy =
+      overrides.approvalPolicy ??
+      new ApprovalPolicyEngine({
+        permissionEngine,
+        safetyReviewer,
+        xmlClassifier: xmlSafetyClassifier,
+        grantStore: store,
+        eventBus,
+        initialMode: parsed.mode ?? "manual",
+        sandboxActive,
+        agentAllowlists: overrides.agentAllowlists,
+      });
+
+    if (overrides.approvalPolicy) {
+      if (parsed.sandbox === "off" || overrides.sandboxActive === false) {
+        approvalPolicy.setSandboxActive(false);
+      } else if (overrides.sandboxActive === true) {
+        approvalPolicy.setSandboxActive(true);
+      }
+      if (parsed.mode) {
+        approvalPolicy.setMode(parsed.mode);
+      }
+    }
+
+    const trustStore =
+      overrides.trustStore ?? new WorkspaceTrustStore({ stateDir });
+    const pluginHost = overrides.pluginHost ?? new PluginHost();
+    const marketplaceManager =
+      overrides.marketplaceManager ??
+      new MarketplaceManager({
+        stateDir,
+        workspaceDir,
+        tokenVault,
+        pluginHost,
+      });
+
+    const resultOffloader =
+      overrides.resultOffloader ??
+      new ResultOffloader({
+        offloadDir: join(stateDir, "tool-results"),
+      });
+
+    const fileLockManager = new FileLockManager();
+
+    const registry =
+      overrides.toolRegistry ??
+      createDefaultRegistry({
+        resultOffloader,
+        fileTime,
+        processManager,
+        fileHistory,
+        store,
+        lspManager,
+        bashBaseEnv,
+        sandboxBackend,
+        sandboxRequired: sandboxActive,
+        fileLockManager,
+        approvalPolicy,
+        safetyReviewer,
+        pluginHost,
+        tokenVault,
+        getInteractiveApprovalHandler: () => interactiveApprovalHandler,
+      });
+
+    const ownsMcpManager = !overrides.mcpManager;
+    const mcpManager =
+      overrides.mcpManager ??
+      new McpManager({
+        registry,
+        tokenVault,
+        eventBus,
+        trustStore,
+        requireWorkspaceTrust: true,
+      });
+
+    const mcpbLoader = new McpbLoader();
+    const pluginCommands = new Map<string, unknown[]>();
+    const pluginRules = new Map<string, unknown[]>();
+    const pluginLspServers = new Map<string, Record<string, unknown>>();
+    const pluginSidecars = new Map<string, unknown[]>();
+    const pluginRegistrationCallbacks = {
+      onRegisterCommands: (pluginId: string, commands: unknown[]) => {
+        pluginCommands.set(pluginId, commands);
+      },
+      onRegisterRules: (pluginId: string, rules: unknown[]) => {
+        pluginRules.set(pluginId, rules);
+      },
+      onRegisterLspServers: (
+        pluginId: string,
+        servers: Record<string, unknown>,
+      ) => {
+        pluginLspServers.set(pluginId, servers);
+      },
+      onRegisterSidecars: (pluginId: string, sidecars: unknown[]) => {
+        pluginSidecars.set(pluginId, sidecars);
+      },
+    };
+
+    const installedPlugins = await marketplaceManager.listInstalled();
+    await loadInstalledPlugins({
+      pluginHost,
+      marketplaceManager,
+      mcpbLoader,
+      mcpManager,
+      projectPath: workspaceDir,
+      trustStore,
+      requireWorkspaceTrust: true,
+      ...pluginRegistrationCallbacks,
+    }).catch(() => {});
+
+    // Workspace-local `.harness/plugins/*` requires explicit workspace plugin trust
+    const workspacePluginsDir = join(workspaceDir, ".harness", "plugins");
+    const hostWithWorkspaceLoader = pluginHost as PluginHost & {
+      loadWorkspacePlugins?: (
+        dir: string,
+        opts: {
+          trustStore: WorkspaceTrustStore;
+          requireWorkspaceTrust: boolean;
+          mcpbLoader?: McpbLoader;
+          mcpManager?: McpManager;
+          onRegisterCommands?: typeof pluginRegistrationCallbacks.onRegisterCommands;
+          onRegisterRules?: typeof pluginRegistrationCallbacks.onRegisterRules;
+          onRegisterLspServers?: typeof pluginRegistrationCallbacks.onRegisterLspServers;
+          onRegisterSidecars?: typeof pluginRegistrationCallbacks.onRegisterSidecars;
+        },
+      ) => Promise<unknown>;
+    };
+    if (typeof hostWithWorkspaceLoader.loadWorkspacePlugins === "function") {
+      await hostWithWorkspaceLoader
+        .loadWorkspacePlugins(workspaceDir, {
+          trustStore,
+          requireWorkspaceTrust: true,
+          mcpbLoader,
+          mcpManager,
+          ...pluginRegistrationCallbacks,
+        })
+        .catch(() => {});
+    } else if (
+      existsSync(workspacePluginsDir) &&
+      trustStore.isWorkspaceTrusted(workspaceDir, "plugins")
+    ) {
+      try {
+        for (const entry of readdirSync(workspacePluginsDir, {
+          withFileTypes: true,
+        })) {
+          if (
+            entry.isFile() &&
+            /\.(?:ts|js|mjs|mts)$/i.test(entry.name)
+          ) {
+            await pluginHost
+              .loadPlugin(join(workspacePluginsDir, entry.name), {
+                workspaceDir,
+                trustStore,
+                requireWorkspaceTrust: true,
+                cwd: workspaceDir,
+              })
+              .catch(() => {});
+          } else if (entry.isDirectory()) {
+            const subDir = join(workspacePluginsDir, entry.name);
+            for (const idxName of ["index.ts", "index.js", "index.mjs"]) {
+              const candidate = join(subDir, idxName);
+              if (existsSync(candidate)) {
+                await pluginHost
+                  .loadPlugin(candidate, {
+                    workspaceDir,
+                    trustStore,
+                    requireWorkspaceTrust: true,
+                    cwd: subDir,
+                  })
+                  .catch(() => {});
+                break;
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal workspace plugin directory read failure
+      }
+    }
+
+    const agentRegistry = overrides.agentRegistry ?? new AgentRegistry();
+    agentRegistry.discover({
+      workspaceDir,
+      userDir: join(stateDir, "agents"),
+      pluginDirs: installedPlugins.map((p) => ({
+        pluginId: p.pluginId,
+        dir: p.installPath,
+      })),
+    });
+    const skillLoader =
+      overrides.skillLoader ??
+      new SkillLoader({
+        roots: [
+          join(workspaceDir, ".harness", "skills"),
+          join(stateDir, "skills"),
+          ...installedPlugins.map((p) => join(p.installPath, "skills")),
+        ],
+      });
+    const discoveredSkills = skillLoader.discover();
+    const frozenSkillsIndexXml =
+      discoveredSkills.length > 0
+        ? buildFrozenSkillsIndexXml(discoveredSkills)
+        : undefined;
+
+    // Register progressive-disclosure skill tools (`E14-S02`)
+    if (!registry.get("activate_skill")) {
+      registry.register(createActivateSkillTool(skillLoader));
+    }
+    if (!registry.get("skill_manage")) {
+      registry.register(
+        createSkillManageTool({
+          skillLoader,
+          permissionEngine,
+        }),
+      );
+    }
+
+    // Discover & connect configured MCP servers on boot (non-blocking bounded timeout)
+    if (
+      ownsMcpManager &&
+      !overrides.skipMcpDiscovery &&
+      process.env.HARNESS_SKIP_MCP_DISCOVERY !== "1"
+    ) {
+      const discoveredMcp = discoverMcpConfigs(workspaceDir, homedir(), {
+        trustStore,
+        enforceWorkspaceTrust: true,
+      });
+      if (discoveredMcp.servers.length > 0) {
+        await mcpManager
+          .connectDiscovered(
+            discoveredMcp.servers.map((entry) => entry.config),
+            { connectTimeoutMs: 1500, trustStore },
+          )
+          .catch(() => {});
+      }
+    }
+
+    const appBridgeHost =
+      overrides.appBridgeHost ??
+      new AppBridgeHost({
+        mcpManager,
+      });
+
+    const spaceManager =
+      overrides.spaceManager ??
+      new SpaceManager({
+        store,
+      });
+
+    const storageAdapter = new LocalSqliteStorageAdapter(store);
+    const roomManager =
+      overrides.roomManager ?? new RoomManager({ stateStore: storageAdapter });
+
+    const trees = new Map<SessionId, JsonlTree>();
+    const getTree = (sessionId: SessionId): JsonlTree => {
+      const existing = trees.get(sessionId);
+      if (existing) return existing;
+      const tree = new JsonlTree(join(stateDir, "sessions", `${sessionId}.jsonl`));
+      trees.set(sessionId, tree);
+      return tree;
+    };
+
+    const checkpointManager =
+      overrides.checkpointManager ??
+      new CheckpointManager({
+        store,
+        getTree,
+        shadowGit,
+        fileHistory,
+        invalidateFileTime: (sid, paths) => fileTime.invalidatePaths(sid, paths),
+        runWithShadowLock,
+        laneScheduler,
+        eventBus,
+        workspaceDir,
+      });
+
+    // Record tool & permission audit trail in SQLite (`E02`)
+    const unsubAudit = eventBus.subscribe("*", (ev) => {
+      try {
+        if (ev.type === "tool.call_completed") {
+          store.appendAuditLog({
+            spaceId: ev.sessionId,
+            actorAgentId: "agent",
+            onBehalfOfUserId: "local-user",
+            actionType: "tool.call_completed",
+            targetResource: ev.toolName,
+            provenanceRefs: [ev.toolCallId],
+          });
+        } else if (ev.type === "permission.resolved") {
+          store.appendAuditLog({
+            spaceId: ev.sessionId,
+            actorAgentId: "agent",
+            onBehalfOfUserId: "local-user",
+            approvedByUserId: ev.decision === "allow" ? "local-user" : null,
+            actionType: `permission.${ev.decision}`,
+            targetResource: ev.requestId,
+            provenanceRefs: ev.toolCallId ? [ev.toolCallId] : [],
+          });
+        }
+      } catch {
+        // Non-fatal audit logging
+      }
+    });
+
     const costTracker = new CostTracker({
       catalog: modelRegistry.listModels(),
     });
-    const resolvedContextWindow =
-      modelRegistry.getCapabilities(initialModelId)?.contextWindow ?? 128_000;
+    const resolvedCapabilities = modelRegistry.getCapabilities(initialModelId);
+    const resolvedContextWindow = resolvedCapabilities?.contextWindow ?? 128_000;
+    const maxOutputCap = resolvedCapabilities?.maxOutputTokens ?? 4_096;
+    const reservedOutputTokens = Math.min(
+      maxOutputCap,
+      Math.max(512, Math.floor(resolvedContextWindow * 0.25)),
+    );
+    const contextBudgetMaxTokens = Math.max(
+      1_024,
+      resolvedContextWindow - reservedOutputTokens,
+    );
+
+    // Wire real LLM compaction summarizer + PluginHost session_compacting hook (`E11-S02`, `E14-S03`)
+    const compactionPipeline = new CompactionPipeline({
+      summarize: async (msgs, mode) => {
+        const hookOutcome = await pluginHost
+          .runSessionCompacting({
+            sessionId: "default",
+            messageCount: msgs.length,
+          })
+          .catch(() => null);
+        const extraGuidance = hookOutcome?.additionalContext ?? "";
+        const transcript = msgs
+          .slice(-24)
+          .map((m) => `${m.role}: ${typeof m.content === "string" ? m.content : JSON.stringify(m.content)}`)
+          .join("\n")
+          .slice(0, 12_000);
+        const res = await generateText({
+          model: initialModel,
+          prompt: [
+            `Summarize the conversation so work can continue seamlessly (${mode} compaction). Preserve file paths, decisions, errors, and next steps.`,
+            extraGuidance,
+            transcript,
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+        });
+        return res.text.trim();
+      },
+    });
 
     const engine = new AgentEngine({
       model: initialModel,
       modelId: initialModelId,
       modelRegistry,
       costTracker,
+      compaction: compactionPipeline,
+      sessionRuntimeRegistry,
+      notificationQueue,
+      skillsIndexBlock: frozenSkillsIndexXml,
       contextBudget: {
-        maxTokens: Math.max(8_192, resolvedContextWindow - 4_096),
+        maxTokens: contextBudgetMaxTokens,
         keepRecentMessages: 6,
       },
       approvalMode: approvalPolicy.getMode(),
@@ -853,17 +1727,32 @@ export async function createRuntime(
       resultOffloader,
       workspaceDir,
       maxSteps: parsed.maxSteps,
-      createToolExecutor: (opts) =>
-        new StreamingToolExecutor({
+      createToolExecutor: (opts) => {
+        const extendedOpts = opts as typeof opts & {
+          allocOrdinal?: () => number;
+          stepIndex?: number;
+          onToolEmittedItem?: (item: TurnItem) => void | Promise<void>;
+        };
+        return new StreamingToolExecutor({
           sessionId: opts.sessionId,
           turnId: opts.turnId,
           workspaceDir: opts.workspaceDir,
-          registry,
+          registry: (opts.toolRegistry as ToolRegistry | undefined) ?? registry,
           abortSignal: opts.abortSignal,
           permissionCeiling: opts.permissionCeiling,
           agentDepth: opts.agentDepth,
           parentSessionId: opts.parentSessionId,
+          parentItemId: opts.parentItemId,
           eventBus: opts.eventBus,
+          ...(extendedOpts.allocOrdinal
+            ? { allocOrdinal: extendedOpts.allocOrdinal }
+            : {}),
+          ...(extendedOpts.stepIndex !== undefined
+            ? { stepIndex: extendedOpts.stepIndex }
+            : {}),
+          ...(extendedOpts.onToolEmittedItem
+            ? { onToolEmittedItem: extendedOpts.onToolEmittedItem }
+            : {}),
           evaluatePermission: (tool, args, ceiling) =>
             approvalPolicy.evaluate({
               tool,
@@ -879,7 +1768,7 @@ export async function createRuntime(
             const outcome = await pluginHost.runPreToolCall({
               sessionId: ctx.sessionId,
               turnId: opts.turnId,
-              toolCallId: crypto.randomUUID(),
+              toolCallId: ctx.toolCallId,
               toolName: ctx.toolName,
               args: ctx.args,
             });
@@ -893,7 +1782,7 @@ export async function createRuntime(
             await pluginHost.runPostToolCall({
               sessionId: ctx.sessionId,
               turnId: opts.turnId,
-              toolCallId: crypto.randomUUID(),
+              toolCallId: ctx.toolCallId,
               toolName: ctx.toolName,
               args: ctx.args,
               ok: ctx.error === undefined,
@@ -902,8 +1791,27 @@ export async function createRuntime(
             });
           },
           redactOutput: (value) => tokenVault.redactObject(value),
-        }),
+        });
+      },
     });
+    engineRef = engine;
+
+    const worktreeManager = existsSync(join(workspaceDir, ".git"))
+      ? new WorktreeManager({ repoDir: workspaceDir, worktreeStore: store })
+      : undefined;
+    worktreeManager?.restoreFromStore();
+
+    const resolveAgentPersona = (name: string): ResolvedAgentPersona | null => {
+      const found = agentRegistry.get(name);
+      if (!found) return null;
+      return {
+        name: found.name,
+        systemPrompt: found.systemPrompt,
+        ...(found.model ? { modelId: found.model } : {}),
+        ...(found.effort ? { effortLevel: found.effort } : {}),
+        ...(found.tools.length > 0 ? { allowedTools: found.tools } : {}),
+      };
+    };
 
     const orchestrator =
       overrides.orchestrator ??
@@ -912,40 +1820,86 @@ export async function createRuntime(
         eventBus,
         laneScheduler,
         permissionEngine,
+        worktreeManager,
+        taskRegistry,
+        agentPersonaResolver: resolveAgentPersona,
       });
+
+    processManager.setTaskOutputResolver((task) =>
+      orchestrator.getTaskOutput(task.id),
+    );
 
     if (!registry.get("spawn_subagent")) {
       registry.register(
-        createSpawnSubagentTool(async ({ role, prompt, maxSteps, context }) => {
-          const handle = orchestrator.spawn({
-            parentSessionId: context.sessionId,
+        createSpawnSubagentTool(
+          async ({
             role,
             prompt,
-            workspaceDir: context.workspaceDir,
-            parentDepth: context.agentDepth ?? 0,
-            parentPermissionCeiling: context.permissionCeiling,
             maxSteps,
-            abortSignal: context.abortSignal,
-          });
-          const res = await handle.done;
-          return {
-            taskId: res.taskId,
-            childSessionId: res.childSessionId,
-            status: res.status,
-            ok: res.ok,
-            summary: res.summary,
-            text: res.text,
-          };
-        }),
+            isolation,
+            run_in_background,
+            agent,
+            fork,
+            context,
+          }) => {
+            let parentMessages: ModelMessage[] | undefined;
+            let cacheSafeParams: CacheSafeParams | undefined;
+            if (fork) {
+              parentMessages = await loadSessionModelMessages(
+                store,
+                getTree,
+                context.sessionId,
+              );
+              cacheSafeParams = {
+                modelId: engine.getModelId(context.sessionId),
+                effortLevel: engine.getEffortLevel(context.sessionId),
+                toolRegistry: registry,
+                ...(frozenSkillsIndexXml
+                  ? { skillsIndexBlock: frozenSkillsIndexXml }
+                  : {}),
+              };
+            }
+            return orchestrator.dispatchForTool({
+              parentSessionId: context.sessionId,
+              parentItemId: context.toolCallId,
+              parentTurnId: context.turnId,
+              role,
+              prompt,
+              workspaceDir: context.workspaceDir,
+              parentDepth: context.agentDepth ?? 0,
+              parentPermissionCeiling: context.permissionCeiling,
+              maxSteps,
+              isolation,
+              run_in_background,
+              agent,
+              fork,
+              ...(fork ? { parentMessages, cacheSafeParams } : {}),
+              abortSignal: context.abortSignal,
+            });
+          },
+        ),
       );
     }
+
+    const swarmMailbox = new SwarmMailbox({
+      dir: join(stateDir, "swarm-mailbox"),
+    });
+    const sharedTaskGraph = new SharedTaskGraph({
+      filePath: join(stateDir, "swarm-tasks.json"),
+    });
+    const sharedArtifactManager = new SharedArtifactManager({ store });
 
     const coordinator =
       overrides.coordinator ??
       new CoordinatorMode({
         orchestrator,
+        worktreeManager,
         engine,
         eventBus,
+        mailbox: swarmMailbox,
+        taskGraph: sharedTaskGraph,
+        fileLockManager,
+        sharedArtifactManager,
       });
 
     const cronScheduler =
@@ -954,7 +1908,40 @@ export async function createRuntime(
         laneScheduler,
         agentEngine: engine,
         eventBus,
+        store,
+        taskRegistry,
       });
+
+    const autoDream =
+      process.env.HARNESS_AUTO_DREAM !== "0"
+        ? new AutoDreamConsolidator({
+            stateDir,
+            workspaceDir,
+            artifactManager: sharedArtifactManager,
+            eventBus,
+            distributedLock: storageAdapter,
+          })
+        : undefined;
+
+    if (autoDream) {
+      cronScheduler.register(
+        autoDream.createCronJobConfig({
+          schedule: process.env.HARNESS_AUTO_DREAM_CRON?.trim() || "0 * * * *",
+        }),
+      );
+    }
+
+    const unsubAutoDream = autoDream
+      ? eventBus.subscribe("turn.completed", (ev) => {
+          if (ev.type === "turn.completed") {
+            try {
+              autoDream.recordSessionTouched(ev.sessionId);
+            } catch {
+              // Non-fatal AutoDream session tracking
+            }
+          }
+        })
+      : undefined;
 
     const onModeChange = (
       nextMode: ApprovalMode,
@@ -994,8 +1981,16 @@ export async function createRuntime(
       workspaceDir,
       stateDir,
       store,
+      storageAdapter,
       eventBus,
       laneScheduler,
+      sessionRuntimeRegistry,
+      taskRegistry,
+      notificationQueue,
+      processManager,
+      fileTime,
+      fileHistory,
+      lspManager,
       shadowGit,
       getTree,
       registry,
@@ -1020,12 +2015,23 @@ export async function createRuntime(
       engine,
       orchestrator,
       coordinator,
+      sharedTaskGraph,
+      trustStore,
       cronScheduler,
+      autoDream,
+      egressProxy,
       onModeChange,
       onModelChange,
       setInteractiveApprovalHandler,
       async cleanup() {
+        unsubAutoDream?.();
+        unsubAudit();
         cronScheduler.stop();
+        await lspManager.shutdownAll().catch(() => {});
+        await processManager.dispose().catch(() => {});
+        if (egressProxy) {
+          await egressProxy.stop().catch(() => {});
+        }
         if (ownsMcpManager) {
           await mcpManager.disconnectAll();
         }
@@ -1043,20 +2049,59 @@ export async function createRuntime(
 
 export type CliRuntime = Awaited<ReturnType<typeof createRuntime>>;
 
-/** Constructs a GatewayServer wired with all runtime services including MarketplaceManager, AgentRegistry, and TokenVault. */
+/** Constructs a GatewayServer wired with all runtime services including MarketplaceManager, AgentRegistry, TaskRegistry, ProcessManager, FileTime, and LocalSqliteStorageAdapter. */
 export function createGatewayRuntime(
   runtime: CliRuntime,
   options: {
     hostname?: string;
     port?: number;
     daemonToken?: string;
+    uiCapabilityToken?: string;
     corsAllowedOrigins?: string[];
   } = {},
 ): GatewayServer {
+  const readTaskOutput = (
+    idOrPath: string,
+    opts?: { offset?: number; limit?: number },
+  ): string | null => {
+    const offset = Math.max(0, opts?.offset ?? 0);
+    const limit = Math.max(1, opts?.limit ?? 65_536);
+    const subagentOut = runtime.orchestrator.getTaskOutput(idOrPath);
+    if (typeof subagentOut === "string") {
+      const buf = Buffer.from(subagentOut, "utf8");
+      return buf.subarray(offset, offset + limit).toString("utf8");
+    }
+    const task = runtime.store.getTask(idOrPath);
+    if (task?.outputPath) {
+      const content = readBoundedTaskLog(task.outputPath, offset, limit);
+      if (content !== null) {
+        return content;
+      }
+    }
+    const tasksDir = resolve(runtime.stateDir, "tasks");
+    const candidatePath =
+      idOrPath.includes("/") || idOrPath.includes("\\")
+        ? resolve(idOrPath)
+        : join(tasksDir, `${idOrPath}.log`);
+    if (
+      candidatePath === tasksDir ||
+      candidatePath.startsWith(`${tasksDir}/`) ||
+      candidatePath.startsWith(`${tasksDir}\\`)
+    ) {
+      return readBoundedTaskLog(candidatePath, offset, limit);
+    }
+    return null;
+  };
+
   return new GatewayServer({
     hostname: options.hostname ?? DEFAULT_GATEWAY_HOST,
     port: options.port ?? DEFAULT_GATEWAY_PORT,
     daemonToken: options.daemonToken,
+    uiCapabilityToken:
+      options.uiCapabilityToken ??
+      (process.env.HARNESS_UI_CAP_TOKEN?.trim() || undefined),
+    whatsappVerifyToken:
+      process.env.HARNESS_WHATSAPP_VERIFY_TOKEN?.trim() || undefined,
     corsAllowedOrigins: options.corsAllowedOrigins ?? [
       ...DEFAULT_DESKTOP_CORS_ORIGINS,
     ],
@@ -1064,9 +2109,29 @@ export function createGatewayRuntime(
     laneScheduler: runtime.laneScheduler,
     agentEngine: runtime.engine,
     store: runtime.store,
+    storageAdapter: runtime.storageAdapter,
+    taskRegistry: runtime.taskRegistry,
+    processManager: {
+      get: (id) => runtime.taskRegistry.get(id),
+      list: () => runtime.processManager.listTasks(),
+      readOutput: (id, opts) => readTaskOutput(id, opts),
+      stop: async (id) => {
+        const res = await runtime.processManager.stopTask(id);
+        return res.ok;
+      },
+      kill: async (id) => {
+        const res = await runtime.processManager.stopTask(id);
+        return res.ok;
+      },
+    },
+    outputStore: {
+      read: (id, opts) => readTaskOutput(id, opts),
+    },
+    fileTime: runtime.fileTime,
     getTree: runtime.getTree,
     costTracker: runtime.costTracker,
-    worktreeManagerFactory: (repoDir) => new WorktreeManager({ repoDir }),
+    worktreeManagerFactory: (repoDir) =>
+      new WorktreeManager({ repoDir, worktreeStore: runtime.store }),
     approvalPolicy: runtime.approvalPolicy,
     checkpointManager: runtime.checkpointManager,
     shadowGit: runtime.shadowGit,
@@ -1074,6 +2139,282 @@ export function createGatewayRuntime(
     modelRegistry: runtime.modelRegistry,
     cronScheduler: runtime.cronScheduler,
     orchestrator: runtime.orchestrator,
+    swarmProvider: async () => {
+      const tasks = runtime.orchestrator.list();
+      const graphTasks = await runtime.sharedTaskGraph
+        .listTasks()
+        .catch(() => []);
+      const byParent = new Map<string, typeof tasks>();
+      for (const task of tasks) {
+        const bucket = byParent.get(task.parentSessionId) ?? [];
+        bucket.push(task);
+        byParent.set(task.parentSessionId, bucket);
+      }
+      const swarms: Array<Record<string, unknown>> = [];
+      for (const [parentSessionId, workers] of byParent.entries()) {
+        swarms.push({
+          parentSessionId,
+          activeCount: workers.filter((w) => w.status === "running").length,
+          totalCount: workers.length,
+          workers,
+        });
+      }
+      if (swarms.length === 0 && graphTasks.length > 0) {
+        swarms.push({
+          parentSessionId: "default",
+          activeCount: graphTasks.filter((t) => t.status === "in_progress")
+            .length,
+          totalCount: graphTasks.length,
+          sharedTasks: graphTasks,
+        });
+      }
+      return swarms;
+    },
+    onReloadSecrets: async (envUpdates) => {
+      if (envUpdates) {
+        for (const [key, value] of Object.entries(envUpdates)) {
+          if (value.trim().length > 0) {
+            process.env[key] = value;
+          } else {
+            delete process.env[key];
+          }
+        }
+      }
+      const activeModelId = runtime.engine.getModelId();
+      try {
+        runtime.engine.setModel(activeModelId);
+      } catch {
+        // Ignore if active model uses a static mock/custom instance
+      }
+    },
+    onUpdateOllamaHost: async (host) => {
+      process.env.OLLAMA_HOST = host;
+      const models = await discoverOllamaModels({
+        baseUrl: host,
+        timeoutMs: 1_500,
+      });
+      if (models.length > 0) {
+        runtime.modelRegistry.registerModels(models);
+      }
+    },
+    onTestModel: async ({ provider, apiKey, baseUrl, modelId }) => {
+      if (provider === "ollama") {
+        const targetBase = (
+          baseUrl ??
+          process.env.OLLAMA_HOST ??
+          "http://127.0.0.1:11434"
+        ).replace(/\/+$/, "");
+        try {
+          new URL(targetBase);
+        } catch {
+          return { ok: false, message: "Invalid Ollama baseUrl" };
+        }
+        try {
+          const res = await fetch(`${targetBase}/api/tags`, {
+            method: "GET",
+            signal: AbortSignal.timeout(3_000),
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              message: `Ollama responded with HTTP ${res.status}`,
+            };
+          }
+          const json = (await res.json()) as {
+            models?: Array<{ name?: string; model?: string }>;
+          };
+          const models = (json.models ?? [])
+            .map((m) => m.name ?? m.model ?? "")
+            .filter(Boolean);
+          const discovered = await discoverOllamaModels({
+            baseUrl: targetBase,
+            timeoutMs: 1_500,
+          }).catch(() => []);
+          if (discovered.length > 0) {
+            runtime.modelRegistry.registerModels(discovered);
+          }
+          return {
+            ok: true,
+            message: `Connected to Ollama (${models.length} model${models.length === 1 ? "" : "s"})`,
+            models,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            message:
+              err instanceof Error ? err.message : "Failed to reach Ollama",
+          };
+        }
+      }
+
+      const defaultModelByProvider: Record<string, string> = {
+        anthropic: DEFAULT_MODEL,
+        openai: "openai/gpt-4.1",
+        google: "google/gemini-3.5-flash-lite",
+        gemini: "google/gemini-3.5-flash-lite",
+        openrouter: "openrouter/anthropic/claude-sonnet-4-6",
+        deepseek: "deepseek/deepseek-chat",
+        xai: "xai/grok-3",
+        groq: "groq/llama-3.3-70b-versatile",
+        mistral: "mistral/mistral-large-latest",
+      };
+      const targetModelId =
+        modelId ?? defaultModelByProvider[provider] ?? runtime.engine.getModelId();
+      try {
+        runtime.modelRegistry.resolve(targetModelId, {
+          providerCredentials: {
+            ...(provider === "anthropic" && (apiKey || baseUrl)
+              ? { anthropic: { apiKey, baseURL: baseUrl } }
+              : {}),
+            ...(provider === "openai" && (apiKey || baseUrl)
+              ? { openai: { apiKey, baseURL: baseUrl } }
+              : {}),
+            ...((provider === "google" || provider === "gemini") &&
+            (apiKey || baseUrl)
+              ? { google: { apiKey, baseURL: baseUrl } }
+              : {}),
+            ...(provider !== "anthropic" &&
+            provider !== "openai" &&
+            provider !== "google" &&
+            provider !== "gemini" &&
+            (apiKey || baseUrl)
+              ? {
+                  openaiCompatible: {
+                    name: provider,
+                    apiKey,
+                    baseURL: baseUrl,
+                  },
+                }
+              : {}),
+          },
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      const envKeyMap: Record<string, string> = {
+        anthropic: "ANTHROPIC_API_KEY",
+        openai: "OPENAI_API_KEY",
+        google: "GOOGLE_GENERATIVE_AI_API_KEY",
+        gemini: "GEMINI_API_KEY",
+      };
+      const resolvedKey =
+        apiKey?.trim() ||
+        (envKeyMap[provider] ? process.env[envKeyMap[provider]!]?.trim() : undefined) ||
+        (provider === "google" ? process.env.GEMINI_API_KEY?.trim() : undefined) ||
+        (provider === "gemini"
+          ? process.env.GOOGLE_GENERATIVE_AI_API_KEY?.trim()
+          : undefined);
+
+      if (!resolvedKey) {
+        return {
+          ok: false,
+          message: `Missing API key for provider "${provider}"`,
+        };
+      }
+
+      try {
+        let probeUrl = "";
+        const probeHeaders: Record<string, string> = {};
+        if (provider === "anthropic") {
+          const root = (baseUrl ?? "https://api.anthropic.com").replace(/\/+$/, "");
+          probeUrl = `${root}/v1/models`;
+          probeHeaders["x-api-key"] = resolvedKey;
+          probeHeaders["anthropic-version"] = "2023-06-01";
+        } else if (provider === "openai") {
+          const root = (baseUrl ?? "https://api.openai.com").replace(/\/+$/, "");
+          probeUrl = `${root}/v1/models`;
+          probeHeaders.authorization = `Bearer ${resolvedKey}`;
+        } else if (provider === "google" || provider === "gemini") {
+          const root = (baseUrl ?? "https://generativelanguage.googleapis.com").replace(
+            /\/+$/,
+            "",
+          );
+          probeUrl = `${root}/v1beta/models?key=${encodeURIComponent(resolvedKey)}`;
+        } else {
+          return {
+            ok: true,
+            message: `Verified configuration for "${targetModelId}"`,
+          };
+        }
+
+        const probeRes = await fetch(probeUrl, {
+          method: "GET",
+          headers: probeHeaders,
+          signal: AbortSignal.timeout(4_000),
+        });
+        if (!probeRes.ok) {
+          return {
+            ok: false,
+            message: `${provider} API returned HTTP ${probeRes.status}`,
+          };
+        }
+        const payload = (await probeRes.json().catch(() => ({}))) as {
+          data?: unknown[];
+          models?: unknown[];
+        };
+        const count = Array.isArray(payload.data)
+          ? payload.data.length
+          : Array.isArray(payload.models)
+            ? payload.models.length
+            : undefined;
+        return {
+          ok: true,
+          message:
+            count !== undefined
+              ? `Connected to ${provider} API (${count} models)`
+              : `Connected to ${provider} API`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message:
+            err instanceof Error
+              ? err.message
+              : `Failed to reach ${provider} API`,
+        };
+      }
+    },
+    onUpdateSettings: async (patch) => {
+      const nextModel =
+        typeof patch.defaultModel === "string" && patch.defaultModel.trim()
+          ? patch.defaultModel.trim()
+          : typeof patch.modelId === "string" && patch.modelId.trim()
+            ? patch.modelId.trim()
+            : undefined;
+      if (nextModel) {
+        try {
+          runtime.onModelChange(nextModel);
+        } catch {
+          // Ignore unknown model patch
+        }
+      }
+      const nextMode =
+        typeof patch.approvalMode === "string"
+          ? patch.approvalMode
+          : typeof patch.defaultApprovalMode === "string"
+            ? patch.defaultApprovalMode
+            : undefined;
+      if (
+        nextMode &&
+        VALID_APPROVAL_MODES.has(nextMode as ApprovalMode)
+      ) {
+        runtime.onModeChange(nextMode as ApprovalMode);
+      }
+      if (typeof patch.ollamaHost === "string" && patch.ollamaHost.trim()) {
+        process.env.OLLAMA_HOST = patch.ollamaHost.trim();
+        const discovered = await discoverOllamaModels({
+          baseUrl: patch.ollamaHost.trim(),
+          timeoutMs: 1_500,
+        }).catch(() => []);
+        if (discovered.length > 0) {
+          runtime.modelRegistry.registerModels(discovered);
+        }
+      }
+    },
     marketplaceManager: runtime.marketplaceManager,
     agentRegistry: runtime.agentRegistry,
     skillLoader: runtime.skillLoader,
@@ -1083,6 +2424,174 @@ export function createGatewayRuntime(
     spaceManager: runtime.spaceManager,
     roomManager: runtime.roomManager,
   });
+}
+
+export interface DoctorCheckItem {
+  name: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  version: string;
+  workspaceDir: string;
+  stateDir: string;
+  checks: DoctorCheckItem[];
+}
+
+function maskEnvPresence(
+  env: Record<string, string | undefined>,
+  key: string,
+): string {
+  const val = env[key]?.trim();
+  if (!val) return "not set";
+  return `configured (len=${val.length})`;
+}
+
+/**
+ * Runs local diagnostics (`harness doctor [--json]`) inspecting Bun, `rg`,
+ * Seatbelt/`bwrap`, Ollama (`/api/tags` + `/api/show`), masked provider keys,
+ * MCP configs, SQLite WAL, and `~/.harness/daemon.json`.
+ */
+export async function runDoctorChecks(options: {
+  workspaceDir?: string;
+  stateDir?: string;
+  env?: Record<string, string | undefined>;
+  fetchFn?: typeof fetch;
+} = {}): Promise<DoctorReport> {
+  const env = options.env ?? process.env;
+  const workspaceDir = resolve(options.workspaceDir ?? process.cwd());
+  const stateDir = resolve(options.stateDir ?? join(homedir(), ".harness"));
+  const checks: DoctorCheckItem[] = [];
+
+  // 1. Bun runtime
+  checks.push({
+    name: "bun",
+    status: typeof Bun !== "undefined" ? "ok" : "error",
+    detail: typeof Bun !== "undefined" ? `Bun ${Bun.version}` : "Bun runtime unavailable",
+  });
+
+  // 2. Ripgrep (`rg`)
+  const rgPath = typeof Bun !== "undefined" ? Bun.which("rg") : null;
+  checks.push({
+    name: "ripgrep",
+    status: rgPath ? "ok" : "warn",
+    detail: rgPath ? `Found at ${rgPath}` : "rg not found on PATH (using slower JS fallback)",
+  });
+
+  // 3. Sandbox backend (`seatbelt` / `bwrap`)
+  const sandboxBin =
+    process.platform === "darwin"
+      ? Bun.which("sandbox-exec")
+      : Bun.which("bwrap");
+  checks.push({
+    name: "sandbox",
+    status: sandboxBin ? "ok" : "warn",
+    detail: sandboxBin
+      ? `${process.platform === "darwin" ? "Seatbelt" : "Bubblewrap"} available (${sandboxBin})`
+      : "No native OS sandbox binary found on PATH",
+  });
+
+  // 4. Local Ollama (`/api/tags` + `/api/show`)
+  try {
+    const models = await discoverOllamaModels({
+      timeoutMs: 350,
+      fetchFn: options.fetchFn,
+    });
+    if (models.length > 0) {
+      const first = models[0]!;
+      const showInfo = await queryOllamaModelInfo(first.modelName, {
+        timeoutMs: 350,
+        fetchFn: options.fetchFn,
+      });
+      checks.push({
+        name: "ollama",
+        status: "ok",
+        detail: `${models.length} model(s) discovered; sample ${first.id} (ctx=${showInfo?.contextWindow ?? first.contextWindow})`,
+      });
+    } else {
+      checks.push({
+        name: "ollama",
+        status: "warn",
+        detail: "Ollama not reachable or no models pulled at 127.0.0.1:11434",
+      });
+    }
+  } catch {
+    checks.push({
+      name: "ollama",
+      status: "warn",
+      detail: "Ollama probe failed",
+    });
+  }
+
+  // 5. Masked provider keys (NEVER expose raw secret values)
+  const providerKeys = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "GEMINI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "OPENROUTER_API_KEY",
+    "OLLAMA_API_KEY",
+  ];
+  const configuredProviders = providerKeys.filter((k) => Boolean(env[k]?.trim()));
+  checks.push({
+    name: "provider_keys",
+    status: configuredProviders.length > 0 ? "ok" : "warn",
+    detail: providerKeys.map((k) => `${k}: ${maskEnvPresence(env, k)}`).join(", "),
+  });
+
+  // 6. MCP configs
+  const mcpDiscovered = discoverMcpConfigs(workspaceDir);
+  checks.push({
+    name: "mcp_configs",
+    status: mcpDiscovered.warnings.length > 0 ? "warn" : "ok",
+    detail: `${mcpDiscovered.servers.length} server(s) discovered${mcpDiscovered.warnings.length > 0 ? ` (${mcpDiscovered.warnings.length} warning(s))` : ""}`,
+  });
+
+  // 7. SQLite WAL health
+  try {
+    mkdirSync(stateDir, { recursive: true });
+    const dbPath = join(stateDir, "state.db");
+    const db = new SqliteStore(dbPath);
+    db.listSessions(1);
+    db.close();
+    checks.push({
+      name: "sqlite_wal",
+      status: "ok",
+      detail: `SQLite WAL healthy at ${dbPath}`,
+    });
+  } catch (err) {
+    checks.push({
+      name: "sqlite_wal",
+      status: "error",
+      detail: `SQLite check failed: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+
+  // 8. Shared daemon.json status
+  const daemonPath = getDaemonDiscoveryPath(stateDir);
+  const discoveredDaemon = await discoverHealthyDaemon({
+    stateDir,
+    fetchFn: options.fetchFn,
+    timeoutMs: 400,
+  });
+  checks.push({
+    name: "daemon_discovery",
+    status: "ok",
+    detail: discoveredDaemon
+      ? `Healthy daemon at ${discoveredDaemon.record.url} (pid=${discoveredDaemon.record.pid})`
+      : `No running daemon recorded at ${daemonPath}`,
+  });
+
+  return {
+    ok: !checks.some((c) => c.status === "error"),
+    version: CLI_VERSION,
+    workspaceDir,
+    stateDir,
+    checks,
+  };
 }
 
 /**
@@ -1119,6 +2628,28 @@ export async function runCli(
     return 0;
   }
 
+  if (parsed.command === "doctor") {
+    const report = await runDoctorChecks({
+      workspaceDir: parsed.workspaceDir,
+      stateDir: parsed.stateDir,
+    });
+    if (parsed.json) {
+      stdout.write(`${JSON.stringify(report)}\n`);
+    } else {
+      stdout.write(`Harness Doctor v${report.version}\n`);
+      for (const item of report.checks) {
+        const badge =
+          item.status === "ok"
+            ? "[OK]"
+            : item.status === "warn"
+              ? "[WARN]"
+              : "[ERR]";
+        stdout.write(`  ${badge} ${item.name}: ${item.detail}\n`);
+      }
+    }
+    return report.ok ? 0 : 1;
+  }
+
   if (parsed.command === "upgrade") {
     try {
       const result = await performUpgrade({
@@ -1151,6 +2682,417 @@ export async function runCli(
         stderr.write(`Error: ${message}\n`);
       }
       return 1;
+    }
+  }
+
+  const attachStateDir = resolve(parsed.stateDir ?? join(homedir(), ".harness"));
+  const attachWorkspaceDir = resolve(parsed.workspaceDir ?? process.cwd());
+
+  if (parsed.command === "ask") {
+    const prompt = parsed.prompt?.trim();
+    if (!prompt) {
+      const msg = "harness ask requires a prompt";
+      if (parsed.json) {
+        stdout.write(`${JSON.stringify({ ok: false, error: msg })}\n`);
+      } else {
+        stderr.write(`Error: ${msg}\n`);
+      }
+      return 1;
+    }
+    if (parsed.attach && !parsed.noAttach) {
+      const discovered = await discoverHealthyDaemon({
+        stateDir: attachStateDir,
+      });
+      if (discovered) {
+        const sessionId = parsed.sessionId ?? crypto.randomUUID();
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          ...(discovered.record.token
+            ? { Authorization: `Bearer ${discovered.record.token}` }
+            : {}),
+        };
+        let turnRes: Response;
+        try {
+          turnRes = await fetch(
+            `${discovered.record.url}/api/sessions/${encodeURIComponent(sessionId)}/turns`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                input: prompt,
+                workspaceDir: attachWorkspaceDir,
+                channel: "cli",
+              }),
+            },
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (parsed.json) {
+            stdout.write(
+              `${JSON.stringify({ ok: false, attached: true, daemonUrl: discovered.record.url, error: message })}\n`,
+            );
+          } else {
+            stderr.write(`Error communicating with daemon at ${discovered.record.url}: ${message}\n`);
+          }
+          return 1;
+        }
+        let payload: Record<string, unknown> = {};
+        try {
+          payload = (await turnRes.json()) as Record<string, unknown>;
+        } catch {
+          // Non-JSON daemon error body
+        }
+        if (turnRes.ok) {
+          if (parsed.json) {
+            stdout.write(
+              `${JSON.stringify({ ok: true, attached: true, daemonUrl: discovered.record.url, ...payload })}\n`,
+            );
+          } else {
+            const txt = extractDispatchResultText(payload);
+            stdout.write(txt.endsWith("\n") ? txt : `${txt}\n`);
+          }
+          return 0;
+        }
+        const errMsg =
+          typeof payload.error === "string"
+            ? payload.error
+            : typeof payload.message === "string"
+              ? payload.message
+              : `Daemon returned HTTP ${turnRes.status}`;
+        if (parsed.json) {
+          stdout.write(
+            `${JSON.stringify({ ok: false, attached: true, daemonUrl: discovered.record.url, status: turnRes.status, error: errMsg })}\n`,
+          );
+        } else {
+          stderr.write(`Error (${turnRes.status}) from daemon at ${discovered.record.url}: ${errMsg}\n`);
+        }
+        return 1;
+      }
+    }
+  }
+
+  const canAutoAttach =
+    !parsed.noAttach &&
+    !overrides.model &&
+    !overrides.modelRegistry &&
+    !overrides.store &&
+    !overrides.eventBus &&
+    !overrides.requestInteractiveApproval;
+
+  if (parsed.command === "acp" && canAutoAttach) {
+    const discovered = await discoverHealthyDaemon({
+      stateDir: attachStateDir,
+    });
+    if (discovered) {
+      const baseUrl = discovered.record.url.replace(/\/+$/, "");
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(discovered.record.token
+          ? { Authorization: `Bearer ${discovered.record.token}` }
+          : {}),
+      };
+      const daemonEventBus = new EventBus();
+      const closeBridge = connectDaemonEventBridge(
+        discovered.record,
+        daemonEventBus,
+      );
+      const acp = new AcpAdapter({
+        eventBus: daemonEventBus,
+        workspaceDir: attachWorkspaceDir,
+        input: stdin,
+        output: stdout,
+        agentVersion: CLI_VERSION,
+        onPrompt: async (ctx) => {
+          const res = await fetch(
+            `${baseUrl}/api/sessions/${encodeURIComponent(ctx.sessionId)}/turns`,
+            {
+              method: "POST",
+              headers,
+              signal: ctx.abortSignal,
+              body: JSON.stringify({
+                input: ctx.prompt,
+                workspaceDir: ctx.workspaceDir,
+                channel: "acp",
+              }),
+            },
+          );
+          if (!res.ok) {
+            throw new Error(`Daemon turn failed with HTTP ${res.status}`);
+          }
+          const payload = (await res.json()) as Record<string, unknown>;
+          const resultObj =
+            payload.result && typeof payload.result === "object"
+              ? (payload.result as Record<string, unknown>)
+              : {};
+          return {
+            text: extractDispatchResultText(payload),
+            turnId:
+              typeof resultObj.turnId === "string"
+                ? resultObj.turnId
+                : undefined,
+            usage:
+              resultObj.usage && typeof resultObj.usage === "object"
+                ? (resultObj.usage as {
+                    inputTokens: number;
+                    outputTokens: number;
+                    cacheReadTokens?: number;
+                    cacheWriteTokens?: number;
+                  })
+                : undefined,
+          };
+        },
+        onSetMode: async ({ sessionId: sid, mode }) => {
+          await fetch(`${baseUrl}/api/mode`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ sessionId: sid, mode }),
+          }).catch(() => {});
+        },
+        onSetModel: async ({ sessionId: sid, modelId }) => {
+          await fetch(`${baseUrl}/api/model`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ sessionId: sid, modelId }),
+          }).catch(() => {});
+        },
+        onRewind: async ({ sessionId: sid, checkpointId, scope }) => {
+          const res = await fetch(
+            `${baseUrl}/api/sessions/${encodeURIComponent(sid)}/rewind`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ checkpointId, scope }),
+            },
+          );
+          const data = (await res.json().catch(() => ({}))) as Record<
+            string,
+            unknown
+          >;
+          return {
+            ok: res.ok && data.ok !== false,
+            sessionId: sid,
+            targetCheckpointId: checkpointId,
+            scope,
+            ...(typeof data.reason === "string"
+              ? { reason: data.reason }
+              : typeof data.error === "string"
+                ? { reason: data.error }
+                : {}),
+          };
+        },
+        onDiffResolve: async ({ sessionId: sid, path, hunkId, resolution, comment }) => {
+          await fetch(`${baseUrl}/api/diff/apply-resolution`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              sessionId: sid,
+              path,
+              hunkId,
+              resolution,
+              ...(comment !== undefined ? { comment } : {}),
+            }),
+          }).catch(() => {});
+        },
+      });
+      const unsubPerm = daemonEventBus.subscribe("permission.requested", (ev) => {
+        if (ev.type !== "permission.requested") return;
+        void acp
+          .requestPermission({
+            sessionId: ev.sessionId,
+            toolCallId: ev.toolCallId,
+            toolName: ev.toolName,
+            args: ev.args,
+            reason: ev.reason,
+          })
+          .then((res) => {
+            const extra = res as typeof res & { rulePattern?: string };
+            return fetch(
+              `${baseUrl}/api/permissions/${encodeURIComponent(ev.requestId)}`,
+              {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  decision: res.decision,
+                  ...(res.reason ? { reason: res.reason } : {}),
+                  ...(res.scope ? { scope: res.scope } : {}),
+                  ...(extra.rulePattern ? { rulePattern: extra.rulePattern } : {}),
+                }),
+              },
+            );
+          })
+          .catch(() => {});
+      });
+      try {
+        acp.start();
+        await acp.waitUntilClosed();
+        return 0;
+      } finally {
+        unsubPerm();
+        closeBridge();
+        daemonEventBus.clear();
+      }
+    }
+  }
+
+  if (parsed.command === "tui" && canAutoAttach) {
+    const discovered = await discoverHealthyDaemon({
+      stateDir: attachStateDir,
+    });
+    if (discovered) {
+      const sessionId = parsed.sessionId ?? "default";
+      const baseUrl = discovered.record.url.replace(/\/+$/, "");
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(discovered.record.token
+          ? { Authorization: `Bearer ${discovered.record.token}` }
+          : {}),
+      };
+      const daemonEventBus = new EventBus();
+      const closeBridge = connectDaemonEventBridge(
+        discovered.record,
+        daemonEventBus,
+      );
+      let currentMode: ApprovalMode = parsed.mode ?? "manual";
+      let currentModelId = parsed.modelId ?? DEFAULT_MODEL;
+      try {
+        const modeRes = await fetch(
+          `${baseUrl}/api/mode?sessionId=${encodeURIComponent(sessionId)}`,
+          { headers },
+        );
+        if (modeRes.ok) {
+          const modeJson = (await modeRes.json()) as { mode?: ApprovalMode };
+          if (modeJson.mode) currentMode = modeJson.mode;
+        }
+        const modelRes = await fetch(
+          `${baseUrl}/api/model?sessionId=${encodeURIComponent(sessionId)}`,
+          { headers },
+        );
+        if (modelRes.ok) {
+          const modelJson = (await modelRes.json()) as { modelId?: string };
+          if (modelJson.modelId) currentModelId = modelJson.modelId;
+        }
+      } catch {
+        // Non-fatal initial state query
+      }
+      const remoteEngine = {
+        getApprovalMode: () => currentMode,
+        setApprovalMode: (nextMode: ApprovalMode, sid?: SessionId) => {
+          currentMode = nextMode;
+          void fetch(`${baseUrl}/api/mode`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ mode: nextMode, sessionId: sid ?? sessionId }),
+          }).catch(() => {});
+        },
+        getModelId: () => currentModelId,
+        setModel: (nextModelId: string, sid?: SessionId) => {
+          currentModelId = nextModelId;
+          void fetch(`${baseUrl}/api/model`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              modelId: nextModelId,
+              sessionId: sid ?? sessionId,
+            }),
+          }).catch(() => {});
+        },
+        runTurn: async (
+          sid: SessionId,
+          input: string,
+          opts?: {
+            workspaceDir?: string;
+            channel?: string;
+            abortSignal?: AbortSignal;
+          },
+        ) => {
+          const res = await fetch(
+            `${baseUrl}/api/sessions/${encodeURIComponent(sid)}/turns`,
+            {
+              method: "POST",
+              headers,
+              signal: opts?.abortSignal,
+              body: JSON.stringify({
+                input,
+                workspaceDir: opts?.workspaceDir ?? attachWorkspaceDir,
+                channel: opts?.channel ?? "tui",
+              }),
+            },
+          );
+          if (!res.ok) {
+            throw new Error(`Daemon turn failed with HTTP ${res.status}`);
+          }
+          const payload = (await res.json()) as Record<string, unknown>;
+          const resultObj =
+            payload.result && typeof payload.result === "object"
+              ? (payload.result as Record<string, unknown>)
+              : {};
+          return {
+            sessionId: sid,
+            turnId:
+              typeof resultObj.turnId === "string"
+                ? resultObj.turnId
+                : crypto.randomUUID(),
+            text: extractDispatchResultText(payload),
+            usage:
+              resultObj.usage && typeof resultObj.usage === "object"
+                ? resultObj.usage
+                : { inputTokens: 0, outputTokens: 0 },
+            steps: typeof resultObj.steps === "number" ? resultObj.steps : 1,
+          };
+        },
+      };
+      try {
+        await runInkTui(
+          {
+            engine: remoteEngine as unknown as AgentEngine,
+            eventBus: daemonEventBus,
+            sessionId,
+            workspaceDir: attachWorkspaceDir,
+            initialPrompt: parsed.prompt,
+            initialMode: currentMode,
+            initialModelId: currentModelId,
+            onModeChange: (nextMode) => {
+              remoteEngine.setApprovalMode(nextMode, sessionId);
+              return { ok: true, message: `Approval mode set to ${nextMode}.` };
+            },
+            onModelChange: (nextModelId) => {
+              remoteEngine.setModel(nextModelId, sessionId);
+              return {
+                ok: true,
+                modelId: nextModelId,
+                message: `Switched model to ${nextModelId}.`,
+              };
+            },
+            onPermissionResponse: async (
+              req: PendingApprovalRequest,
+              choice: ApprovalGrantChoice,
+            ) => {
+              await fetch(
+                `${baseUrl}/api/permissions/${encodeURIComponent(req.requestId)}`,
+                {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({
+                    decision: choice === "deny" ? "deny" : "allow",
+                    ...(choice === "allow_session"
+                      ? { scope: "allow_session", rulePattern: req.toolName }
+                      : {}),
+                  }),
+                },
+              ).catch(() => {});
+            },
+          },
+          {
+            stdin: stdin as NodeJS.ReadStream,
+            stdout: stdout as NodeJS.WriteStream,
+            stderr: stderr as NodeJS.WriteStream,
+          },
+        );
+        return 0;
+      } finally {
+        closeBridge();
+        daemonEventBus.clear();
+      }
     }
   }
 
@@ -1376,18 +3318,73 @@ export async function runCli(
       }
     }
 
-    if (parsed.command === "ask") {
-      const prompt = parsed.prompt?.trim();
-      if (!prompt) {
-        const msg = "harness ask requires a prompt";
-        if (parsed.json) {
-          stdout.write(`${JSON.stringify({ ok: false, error: msg })}\n`);
-        } else {
-          stderr.write(`Error: ${msg}\n`);
-        }
-        return 1;
+    if (parsed.command === "mcp-serve") {
+      const mcpServer = new McpServer({
+        name: "harness",
+        version: CLI_VERSION,
+        registry: runtime.registry,
+        permissionEngine: runtime.permissionEngine,
+        tokenVault: runtime.tokenVault,
+        workspaceDir: runtime.workspaceDir,
+        permissionCeiling: "allow",
+        // Fail closed for non-interactive MCP stdio/HTTP ask-gated tools
+        onPermissionAsk: () => false,
+      });
+
+      if (parsed.port !== undefined && !parsed.stdio) {
+        const handle = mcpServer.serveHttp({
+          hostname: parsed.host ?? DEFAULT_GATEWAY_HOST,
+          port: parsed.port,
+        });
+        stdout.write(
+          parsed.json
+            ? `${JSON.stringify({ ok: true, mode: "mcp-serve", url: handle.url, port: handle.port })}\n`
+            : `Harness MCP server listening on ${handle.url}\n`,
+        );
+        await new Promise<void>((resolveStop) => {
+          const stop = () => {
+            process.off("SIGINT", stop);
+            process.off("SIGTERM", stop);
+            resolveStop();
+          };
+          if (overrides.abortSignal?.aborted) {
+            resolveStop();
+            return;
+          }
+          overrides.abortSignal?.addEventListener("abort", stop, { once: true });
+          process.on("SIGINT", stop);
+          process.on("SIGTERM", stop);
+        });
+        handle.stop();
+        return 0;
       }
 
+      const stdioInput: ReadableStream<Uint8Array> =
+        stdin === process.stdin
+          ? Bun.stdin.stream()
+          : new ReadableStream<Uint8Array>({
+              start(controller) {
+                const emitter = stdin as unknown as NodeJS.EventEmitter;
+                emitter.on("data", (chunk: Buffer | string) => {
+                  controller.enqueue(
+                    typeof chunk === "string"
+                      ? Buffer.from(chunk, "utf8")
+                      : new Uint8Array(chunk),
+                  );
+                });
+                emitter.on("end", () => controller.close());
+                emitter.on("error", (err: unknown) => controller.error(err));
+              },
+            });
+      await mcpServer.serveStdio({
+        input: stdioInput,
+        output: stdout,
+      });
+      return 0;
+    }
+
+    if (parsed.command === "ask") {
+      const prompt = parsed.prompt?.trim() ?? "";
       const sessionId = parsed.sessionId ?? crypto.randomUUID();
       const events: HarnessEvent[] = [];
       const toolCalls: Array<{
@@ -1478,6 +3475,15 @@ export async function runCli(
 
     if (parsed.command === "rpc") {
       const sessionId = parsed.sessionId ?? "default";
+      const pendingRpcApprovals = new Map<
+        string,
+        {
+          sessionId: SessionId;
+          turnId: string;
+          toolName: string;
+          resolve: (res: { decision: PermissionDecision; reason?: string }) => void;
+        }
+      >();
       const server = new JsonRpcServer({
         engine: runtime.engine,
         eventBus: runtime.eventBus,
@@ -1495,8 +3501,78 @@ export async function runCli(
           runtime.onModeChange(nextMode, sessionId),
         onModelChange: (nextModelId) =>
           runtime.onModelChange(nextModelId, sessionId),
+        onPermissionResolve: ({
+          requestId,
+          decision,
+          reason,
+          scope,
+          rulePattern,
+        }) => {
+          const pending = pendingRpcApprovals.get(requestId);
+          if (!pending) {
+            return false;
+          }
+          pendingRpcApprovals.delete(requestId);
+          const normalizedScope =
+            scope === "allow_prefix"
+              ? "allow_tool_prefix"
+              : scope === "allow_workspace"
+                ? "allow_session"
+                : scope;
+          if (
+            normalizedScope &&
+            normalizedScope !== "allow_once" &&
+            (decision === "allow" ||
+              (decision === "deny" && normalizedScope === "always_deny")) &&
+            (normalizedScope === "allow_session" ||
+              normalizedScope === "always_deny" ||
+              normalizedScope === "allow_tool_prefix")
+          ) {
+            runtime.store.upsertPermissionGrant({
+              sessionId: scope === "allow_workspace" ? null : pending.sessionId,
+              toolPattern: rulePattern ?? pending.toolName,
+              scope: normalizedScope,
+              decision: normalizedScope === "always_deny" ? "deny" : decision,
+            });
+          }
+          pending.resolve({ decision, reason });
+          return true;
+        },
         input: stdin,
         output: stdout,
+      });
+      runtime.setInteractiveApprovalHandler((req) => {
+        if (req.abortSignal.aborted) {
+          return { decision: "deny", reason: "Aborted" };
+        }
+        const requestId = req.requestId ?? req.toolCallId ?? crypto.randomUUID();
+        if (!req.requestId) {
+          runtime.eventBus.emit({
+            type: "permission.requested",
+            sessionId: req.sessionId,
+            turnId: req.turnId,
+            requestId,
+            toolCallId: req.toolCallId,
+            toolName: req.toolName,
+            args: req.args,
+            reason: req.reason,
+            timestamp: Date.now(),
+          });
+        }
+        return new Promise((resolveApproval) => {
+          pendingRpcApprovals.set(requestId, {
+            sessionId: req.sessionId,
+            turnId: req.turnId,
+            toolName: req.toolName,
+            resolve: resolveApproval,
+          });
+          const onAbort = () => {
+            if (pendingRpcApprovals.delete(requestId)) {
+              resolveApproval({ decision: "deny", reason: "Aborted" });
+            }
+          };
+          req.abortSignal.addEventListener("abort", onAbort, { once: true });
+        });
       });
       server.start();
       await server.waitUntilClosed();
@@ -1509,6 +3585,7 @@ export async function runCli(
         engine: runtime.engine,
         eventBus: runtime.eventBus,
         laneScheduler: runtime.laneScheduler,
+        lazyLspManager: runtime.lspManager,
         workspaceDir: runtime.workspaceDir,
         input: stdin,
         output: stdout,
@@ -1541,13 +3618,20 @@ export async function runCli(
         rawDaemonToken && rawDaemonToken.trim().length > 0
           ? rawDaemonToken.trim()
           : undefined;
+      const uiCapToken = process.env.HARNESS_UI_CAP_TOKEN?.trim() || undefined;
+      const bindHost = parsed.host ?? DEFAULT_GATEWAY_HOST;
+      const bindPort =
+        parsed.port !== undefined
+          ? parsed.port
+          : await resolveDaemonBindPort(DEFAULT_GATEWAY_PORT, bindHost);
       const gateway = createGatewayRuntime(runtime, {
-        hostname: parsed.host ?? DEFAULT_GATEWAY_HOST,
-        port: parsed.port ?? DEFAULT_GATEWAY_PORT,
+        hostname: bindHost,
+        port: bindPort,
         daemonToken,
+        uiCapabilityToken: uiCapToken,
       });
       runtime.setInteractiveApprovalHandler(async (req) => {
-        const requestId = req.toolCallId || crypto.randomUUID();
+        const requestId = req.requestId ?? req.toolCallId ?? crypto.randomUUID();
         const onAbort = () => {
           gateway.resolvePermission(requestId, "deny");
         };
@@ -1560,25 +3644,42 @@ export async function runCli(
             requestId,
             sessionId: req.sessionId,
             turnId: req.turnId,
+            toolCallId: req.toolCallId,
             toolName: req.toolName,
             args: req.args,
             reason: req.reason,
+            skipEventBusEmit: Boolean(req.requestId),
           });
           return { decision };
         } finally {
           req.abortSignal.removeEventListener("abort", onAbort);
         }
       });
-      registerEnvMessagingAdapters(gateway);
+      const stopMessagingAdapters = registerEnvMessagingAdapters(gateway);
       if (parsed.command === "web") {
         mountWebUi(gateway, {
           defaultSessionId: parsed.sessionId ?? "web-default",
         });
       }
       const info = await gateway.start();
+      const discoveryPath = writeDaemonDiscovery(
+        {
+          pid: process.pid,
+          host: bindHost,
+          port: info.port,
+          url: info.url,
+          wsUrl: `${info.url.replace(/^http/i, "ws")}/ws`,
+          token: daemonToken,
+          uiCapToken,
+          workspaceDir: runtime.workspaceDir,
+          startedAt: Date.now(),
+          version: CLI_VERSION,
+        },
+        { stateDir: runtime.stateDir },
+      );
       stdout.write(
         parsed.json
-          ? `${JSON.stringify({ ok: true, mode: parsed.command, ...info })}\n`
+          ? `${JSON.stringify({ ok: true, mode: parsed.command, discoveryPath, ...info })}\n`
           : `Harness ${parsed.command} listening on ${info.url}\n`,
       );
 
@@ -1596,7 +3697,12 @@ export async function runCli(
         process.on("SIGINT", stop);
         process.on("SIGTERM", stop);
       });
-      await gateway.stop();
+      stopMessagingAdapters();
+      await gateway.gracefulShutdown();
+      removeDaemonDiscovery({
+        filePath: discoveryPath,
+        expectedPid: process.pid,
+      });
       return 0;
     }
 

@@ -18,10 +18,12 @@ SANDBOX_NET_CIDR="${SANDBOX_NET_CIDR:-10.200.0.2/30}"
 HOST_VETH_CIDR="${HOST_VETH_CIDR:-10.200.0.1/30}"
 SANDBOX_CGROUP="${SANDBOX_CGROUP:-/sys/fs/cgroup/harness-sandbox.slice}"
 EBPF_EGRESS_OBJ="${EBPF_EGRESS_OBJ:-}"
+CONTAINER_NAME="${CONTAINER_NAME:-}"
+CONTAINER_PID="${CONTAINER_PID:-}"
 
 usage() {
   cat <<'EOF'
-Usage: netns-ebpf.sh <setup|teardown|exec> [options] [-- command...]
+Usage: netns-ebpf.sh <setup|teardown|exec|container-guard> [options] [-- command...]
 
 Options:
   --ns <name>           Network namespace name (default: harness-sbx)
@@ -29,6 +31,8 @@ Options:
   --proxy-port <port>   Host EgressProxy TCP port (default: 18790)
   --cgroup <path>       cgroup v2 path for egress restriction (default: /sys/fs/cgroup/harness-sandbox.slice)
   --ebpf-obj <path>     Optional compiled eBPF cgroup_skb/egress ELF object for bpftool
+  --container <name>    Docker/gVisor container name for container-guard mode
+  --pid <pid>           Target container PID for container-guard mode
   -h, --help            Show this help message
 EOF
 }
@@ -61,6 +65,14 @@ while [[ $# -gt 0 ]]; do
       EBPF_EGRESS_OBJ="$2"
       shift 2
       ;;
+    --container)
+      CONTAINER_NAME="$2"
+      shift 2
+      ;;
+    --pid)
+      CONTAINER_PID="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -90,8 +102,12 @@ validate_inputs() {
     echo "Error: invalid --proxy-port '${EGRESS_PROXY_PORT}'" >&2
     exit 2
   fi
-  if [[ -z "${SANDBOX_NETNS}" || -z "${EGRESS_PROXY_HOST}" ]]; then
-    echo "Error: --ns and --proxy-host must be non-empty" >&2
+  if ! [[ "${SANDBOX_NETNS}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "Error: invalid --ns '${SANDBOX_NETNS}'" >&2
+    exit 2
+  fi
+  if ! [[ "${EGRESS_PROXY_HOST}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    echo "Error: invalid --proxy-host '${EGRESS_PROXY_HOST}'" >&2
     exit 2
   fi
 }
@@ -118,10 +134,11 @@ table inet harness_egress {
     # Permit outbound TCP strictly to the host EgressProxy address:port
     ip daddr ${EGRESS_PROXY_HOST}/32 tcp dport ${EGRESS_PROXY_PORT} ct state new accept
 
-    # Block all other RFC1918 / IPv6 ULA / unspecified ranges
+    # Block all other RFC1918 / CGNAT / IPv6 ULA / unspecified ranges
     ip daddr 10.0.0.0/8 counter drop
     ip daddr 172.16.0.0/12 counter drop
     ip daddr 192.168.0.0/16 counter drop
+    ip daddr 100.64.0.0/10 counter drop
     ip daddr 0.0.0.0/8 counter drop
     ip6 daddr fc00::/7 counter drop
 
@@ -159,6 +176,7 @@ configure_iptables_fallback() {
   ip netns exec "${SANDBOX_NETNS}" iptables -A OUTPUT -d 10.0.0.0/8 -j DROP
   ip netns exec "${SANDBOX_NETNS}" iptables -A OUTPUT -d 172.16.0.0/12 -j DROP
   ip netns exec "${SANDBOX_NETNS}" iptables -A OUTPUT -d 192.168.0.0/16 -j DROP
+  ip netns exec "${SANDBOX_NETNS}" iptables -A OUTPUT -d 100.64.0.0/10 -j DROP
   ip netns exec "${SANDBOX_NETNS}" iptables -A OUTPUT -d 0.0.0.0/8 -j DROP
 
   if command -v ip6tables >/dev/null 2>&1; then
@@ -231,6 +249,7 @@ table inet harness_cgroup_guard {
     socket cgroupv2 level 1 "${cgroup_rel}" ip daddr 10.0.0.0/8 counter drop
     socket cgroupv2 level 1 "${cgroup_rel}" ip daddr 172.16.0.0/12 counter drop
     socket cgroupv2 level 1 "${cgroup_rel}" ip daddr 192.168.0.0/16 counter drop
+    socket cgroupv2 level 1 "${cgroup_rel}" ip daddr 100.64.0.0/10 counter drop
   }
 }
 EOF
@@ -303,6 +322,105 @@ do_exec() {
   exec ip netns exec "${SANDBOX_NETNS}" "${EXEC_CMD[@]}"
 }
 
+configure_docker_user_guard() {
+  # Enforce host-level DOCKER-USER chain & nftables guard blocking GCE metadata & RFC1918
+  # from all sandbox bridge traffic (including gVisor netstack containers).
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -N DOCKER-USER 2>/dev/null || true
+    iptables -F DOCKER-USER
+    iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    iptables -A DOCKER-USER -d 169.254.169.254/32 -j DROP
+    iptables -A DOCKER-USER -d 169.254.0.0/16 -j DROP
+    iptables -A DOCKER-USER -d 10.0.0.0/8 -j DROP
+    iptables -A DOCKER-USER -d 172.16.0.0/12 -j DROP
+    iptables -A DOCKER-USER -d 192.168.0.0/16 -j DROP
+    iptables -A DOCKER-USER -d 100.64.0.0/10 -j DROP
+    iptables -A DOCKER-USER -j RETURN
+  fi
+
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -N DOCKER-USER 2>/dev/null || true
+    ip6tables -F DOCKER-USER
+    ip6tables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    ip6tables -A DOCKER-USER -d fe80::/10 -j DROP
+    ip6tables -A DOCKER-USER -d fc00::/7 -j DROP
+    ip6tables -A DOCKER-USER -j RETURN
+  fi
+
+  # Also block container-bridge traffic hitting host INPUT (metadata/loopback/local sockets)
+  if command -v nft >/dev/null 2>&1; then
+    nft -f - <<'EOF'
+table inet harness_docker_guard
+delete table inet harness_docker_guard
+table inet harness_docker_guard {
+  chain input {
+    type filter hook input priority -15; policy accept;
+    iifname "docker*" ip daddr 169.254.169.254/32 counter drop
+    iifname "docker*" ip daddr 169.254.0.0/16 counter drop
+    iifname "docker*" ip daddr 127.0.0.0/8 counter drop
+    iifname "br-*" ip daddr 169.254.169.254/32 counter drop
+    iifname "br-*" ip daddr 169.254.0.0/16 counter drop
+    iifname "br-*" ip daddr 127.0.0.0/8 counter drop
+  }
+}
+EOF
+  fi
+}
+
+do_container_guard() {
+  require_root
+  validate_inputs
+
+  local target_pid="${CONTAINER_PID}"
+  if [[ -z "${target_pid}" && -n "${CONTAINER_NAME}" ]]; then
+    if ! command -v docker >/dev/null 2>&1; then
+      echo "Error: docker CLI required when --container is specified" >&2
+      exit 1
+    fi
+    target_pid="$(docker inspect -f '{{.State.Pid}}' "${CONTAINER_NAME}")"
+  fi
+
+  if [[ -z "${target_pid}" || ! "${target_pid}" =~ ^[0-9]+$ || "${target_pid}" -le 1 ]]; then
+    echo "Error: valid running --container or --pid required for container-guard (got '${target_pid}')" >&2
+    exit 1
+  fi
+
+  configure_docker_user_guard
+
+  # Apply egress metadata + RFC1918 drops directly inside the container's network namespace
+  # while preserving established/related traffic for incoming envd RPCs and loopback.
+  if command -v nsenter >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1; then
+    nsenter -t "${target_pid}" -n -- sh -c '
+      set -eu
+      iptables -F OUTPUT 2>/dev/null || true
+      iptables -A OUTPUT -o lo -j ACCEPT
+      iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      iptables -A OUTPUT -d 169.254.169.254/32 -j DROP
+      iptables -A OUTPUT -d 169.254.0.0/16 -j DROP
+      iptables -A OUTPUT -d 10.0.0.0/8 -j DROP
+      iptables -A OUTPUT -d 172.16.0.0/12 -j DROP
+      iptables -A OUTPUT -d 192.168.0.0/16 -j DROP
+      iptables -A OUTPUT -d 100.64.0.0/10 -j DROP
+      iptables -A OUTPUT -d 0.0.0.0/8 -j DROP
+    '
+    if command -v ip6tables >/dev/null 2>&1; then
+      nsenter -t "${target_pid}" -n -- sh -c '
+        set -eu
+        ip6tables -F OUTPUT 2>/dev/null || true
+        ip6tables -A OUTPUT -o lo -j ACCEPT
+        ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        ip6tables -A OUTPUT -d fe80::/10 -j DROP
+        ip6tables -A OUTPUT -d fc00::/7 -j DROP
+      ' || true
+    fi
+  elif ! command -v iptables >/dev/null 2>&1 && ! command -v nft >/dev/null 2>&1; then
+    echo "Error: neither iptables nor nft available for container-guard" >&2
+    exit 1
+  fi
+
+  echo "Zero-trust container-guard active for pid=${target_pid} (169.254.169.254 & RFC1918 blocked)."
+}
+
 case "${ACTION}" in
   setup)
     do_setup
@@ -312,6 +430,9 @@ case "${ACTION}" in
     ;;
   exec)
     do_exec
+    ;;
+  container-guard)
+    do_container_guard
     ;;
   *)
     echo "Unknown action: ${ACTION}" >&2

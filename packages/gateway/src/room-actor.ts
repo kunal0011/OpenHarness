@@ -1,13 +1,116 @@
 import * as Y from "yjs";
 import type { DiffHunk } from "@harness/core";
+import type { StorageAdapter } from "@harness/storage";
 import {
   ForbiddenError,
   evaluateEffectivePermissions,
   type ActorIdentity,
 } from "./auth-middleware";
 
+export const ROOM_SNAPSHOT_ARTIFACT_PATH = "__room_state__/snapshot.json";
+
+export type RoomStateStoreLike = Pick<
+  StorageAdapter,
+  "upsertSharedArtifact" | "getSharedArtifact"
+>;
+
 export const DEFAULT_AWARENESS_TTL_MS = 15_000;
 export const DEFAULT_LEASE_TTL_MS = 30_000;
+export const MAX_YJS_UPDATE_BYTES = 1024 * 1024;
+
+function applyUnifiedHunksToText(
+  before: string,
+  hunks: readonly DiffHunk[],
+  unifiedDiff?: string,
+): string {
+  const effectiveHunks: DiffHunk[] =
+    hunks.length > 0 ? [...hunks] : parseUnifiedDiffToHunks(unifiedDiff ?? "");
+  if (effectiveHunks.length === 0) {
+    return before;
+  }
+  const NO_NEWLINE_MARKER = "\\ No newline at end of file";
+  const beforeLines: string[] = [];
+  let start = 0;
+  for (let i = 0; i < before.length; i += 1) {
+    if (before[i] === "\n") {
+      beforeLines.push(before.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < before.length) {
+    beforeLines.push(before.slice(start));
+  }
+  const sortedHunks = [...effectiveHunks].sort((a, b) =>
+    a.oldStart !== b.oldStart
+      ? a.oldStart - b.oldStart
+      : a.oldLines - b.oldLines,
+  );
+  const output: string[] = [];
+  let cursor = 0;
+  for (const hunk of sortedHunks) {
+    if (hunk.status === "rejected") continue;
+    const rawStartIdx =
+      hunk.oldLines === 0 ? hunk.oldStart : Math.max(0, hunk.oldStart - 1);
+    const startIdx = Math.max(cursor, Math.min(beforeLines.length, rawStartIdx));
+    const endIdx = Math.max(
+      startIdx,
+      Math.min(beforeLines.length, startIdx + hunk.oldLines),
+    );
+    for (let k = cursor; k < startIdx; k += 1) {
+      output.push(beforeLines[k]!);
+    }
+    for (let i = 0; i < hunk.lines.length; i += 1) {
+      const line = hunk.lines[i]!;
+      if (line === NO_NEWLINE_MARKER || line.startsWith("-")) continue;
+      if (line.startsWith("+") || line.startsWith(" ")) {
+        const hasNewline = hunk.lines[i + 1] !== NO_NEWLINE_MARKER;
+        const text = line.slice(1);
+        output.push(hasNewline ? `${text}\n` : text);
+      }
+    }
+    cursor = endIdx;
+  }
+  for (let k = cursor; k < beforeLines.length; k += 1) {
+    output.push(beforeLines[k]!);
+  }
+  return output.join("");
+}
+
+function parseUnifiedDiffToHunks(unifiedDiff: string): DiffHunk[] {
+  if (!unifiedDiff.trim()) return [];
+  const lines = unifiedDiff.split(/\r?\n/);
+  const hunks: DiffHunk[] = [];
+  let current: DiffHunk | null = null;
+  let hunkIdx = 0;
+  for (const line of lines) {
+    const m = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+    if (m) {
+      if (current) hunks.push(current);
+      current = {
+        id: `hunk-${hunkIdx++}`,
+        oldStart: Number.parseInt(m[1]!, 10),
+        oldLines: m[2] !== undefined ? Number.parseInt(m[2], 10) : 1,
+        newStart: Number.parseInt(m[3]!, 10),
+        newLines: m[4] !== undefined ? Number.parseInt(m[4], 10) : 1,
+        header: line,
+        lines: [],
+        status: "pending",
+      };
+      continue;
+    }
+    if (
+      current &&
+      (line.startsWith("+") ||
+        line.startsWith("-") ||
+        line.startsWith(" ") ||
+        line === "\\ No newline at end of file")
+    ) {
+      current.lines.push(line);
+    }
+  }
+  if (current) hunks.push(current);
+  return hunks;
+}
 
 /** Error thrown when a write or fencing-token check presents a missing, expired, or stale `leaseEpoch`. */
 export class StaleLeaseEpochError extends Error {
@@ -86,11 +189,12 @@ export interface StagedPatchInput {
   headRevision: number;
   unifiedDiff: string;
   hunks: DiffHunk[];
+  baseContent?: string;
 }
 
 /** Result returned by {@link RoomActor.submitStagedPatch}. */
 export type StagedPatchResult =
-  | { status: "applied"; newRevision: number }
+  | { status: "applied"; newRevision: number; content?: string }
   | { status: "conflict_preview"; previewId: string };
 
 /** Stored diff preview awaiting conflict resolution. */
@@ -111,6 +215,7 @@ export interface ConflictPreviewResolutionResult {
   resolution: "accept" | "discard";
   applied: boolean;
   newRevision?: number;
+  content?: string;
 }
 
 /** Input payload for enqueueing a tool approval in the room HITL queue. */
@@ -119,6 +224,7 @@ export interface EnqueueApprovalInput {
   toolName: string;
   args: Record<string, unknown>;
   requestedByActorId: string;
+  actor?: ActorIdentity;
 }
 
 /** Approval record tracked in a room's shared HITL queue. */
@@ -139,6 +245,8 @@ export interface RoomApprovalRecord {
 export interface RoomActorOptions {
   awarenessTtlMs?: number;
   defaultLeaseTtlMs?: number;
+  /** Optional StorageAdapter / SqliteStore for persisting Yjs snapshots & approvals across scale-to-zero. */
+  stateStore?: RoomStateStoreLike;
 }
 
 function assertWritePermission(actor: ActorIdentity, action: string): void {
@@ -176,10 +284,12 @@ export class RoomActor {
 
   private readonly awarenessTtlMs: number;
   private readonly defaultLeaseTtlMs: number;
+  private readonly stateStore?: RoomStateStoreLike;
   private readonly awareness = new Map<string, AwarenessEntry>();
   private readonly leasesByResource = new Map<string, LeaseRecord>();
   private readonly leasesById = new Map<string, LeaseRecord>();
   private readonly fileRevisions = new Map<string, number>();
+  private readonly fileContents = new Map<string, string>();
   private readonly pendingDiffPreviews = new Map<string, PendingDiffPreview>();
   private readonly approvals = new Map<string, RoomApprovalRecord>();
   private epochCounter = 0;
@@ -189,14 +299,140 @@ export class RoomActor {
     this.doc = new Y.Doc();
     this.awarenessTtlMs = options.awarenessTtlMs ?? DEFAULT_AWARENESS_TTL_MS;
     this.defaultLeaseTtlMs = options.defaultLeaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    this.stateStore = options.stateStore;
   }
 
-  /** Applies an encoded Yjs CRDT update after verifying write permission. */
+  /**
+   * Persists the room's authoritative `Y.Doc` snapshot, file revisions, pending
+   * diff previews, and shared HITL approval roster to `stateStore`.
+   */
+  async persistState(): Promise<boolean> {
+    if (!this.stateStore) {
+      return false;
+    }
+    const now = Date.now();
+    const activeLeases = Array.from(this.leasesById.values())
+      .filter((l) => l.expiresAt > now)
+      .map((l) => ({ ...l }));
+    const payload = {
+      version: 1,
+      yjsSnapshotBase64: Buffer.from(this.getYjsStateSnapshot()).toString("base64"),
+      fileRevisions: Object.fromEntries(this.fileRevisions.entries()),
+      fileContents: Object.fromEntries(this.fileContents.entries()),
+      approvals: Array.from(this.approvals.values()),
+      pendingDiffPreviews: Array.from(this.pendingDiffPreviews.values()),
+      leases: activeLeases,
+      epochCounter: this.epochCounter,
+      persistedAt: now,
+    };
+    await this.stateStore.upsertSharedArtifact({
+      spaceId: this.spaceId,
+      path: ROOM_SNAPSHOT_ARTIFACT_PATH,
+      content: JSON.stringify(payload),
+      aclTag: "system",
+      updatedByActorId: "room-actor",
+      onBehalfOfUserId: "system",
+    });
+    return true;
+  }
+
+  /**
+   * Hydrates the room's `Y.Doc` snapshot, file revisions, pending diff previews,
+   * and HITL approval roster from `stateStore` (e.g. after Cloud Run scale-to-zero).
+   */
+  async hydrateState(): Promise<boolean> {
+    if (!this.stateStore) {
+      return false;
+    }
+    const artifact = await this.stateStore.getSharedArtifact(
+      this.spaceId,
+      ROOM_SNAPSHOT_ARTIFACT_PATH,
+      ["system"],
+    );
+    if (!artifact?.content) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(artifact.content) as {
+        yjsSnapshotBase64?: string;
+        fileRevisions?: Record<string, number>;
+        fileContents?: Record<string, string>;
+        approvals?: RoomApprovalRecord[];
+        pendingDiffPreviews?: PendingDiffPreview[];
+        leases?: LeaseRecord[];
+        epochCounter?: number;
+      };
+      if (typeof parsed.yjsSnapshotBase64 === "string" && parsed.yjsSnapshotBase64.length > 0) {
+        const snapshot = new Uint8Array(
+          Buffer.from(parsed.yjsSnapshotBase64, "base64"),
+        );
+        if (snapshot.byteLength > 0) {
+          this.loadYjsSnapshot(snapshot);
+        }
+      }
+      if (parsed.fileRevisions && typeof parsed.fileRevisions === "object") {
+        for (const [path, rev] of Object.entries(parsed.fileRevisions)) {
+          if (typeof rev === "number") {
+            this.fileRevisions.set(path, rev);
+          }
+        }
+      }
+      if (parsed.fileContents && typeof parsed.fileContents === "object") {
+        for (const [path, content] of Object.entries(parsed.fileContents)) {
+          if (typeof content === "string") {
+            this.fileContents.set(path, content);
+          }
+        }
+      }
+      if (Array.isArray(parsed.approvals)) {
+        for (const approval of parsed.approvals) {
+          if (approval?.approvalId) {
+            this.approvals.set(approval.approvalId, { ...approval });
+          }
+        }
+      }
+      if (Array.isArray(parsed.pendingDiffPreviews)) {
+        for (const preview of parsed.pendingDiffPreviews) {
+          if (preview?.previewId) {
+            this.pendingDiffPreviews.set(preview.previewId, { ...preview });
+          }
+        }
+      }
+      if (Array.isArray(parsed.leases)) {
+        const now = Date.now();
+        for (const lease of parsed.leases) {
+          if (
+            lease?.leaseId &&
+            lease?.resourceKey &&
+            typeof lease.expiresAt === "number" &&
+            lease.expiresAt > now
+          ) {
+            const copy = { ...lease };
+            this.leasesById.set(copy.leaseId, copy);
+            this.leasesByResource.set(copy.resourceKey, copy);
+          }
+        }
+      }
+      if (typeof parsed.epochCounter === "number" && parsed.epochCounter > this.epochCounter) {
+        this.epochCounter = parsed.epochCounter;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Applies an encoded Yjs CRDT update after verifying write permission and size bounds. */
   applyYjsUpdate(
     actor: ActorIdentity,
     update: Uint8Array,
   ): { applied: true; stateVector: Uint8Array } {
     assertWritePermission(actor, "apply Yjs update");
+    if (update.byteLength > MAX_YJS_UPDATE_BYTES) {
+      throw new Error(
+        `Yjs update exceeds maximum allowed size (${update.byteLength} > ${MAX_YJS_UPDATE_BYTES} bytes)`,
+      );
+    }
     Y.applyUpdate(this.doc, update);
     return {
       applied: true,
@@ -395,12 +631,23 @@ export class RoomActor {
     return { ...active };
   }
 
+  getFileContent(path: string): string | undefined {
+    return this.fileContents.get(path);
+  }
+
+  getFileRevision(path: string): number {
+    return this.fileRevisions.get(path) ?? 0;
+  }
+
   /**
    * Gates a shadow-worktree patch against the room's revision state.
-   * Clean fast-forward patches apply immediately; stale-base patches enter `conflict_preview`.
+   * Clean fast-forward patches apply unified-diff hunks immediately; stale-base patches enter `conflict_preview`.
    */
   submitStagedPatch(input: StagedPatchInput): StagedPatchResult {
     assertWritePermission(input.actor, `submit staged patch for '${input.path}'`);
+    if (input.baseContent !== undefined && !this.fileContents.has(input.path)) {
+      this.fileContents.set(input.path, input.baseContent);
+    }
     const tracked = this.fileRevisions.get(input.path);
     const effectiveHead =
       tracked !== undefined
@@ -408,9 +655,17 @@ export class RoomActor {
         : input.headRevision;
 
     if (effectiveHead === input.baseRevision) {
+      const before = this.fileContents.get(input.path) ?? input.baseContent ?? "";
+      const nextContent = applyUnifiedHunksToText(
+        before,
+        input.hunks,
+        input.unifiedDiff,
+      );
+      this.fileContents.set(input.path, nextContent);
+      this.doc.getMap<string>("files").set(input.path, nextContent);
       const newRevision = effectiveHead + 1;
       this.fileRevisions.set(input.path, newRevision);
-      return { status: "applied", newRevision };
+      return { status: "applied", newRevision, content: nextContent };
     }
 
     const previewId = crypto.randomUUID();
@@ -444,11 +699,19 @@ export class RoomActor {
       return { previewId, resolution, applied: false };
     }
 
+    const before = this.fileContents.get(preview.path) ?? "";
+    const nextContent = applyUnifiedHunksToText(
+      before,
+      preview.hunks,
+      preview.unifiedDiff,
+    );
+    this.fileContents.set(preview.path, nextContent);
+    this.doc.getMap<string>("files").set(preview.path, nextContent);
     const currentRev =
       this.fileRevisions.get(preview.path) ?? preview.headRevision;
     const newRevision = currentRev + 1;
     this.fileRevisions.set(preview.path, newRevision);
-    return { previewId, resolution, applied: true, newRevision };
+    return { previewId, resolution, applied: true, newRevision, content: nextContent };
   }
 
   listPendingDiffPreviews(): PendingDiffPreview[] {
@@ -458,8 +721,16 @@ export class RoomActor {
     }));
   }
 
+  /** Asserts that `actor` holds effective room write permission (`403` otherwise). */
+  assertWritePermission(actor: ActorIdentity, action = "modify room state"): void {
+    assertWritePermission(actor, action);
+  }
+
   /** Enqueues a pending HITL approval request into the room queue and returns its `approvalId`. */
   enqueueApproval(input: EnqueueApprovalInput): string {
+    if (input.actor) {
+      assertWritePermission(input.actor, "enqueue approval");
+    }
     const approvalId = crypto.randomUUID();
     this.approvals.set(approvalId, {
       approvalId,
@@ -507,6 +778,7 @@ export class RoomActor {
 /** Registry managing active {@link RoomActor} instances keyed by `spaceId`. */
 export class RoomManager {
   private readonly rooms = new Map<string, RoomActor>();
+  private readonly inFlightHydrations = new Map<string, Promise<RoomActor>>();
   private readonly defaultOptions: RoomActorOptions;
 
   constructor(options: RoomActorOptions = {}) {
@@ -520,6 +792,35 @@ export class RoomManager {
       this.rooms.set(spaceId, room);
     }
     return room;
+  }
+
+  /** Gets or creates a room and hydrates persisted Yjs/approval state from `stateStore` on wake. */
+  async getOrCreateRoomAsync(spaceId: string): Promise<RoomActor> {
+    const existing = this.rooms.get(spaceId);
+    if (existing) {
+      return existing;
+    }
+    const inFlight = this.inFlightHydrations.get(spaceId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const hydrationPromise = (async () => {
+      const room = new RoomActor(spaceId, this.defaultOptions);
+      await room.hydrateState();
+      const raced = this.rooms.get(spaceId);
+      if (raced) {
+        room.doc.destroy();
+        return raced;
+      }
+      this.rooms.set(spaceId, room);
+      return room;
+    })().finally(() => {
+      if (this.inFlightHydrations.get(spaceId) === hydrationPromise) {
+        this.inFlightHydrations.delete(spaceId);
+      }
+    });
+    this.inFlightHydrations.set(spaceId, hydrationPromise);
+    return hydrationPromise;
   }
 
   getRoom(spaceId: string): RoomActor | undefined {

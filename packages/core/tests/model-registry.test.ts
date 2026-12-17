@@ -9,6 +9,8 @@ import {
   SpendCapExceededError,
   UnknownModelError,
   discoverOllamaModels,
+  queryOllamaModelInfo,
+  clearOllamaShowCache,
   ensureLoopbackNoProxy,
   isLoopbackUrl,
   createLoopbackDirectFetch,
@@ -18,25 +20,26 @@ import {
 } from "../src/index";
 
 describe("BUILTIN_MODELS", () => {
-  test("covers all 5 providers and expected flagship models", () => {
+  test("covers curated Claude, OpenAI, Gemini (incl. gemini-3.5-flash-lite), and Inkling models", () => {
     const ids = new Set(BUILTIN_MODELS.map((m) => m.id));
-    expect(ids.has("anthropic/claude-sonnet-4-5")).toBe(true);
+    expect(ids.has("anthropic/claude-opus-5-5")).toBe(true);
+    expect(ids.has("anthropic/claude-sonnet-5-5")).toBe(true);
     expect(ids.has("anthropic/claude-sonnet-4-6")).toBe(true);
-    expect(ids.has("anthropic/claude-opus-4-6")).toBe(true);
     expect(ids.has("anthropic/claude-haiku-4-5")).toBe(true);
-    expect(ids.has("openai/gpt-4o")).toBe(true);
-    expect(ids.has("openai/o3")).toBe(true);
     expect(ids.has("openai/gpt-5")).toBe(true);
+    expect(ids.has("openai/gpt-5-mini")).toBe(true);
+    expect(ids.has("openai/o3")).toBe(true);
+    expect(ids.has("openai/o4-mini")).toBe(true);
+    expect(ids.has("openai/gpt-4o")).toBe(true);
+    expect(ids.has("google/gemini-3.5-flash-lite")).toBe(true);
+    expect(ids.has("google/gemini-3.5-flash")).toBe(true);
     expect(ids.has("google/gemini-2.5-pro")).toBe(true);
-    expect(ids.has("google/gemini-2.5-flash")).toBe(true);
-    expect(ids.has("bedrock/claude-sonnet-4-6")).toBe(true);
-    expect(ids.has("bedrock/claude-opus-4-6")).toBe(true);
+    expect(ids.has("ollama/inkling-2-mini:UD-Q3_K_XL")).toBe(true);
 
     const providers = new Set<ProviderId>(BUILTIN_MODELS.map((m) => m.provider));
     expect(providers.has("anthropic")).toBe(true);
     expect(providers.has("openai")).toBe(true);
     expect(providers.has("google")).toBe(true);
-    expect(providers.has("bedrock")).toBe(true);
     expect(providers.has("openai-compatible")).toBe(true);
   });
 });
@@ -46,8 +49,8 @@ describe("ModelRegistry", () => {
     const registry = new ModelRegistry({
       defaultModel: "anthropic/claude-haiku-4-5",
       roleOverrides: {
-        explore: "google/gemini-2.5-flash",
-        architect: "anthropic/claude-opus-4-6",
+        explore: "google/gemini-3.5-flash-lite",
+        architect: "anthropic/claude-opus-5-5",
       },
     });
 
@@ -84,7 +87,7 @@ describe("ModelRegistry", () => {
         role: "explore",
         settingsModel: "anthropic/claude-sonnet-4-6",
       }),
-    ).toBe("google/gemini-2.5-flash");
+    ).toBe("google/gemini-3.5-flash-lite");
 
     expect(
       registry.resolveModelId({
@@ -231,13 +234,13 @@ describe("ModelRegistry", () => {
     expect(openai.capabilities.provider).toBe("openai");
     expect((openai.model as { modelId: string }).modelId).toBe("gpt-4o");
 
-    const google = registry.resolve("google/gemini-2.5-flash");
+    const google = registry.resolve("google/gemini-3.5-flash-lite");
     expect(google.capabilities.provider).toBe("google");
     expect((google.model as { modelId: string }).modelId).toBe(
-      "gemini-2.5-flash",
+      "gemini-3.5-flash-lite",
     );
 
-    const bedrock = registry.resolve("bedrock/claude-sonnet-4-6");
+    const bedrock = registry.resolve("bedrock/anthropic.claude-sonnet-4-6-v1");
     expect(bedrock.capabilities.provider).toBe("bedrock");
     expect((bedrock.model as { modelId: string }).modelId).toBe(
       "anthropic.claude-sonnet-4-6-v1",
@@ -422,5 +425,113 @@ describe("CostTracker", () => {
 
     expect((calls[0]?.init as Record<string, unknown>)?.proxy).toBe("");
     expect((calls[1]?.init as Record<string, unknown> | undefined)?.proxy).toBeUndefined();
+  });
+
+  test("createLoopbackDirectFetch streams loopback HTTP via node:http without Bun 6m fetch timeout", async () => {
+    const { createServer } = await import("node:http");
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk.toString();
+      });
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.write(`echo:${body}`);
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    try {
+      const directFetch = createLoopbackDirectFetch(fetch);
+      const res = await directFetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ok: true }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe('echo:{"ok":true}');
+
+      const ac = new AbortController();
+      ac.abort(new Error("cancelled"));
+      await expect(
+        directFetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+          signal: ac.signal,
+        }),
+      ).rejects.toThrow("cancelled");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("discoverOllamaModels probes /api/show concurrently and expires ollamaShowCache via TTL", async () => {
+    clearOllamaShowCache();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let showCalls = 0;
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/api/tags")) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: "m1:7b" },
+              { name: "m2:7b" },
+              { name: "m3:7b" },
+              { name: "m4:7b" },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/show")) {
+        showCalls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight -= 1;
+        return new Response(
+          JSON.stringify({
+            model_info: { "qwen.context_length": 32_768 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const models = await discoverOllamaModels({
+      baseUrl: "http://127.0.0.1:11434/v1",
+      fetchFn: mockFetch,
+      concurrency: 4,
+      cacheTtlMs: 25,
+    });
+    expect(models.map((m) => m.id)).toEqual([
+      "ollama/m1:7b",
+      "ollama/m2:7b",
+      "ollama/m3:7b",
+      "ollama/m4:7b",
+    ]);
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(showCalls).toBe(4);
+
+    // Immediate query hits cache
+    await queryOllamaModelInfo("m1:7b", {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      fetchFn: mockFetch,
+      cacheTtlMs: 25,
+    });
+    expect(showCalls).toBe(4);
+
+    // Wait past TTL -> cache expires and re-fetches
+    await new Promise((r) => setTimeout(r, 35));
+    await queryOllamaModelInfo("m1:7b", {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      fetchFn: mockFetch,
+      cacheTtlMs: 25,
+    });
+    expect(showCalls).toBe(5);
+    clearOllamaShowCache();
   });
 });

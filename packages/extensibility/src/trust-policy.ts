@@ -1,5 +1,21 @@
-import { createHash, timingSafeEqual } from "node:crypto";
-import { resolve } from "node:path";
+import {
+  X509Certificate,
+  createHash,
+  createPublicKey,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { MarketplaceSource, OrgMarketplacePolicy } from "./schemas";
 
 /** Reserved official marketplace names protected against impersonation. */
@@ -565,5 +581,483 @@ export function assertNotSubprocessMutation(
 ): void {
   if (env.HARNESS_TOOL_SUBPROCESS === "1") {
     throw new SubprocessMutationBlockedError();
+  }
+}
+
+export type WorkspaceTrustCapability = "mcp" | "plugins";
+
+export interface TrustedWorkspaceRecord {
+  path: string;
+  trustedAt: string;
+  trustMcp: boolean;
+  trustPlugins: boolean;
+  grantedBy?: string;
+}
+
+export interface TrustedWorkspacesFile {
+  version: 1;
+  workspaces: Record<string, TrustedWorkspaceRecord>;
+}
+
+export interface WorkspaceTrustStoreOptions {
+  filePath?: string;
+  stateDir?: string;
+  homeDir?: string;
+}
+
+export const DEFAULT_TRUSTED_WORKSPACES_FILENAME = "trusted-workspaces.json";
+
+export function normalizeTrustedWorkspacePath(workspaceDir: string): string {
+  const abs = resolve(workspaceDir);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  return abs;
+}
+
+/**
+ * Persisted workspace trust store (`~/.harness/trusted-workspaces.json` by default).
+ * Fails closed: any missing, malformed, or unlisted workspace is untrusted.
+ */
+export class WorkspaceTrustStore {
+  readonly filePath: string;
+
+  constructor(options: WorkspaceTrustStoreOptions = {}) {
+    if (options.filePath) {
+      this.filePath = resolve(options.filePath);
+    } else {
+      const stateDir = options.stateDir
+        ? resolve(options.stateDir)
+        : join(resolve(options.homeDir ?? homedir()), ".harness");
+      this.filePath = join(stateDir, DEFAULT_TRUSTED_WORKSPACES_FILENAME);
+    }
+  }
+
+  private readStore(): TrustedWorkspacesFile {
+    if (!existsSync(this.filePath)) {
+      return { version: 1, workspaces: {} };
+    }
+    try {
+      const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as unknown;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return { version: 1, workspaces: {} };
+      }
+      const record = raw as Record<string, unknown>;
+      const rawMap =
+        record.workspaces &&
+        typeof record.workspaces === "object" &&
+        !Array.isArray(record.workspaces)
+          ? (record.workspaces as Record<string, unknown>)
+          : {};
+      const workspaces: Record<string, TrustedWorkspaceRecord> = {};
+      for (const [key, entry] of Object.entries(rawMap)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          continue;
+        }
+        const e = entry as Record<string, unknown>;
+        if (typeof e.path !== "string" || typeof e.trustedAt !== "string") {
+          continue;
+        }
+        const normalizedKey = normalizeTrustedWorkspacePath(key);
+        workspaces[normalizedKey] = {
+          path: normalizeTrustedWorkspacePath(e.path),
+          trustedAt: e.trustedAt,
+          trustMcp: e.trustMcp !== false,
+          trustPlugins: e.trustPlugins !== false,
+          ...(typeof e.grantedBy === "string" ? { grantedBy: e.grantedBy } : {}),
+        };
+      }
+      return { version: 1, workspaces };
+    } catch {
+      // Fail closed on corrupt store
+      return { version: 1, workspaces: {} };
+    }
+  }
+
+  private writeStore(store: TrustedWorkspacesFile): void {
+    const dir = dirname(this.filePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmpPath, `${JSON.stringify(store, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    renameSync(tmpPath, this.filePath);
+    try {
+      chmodSync(this.filePath, 0o600);
+    } catch {
+      // Ignore chmod failures on filesystems that don't support POSIX modes
+    }
+  }
+
+  isWorkspaceTrusted(
+    workspaceDir: string,
+    capability?: WorkspaceTrustCapability,
+  ): boolean {
+    if (!workspaceDir || !workspaceDir.trim()) {
+      return false;
+    }
+    const store = this.readStore();
+    const candidates = [
+      normalizeTrustedWorkspacePath(workspaceDir),
+      resolve(workspaceDir),
+    ];
+    for (const candidate of candidates) {
+      const entry = store.workspaces[candidate];
+      if (!entry) {
+        continue;
+      }
+      if (capability === "mcp") {
+        return entry.trustMcp === true;
+      }
+      if (capability === "plugins") {
+        return entry.trustPlugins === true;
+      }
+      return entry.trustMcp || entry.trustPlugins;
+    }
+    return false;
+  }
+
+  trustWorkspace(
+    workspaceDir: string,
+    options: {
+      trustMcp?: boolean;
+      trustPlugins?: boolean;
+      grantedBy?: string;
+    } = {},
+  ): TrustedWorkspaceRecord {
+    const canonical = normalizeTrustedWorkspacePath(workspaceDir);
+    const store = this.readStore();
+    const record: TrustedWorkspaceRecord = {
+      path: canonical,
+      trustedAt: new Date().toISOString(),
+      trustMcp: options.trustMcp ?? true,
+      trustPlugins: options.trustPlugins ?? true,
+      ...(options.grantedBy ? { grantedBy: options.grantedBy } : {}),
+    };
+    store.workspaces[canonical] = record;
+    this.writeStore(store);
+    return record;
+  }
+
+  revokeWorkspace(workspaceDir: string): boolean {
+    const store = this.readStore();
+    const canonical = normalizeTrustedWorkspacePath(workspaceDir);
+    const resolved = resolve(workspaceDir);
+    const existed =
+      Boolean(store.workspaces[canonical]) || Boolean(store.workspaces[resolved]);
+    delete store.workspaces[canonical];
+    delete store.workspaces[resolved];
+    if (existed) {
+      this.writeStore(store);
+    }
+    return existed;
+  }
+
+  listTrustedWorkspaces(): TrustedWorkspaceRecord[] {
+    const store = this.readStore();
+    return Object.values(store.workspaces).sort((a, b) =>
+      a.path.localeCompare(b.path),
+    );
+  }
+}
+
+export function isWorkspaceTrusted(
+  workspaceDir: string,
+  options?: WorkspaceTrustStoreOptions & { capability?: WorkspaceTrustCapability },
+): boolean {
+  return new WorkspaceTrustStore(options).isWorkspaceTrusted(
+    workspaceDir,
+    options?.capability,
+  );
+}
+
+export function trustWorkspace(
+  workspaceDir: string,
+  options?: WorkspaceTrustStoreOptions & {
+    trustMcp?: boolean;
+    trustPlugins?: boolean;
+    grantedBy?: string;
+  },
+): TrustedWorkspaceRecord {
+  return new WorkspaceTrustStore(options).trustWorkspace(workspaceDir, options);
+}
+
+export function revokeWorkspace(
+  workspaceDir: string,
+  options?: WorkspaceTrustStoreOptions,
+): boolean {
+  return new WorkspaceTrustStore(options).revokeWorkspace(workspaceDir);
+}
+
+function decodeSignatureBytes(signature: string): Buffer | null {
+  const trimmed = signature.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^[a-fA-F0-9]+$/.test(trimmed) && trimmed.length % 2 === 0) {
+    return Buffer.from(trimmed, "hex");
+  }
+  if (/^[A-Za-z0-9+/=_-]+$/.test(trimmed)) {
+    const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    return Buffer.from(normalized, "base64");
+  }
+  return null;
+}
+
+/**
+ * Verifies an Ed25519 signature over `content` using a PEM SPKI public key.
+ * Fails closed on malformed keys or signatures.
+ */
+export function verifyEd25519Signature(
+  content: Uint8Array | string,
+  signature: string,
+  publicKeyPem: string,
+): boolean {
+  try {
+    const sigBytes = decodeSignatureBytes(signature);
+    if (!sigBytes || sigBytes.length === 0) {
+      return false;
+    }
+    const keyObj = createPublicKey(publicKeyPem);
+    if (keyObj.asymmetricKeyType !== "ed25519") {
+      return false;
+    }
+    const payload = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+    return cryptoVerify(null, payload, keyObj, sigBytes);
+  } catch {
+    return false;
+  }
+}
+
+export interface VerifySigstoreBundleOptions {
+  /** Trusted PEM-encoded SPKI public key (required unless `trustedRoot` / `allowSelfSignedBundle` is supplied). */
+  publicKeyPem?: string;
+  /** Optional trusted root CA PEM or custom verifier hook (e.g., Fulcio CA chain + Rekor transparency log). */
+  trustedRoot?:
+    | string
+    | {
+        trustedRootPem?: string;
+        verifyBundle?: (
+          bundle: Record<string, unknown>,
+          embeddedKeyPem: string | undefined,
+        ) => boolean;
+      };
+  /** Explicitly opt in to trusting self-signed key material embedded inside `bundle.verificationMaterial`. */
+  allowSelfSignedBundle?: boolean;
+}
+
+function verifyCertificateChainAgainstRoot(
+  certPems: string[],
+  trustedRootPem: string,
+): string | null {
+  if (certPems.length === 0) {
+    return null;
+  }
+  const rootCert = new X509Certificate(trustedRootPem);
+  const certs = certPems.map((pem) => new X509Certificate(pem));
+  const now = Date.now();
+
+  for (const cert of certs) {
+    const from = cert.validFromDate.getTime();
+    const to = cert.validToDate.getTime();
+    if (Number.isFinite(from) && now < from) return null;
+    if (Number.isFinite(to) && now > to) return null;
+  }
+
+  for (let i = 0; i < certs.length - 1; i += 1) {
+    const child = certs[i]!;
+    const issuer = certs[i + 1]!;
+    if (!issuer.ca || !child.checkIssued(issuer) || !child.verify(issuer.publicKey)) {
+      return null;
+    }
+  }
+
+  const topCert = certs[certs.length - 1]!;
+  const issuedByRoot =
+    topCert.fingerprint256 === rootCert.fingerprint256 ||
+    (topCert.checkIssued(rootCert) && topCert.verify(rootCert.publicKey));
+  if (!issuedByRoot) {
+    return null;
+  }
+
+  return certs[0]!.publicKey.export({ type: "spki", format: "pem" }).toString();
+}
+
+/**
+ * Verifies a Sigstore-compatible bundle (`messageSignature` or `dsseEnvelope`)
+ * over `content`. Fails closed unless a trusted `publicKeyPem`, `trustedRoot`,
+ * or explicit `allowSelfSignedBundle: true` is supplied.
+ */
+export function verifySigstoreBundle(
+  content: Uint8Array | string,
+  bundle: unknown,
+  keyOrOptions?: string | VerifySigstoreBundleOptions,
+): boolean {
+  try {
+    if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
+      return false;
+    }
+    const b = bundle as Record<string, unknown>;
+    const payload = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+
+    const opts: VerifySigstoreBundleOptions =
+      typeof keyOrOptions === "string"
+        ? { publicKeyPem: keyOrOptions }
+        : keyOrOptions && typeof keyOrOptions === "object"
+          ? keyOrOptions
+          : {};
+
+    const vm =
+      b.verificationMaterial && typeof b.verificationMaterial === "object"
+        ? (b.verificationMaterial as Record<string, unknown>)
+        : undefined;
+
+    const embeddedCertPems: string[] = [];
+    let embeddedKeyPem: string | undefined;
+    if (vm) {
+      if (typeof vm.publicKeyPem === "string" && vm.publicKeyPem.trim().length > 0) {
+        embeddedKeyPem = vm.publicKeyPem;
+      } else if (
+        vm.publicKey &&
+        typeof vm.publicKey === "object" &&
+        typeof (vm.publicKey as Record<string, unknown>).rawBytes === "string"
+      ) {
+        const rawB64 = (vm.publicKey as Record<string, unknown>).rawBytes as string;
+        const der = Buffer.from(rawB64, "base64");
+        embeddedKeyPem = createPublicKey({ key: der, format: "der", type: "spki" })
+          .export({ type: "spki", format: "pem" })
+          .toString();
+      } else if (
+        vm.x509CertificateChain &&
+        typeof vm.x509CertificateChain === "object" &&
+        Array.isArray((vm.x509CertificateChain as Record<string, unknown>).certificates)
+      ) {
+        const certs = (vm.x509CertificateChain as Record<string, unknown>)
+          .certificates as Array<Record<string, unknown>>;
+        for (const cert of certs) {
+          const raw = cert?.rawBytes;
+          if (typeof raw === "string" && raw.trim().length > 0) {
+            const pemCert = raw.includes("-----BEGIN CERTIFICATE-----")
+              ? raw
+              : `-----BEGIN CERTIFICATE-----\n${raw}\n-----END CERTIFICATE-----\n`;
+            embeddedCertPems.push(pemCert);
+          }
+        }
+        if (embeddedCertPems[0]) {
+          embeddedKeyPem = createPublicKey(embeddedCertPems[0])
+            .export({ type: "spki", format: "pem" })
+            .toString();
+        }
+      }
+    }
+
+    let keyPem: string | undefined;
+    if (typeof opts.publicKeyPem === "string" && opts.publicKeyPem.trim().length > 0) {
+      keyPem = opts.publicKeyPem;
+    } else if (opts.trustedRoot !== undefined) {
+      if (typeof opts.trustedRoot === "string") {
+        keyPem = verifyCertificateChainAgainstRoot(embeddedCertPems, opts.trustedRoot) ?? undefined;
+      } else if (opts.trustedRoot && typeof opts.trustedRoot === "object") {
+        if (typeof opts.trustedRoot.verifyBundle === "function") {
+          if (!opts.trustedRoot.verifyBundle(b, embeddedKeyPem)) {
+            return false;
+          }
+          keyPem = embeddedKeyPem;
+        }
+        if (!keyPem && typeof opts.trustedRoot.trustedRootPem === "string") {
+          keyPem =
+            verifyCertificateChainAgainstRoot(
+              embeddedCertPems,
+              opts.trustedRoot.trustedRootPem,
+            ) ?? undefined;
+        }
+      }
+    } else if (opts.allowSelfSignedBundle === true) {
+      keyPem = embeddedKeyPem;
+    }
+
+    if (!keyPem) {
+      return false;
+    }
+    const keyObj = createPublicKey(keyPem);
+
+    // 1) Sigstore messageSignature: { messageDigest: { algorithm, digest }, signature }
+    if (b.messageSignature && typeof b.messageSignature === "object") {
+      const ms = b.messageSignature as Record<string, unknown>;
+      const sigStr = typeof ms.signature === "string" ? ms.signature : "";
+      const sigBytes = decodeSignatureBytes(sigStr);
+      if (!sigBytes) {
+        return false;
+      }
+
+      if (ms.messageDigest && typeof ms.messageDigest === "object") {
+        const md = ms.messageDigest as Record<string, unknown>;
+        const expectedDigestB64 = typeof md.digest === "string" ? md.digest : "";
+        const actualDigest = createHash("sha256").update(payload).digest();
+        const expectedDigest = decodeSignatureBytes(expectedDigestB64);
+        if (
+          !expectedDigest ||
+          expectedDigest.length !== actualDigest.length ||
+          !timingSafeEqual(actualDigest, expectedDigest)
+        ) {
+          return false;
+        }
+      }
+
+      const alg = keyObj.asymmetricKeyType === "ed25519" ? null : "sha256";
+      return cryptoVerify(alg, payload, keyObj, sigBytes);
+    }
+
+    // 2) Sigstore DSSE envelope (in-toto statement with sha256 subject digest)
+    if (b.dsseEnvelope && typeof b.dsseEnvelope === "object") {
+      const dsse = b.dsseEnvelope as Record<string, unknown>;
+      const payloadType = typeof dsse.payloadType === "string" ? dsse.payloadType : "";
+      const payloadB64 = typeof dsse.payload === "string" ? dsse.payload : "";
+      const signatures = Array.isArray(dsse.signatures) ? dsse.signatures : [];
+      if (!payloadType || !payloadB64 || signatures.length === 0) {
+        return false;
+      }
+      const decodedStatementRaw = Buffer.from(payloadB64, "base64");
+      const statement = JSON.parse(decodedStatementRaw.toString("utf8")) as {
+        subject?: Array<{ digest?: { sha256?: string } }>;
+      };
+      const actualHex = createHash("sha256").update(payload).digest("hex");
+      const subjectMatches = Array.isArray(statement.subject) &&
+        statement.subject.some(
+          (subj) =>
+            typeof subj?.digest?.sha256 === "string" &&
+            verifySha256(payload, subj.digest.sha256),
+        );
+      if (!subjectMatches || !actualHex) {
+        return false;
+      }
+
+      // PAE: "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
+      const pae = Buffer.concat([
+        Buffer.from(
+          `DSSEv1 ${Buffer.byteLength(payloadType, "utf8")} ${payloadType} ${decodedStatementRaw.byteLength} `,
+          "utf8",
+        ),
+        decodedStatementRaw,
+      ]);
+
+      const alg = keyObj.asymmetricKeyType === "ed25519" ? null : "sha256";
+      return signatures.some((entry) => {
+        if (!entry || typeof entry !== "object") return false;
+        const sig = (entry as Record<string, unknown>).sig;
+        if (typeof sig !== "string") return false;
+        const sigBytes = decodeSignatureBytes(sig);
+        return sigBytes ? cryptoVerify(alg, pae, keyObj, sigBytes) : false;
+      });
+    }
+
+    return false;
+  } catch {
+    return false;
   }
 }

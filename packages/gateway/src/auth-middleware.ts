@@ -30,9 +30,27 @@ export interface EffectivePermissions {
 export interface VerifiedJwtClaims {
   sub: string;
   email?: string;
-  aud?: string;
+  aud?: string | string[];
   iss?: string;
   exp?: number;
+  nbf?: number;
+  agentRole?: AgentCapabilityRole | null;
+}
+
+const VALID_AGENT_ROLES = new Set<AgentCapabilityRole>([
+  "ResearchAgent",
+  "CoderAgent",
+  "ReviewerAgent",
+  "CoordinatorAgent",
+]);
+
+export function isValidAgentCapabilityRole(
+  value: unknown,
+): value is AgentCapabilityRole {
+  return (
+    typeof value === "string" &&
+    VALID_AGENT_ROLES.has(value as AgentCapabilityRole)
+  );
 }
 
 /** Options for {@link AuthMiddleware}. */
@@ -167,6 +185,20 @@ export class AuthMiddleware {
   }
 
   /**
+   * Resolves a user's RBAC Space role asynchronously via `SpaceManager` (which
+   * may be backed by async `CloudStorageAdapter` or sync `SqliteStore`).
+   */
+  async getMemberRole(
+    spaceId: string,
+    claims: Pick<VerifiedJwtClaims, "sub">,
+  ): Promise<SpaceRole | null> {
+    if (!this.spaceManager) {
+      throw new ForbiddenError("SpaceManager is not configured");
+    }
+    return await this.spaceManager.getMemberRole(spaceId, claims.sub);
+  }
+
+  /**
    * Extracts and verifies a `Bearer <token>` header, checks expiration, and
    * optionally resolves the caller's role in `spaceId`.
    */
@@ -209,12 +241,27 @@ export class AuthMiddleware {
       }
     }
 
+    if (claims.nbf !== undefined) {
+      if (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf)) {
+        throw new UnauthorizedError("JWT token has invalid 'nbf' claim");
+      }
+      const notBeforeMs = claims.nbf < 1e12 ? claims.nbf * 1000 : claims.nbf;
+      if (notBeforeMs > Date.now()) {
+        throw new UnauthorizedError("JWT token is not yet valid");
+      }
+    }
+
+    let agentRole: AgentCapabilityRole | null | undefined;
+    if (claims.agentRole !== undefined && claims.agentRole !== null) {
+      if (!isValidAgentCapabilityRole(claims.agentRole)) {
+        throw new UnauthorizedError("JWT token has invalid 'agentRole' claim");
+      }
+      agentRole = claims.agentRole;
+    }
+
     let spaceRole: SpaceRole = "viewer";
     if (spaceId !== undefined) {
-      if (!this.spaceManager) {
-        throw new ForbiddenError("SpaceManager is not configured");
-      }
-      const resolved = this.spaceManager.getMemberRole(spaceId, claims.sub);
+      const resolved = await this.getMemberRole(spaceId, claims);
       if (!resolved) {
         throw new ForbiddenError(
           `User '${claims.sub}' is not a member of space '${spaceId}'`,
@@ -228,6 +275,7 @@ export class AuthMiddleware {
       actorType: "human",
       userId: claims.sub,
       spaceRole,
+      ...(agentRole !== undefined ? { agentRole } : {}),
     };
   }
 }

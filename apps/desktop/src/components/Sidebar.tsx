@@ -1,483 +1,467 @@
 import React, { useMemo, useState } from "react";
 import {
-  ChevronDown,
-  ChevronRight,
-  Cloud,
+  Clock,
   Folder,
   FolderPlus,
-  GitBranch,
   Inbox,
   Plus,
+  Puzzle,
+  Search,
+  Settings,
+  Trash2,
 } from "lucide-react";
 import type {
+  CronJobRecord,
   DesktopSessionRecord,
   ProjectEntry,
   SubagentInboxItem,
   ThreadProgressState,
 } from "../lib/types";
-
-export type SessionEnvironment = "local" | "worktree" | "cloud";
-
-export interface GroupedSessions {
-  local: DesktopSessionRecord[];
-  worktree: DesktopSessionRecord[];
-  cloud: DesktopSessionRecord[];
-}
-
-export function classifySessionEnvironment(
-  session: DesktopSessionRecord,
-): SessionEnvironment {
-  const meta = session.metadata ?? {};
-  const env = typeof meta.environment === "string" ? meta.environment : "";
-  if (
-    env === "cloud" ||
-    env === "cloud_space" ||
-    typeof meta.remoteUrl === "string"
-  ) {
-    return "cloud";
-  }
-  if (
-    env === "worktree" ||
-    meta.worktree === true ||
-    (typeof session.workspaceDir === "string" &&
-      (session.workspaceDir.includes(".worktrees") ||
-        session.workspaceDir.includes("/worktrees/")))
-  ) {
-    return "worktree";
-  }
-  return "local";
-}
-
-export function groupSessionsByEnvironment(
-  sessions: readonly DesktopSessionRecord[],
-): GroupedSessions {
-  const grouped: GroupedSessions = {
-    local: [],
-    worktree: [],
-    cloud: [],
-  };
-  for (const session of sessions) {
-    grouped[classifySessionEnvironment(session)].push(session);
-  }
-  return grouped;
-}
-
-export function resolveSessionProjectPath(
-  session: DesktopSessionRecord,
-  fallbackWorkspaceDir?: string | null,
-): string {
-  const meta = session.metadata ?? {};
-  if (typeof meta.baseRepoDir === "string" && meta.baseRepoDir.trim()) {
-    return meta.baseRepoDir;
-  }
-  if (session.workspaceDir && session.workspaceDir.trim()) {
-    return session.workspaceDir;
-  }
-  return fallbackWorkspaceDir || "Default Workspace";
-}
-
-function folderBasename(dirPath: string): string {
-  const cleaned = dirPath.replace(/[\\/]+$/, "");
-  const parts = cleaned.split(/[\\/]/);
-  return parts[parts.length - 1] || dirPath;
-}
+import { Icon } from "./Icon";
+import { ThreadRow } from "./ThreadRow";
 
 export interface SidebarProps {
   sessions: readonly DesktopSessionRecord[];
   activeSessionId: string;
-  subagentItems?: readonly SubagentInboxItem[];
-  daemonUrl?: string;
   projects?: readonly ProjectEntry[];
   activeWorkspaceDir?: string | null;
   sessionStates?: Record<string, ThreadProgressState>;
   sessionDiffCounts?: Record<string, { additions: number; deletions: number }>;
+  subagentItems?: readonly SubagentInboxItem[];
+  cronJobs?: readonly CronJobRecord[];
   inboxCount?: number;
+  cloudSpacesAvailable?: boolean;
   onSelectSession: (sessionId: string) => void;
-  onNewSession: (environment: SessionEnvironment) => void;
-  onAddProject?: () => void;
-  onSelectProject?: (projectPath: string) => void;
-  onNewProjectSession?: (
-    projectPath: string,
-    environment: SessionEnvironment,
+  onDeleteSession?: (sessionId: string) => void;
+  onNewSession: (
+    environment: "local" | "worktree" | "cloud",
+    workspaceDir?: string,
+    standalone?: boolean,
   ) => void;
+  onAddProject?: () => void;
+  onRemoveProject?: (projectPath: string) => void;
+  onOpenSettings?: () => void;
+  onOpenAutomations?: () => void;
+  onOpenPlugins?: () => void;
   onOpenInbox?: () => void;
-  onSwitchDaemonUrl?: (url: string) => void;
 }
 
-const GROUP_LABELS: ReadonlyArray<{
-  key: SessionEnvironment;
-  label: string;
-}> = [
-  { key: "local", label: "Local" },
-  { key: "worktree", label: "Worktree" },
-  { key: "cloud", label: "Cloud Space" },
-];
-
-function sessionStateLabel(state: ThreadProgressState): string {
-  switch (state) {
-    case "running":
-      return "Running";
-    case "approval":
-      return "Waiting approval";
-    case "unread_done":
-      return "Completed";
-    case "error":
-      return "Failed";
-    default:
-      return "Idle";
-  }
-}
-
-function aggregateProjectState(
-  projectSessions: readonly DesktopSessionRecord[],
-  sessionStates: Record<string, ThreadProgressState>,
-): ThreadProgressState {
-  const priority: Record<ThreadProgressState, number> = {
-    approval: 4,
-    running: 3,
-    error: 2,
-    unread_done: 1,
-    idle: 0,
-  };
-  let best: ThreadProgressState = "idle";
-  for (const s of projectSessions) {
-    const st = sessionStates[s.id] ?? "idle";
-    if (priority[st] > priority[best]) {
-      best = st;
+export function groupSessionsByEnvironment(
+  sessions: readonly DesktopSessionRecord[],
+): {
+  local: DesktopSessionRecord[];
+  worktree: DesktopSessionRecord[];
+  cloud: DesktopSessionRecord[];
+} {
+  const local: DesktopSessionRecord[] = [];
+  const worktree: DesktopSessionRecord[] = [];
+  const cloud: DesktopSessionRecord[] = [];
+  for (const session of sessions) {
+    const meta = session.metadata ?? {};
+    if (meta.environment === "cloud" || typeof meta.remoteUrl === "string") {
+      cloud.push(session);
+    } else if (meta.environment === "worktree" || meta.worktree === true) {
+      worktree.push(session);
+    } else {
+      local.push(session);
     }
   }
-  return best;
+  return { local, worktree, cloud };
 }
 
+function bucketByRecency(
+  list: readonly DesktopSessionRecord[],
+): Array<{ label: string; items: DesktopSessionRecord[] }> {
+  if (list.length <= 10) {
+    return [{ label: "", items: [...list] }];
+  }
+  const now = new Date();
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  const startOfYesterday = startOfToday - 86_400_000;
+
+  const today: DesktopSessionRecord[] = [];
+  const yesterday: DesktopSessionRecord[] = [];
+  const earlier: DesktopSessionRecord[] = [];
+
+  for (const s of list) {
+    const ts = s.updatedAt || s.createdAt || 0;
+    if (ts >= startOfToday) today.push(s);
+    else if (ts >= startOfYesterday) yesterday.push(s);
+    else earlier.push(s);
+  }
+
+  return [
+    { label: "Today", items: today },
+    { label: "Yesterday", items: yesterday },
+    { label: "Earlier", items: earlier },
+  ].filter((b) => b.items.length > 0);
+}
+
+/**
+ * Simplified Flagship Sidebar (E09-S02):
+ * - Top `New thread` CTA (⌘N) + inline filter
+ * - Inbox section (only shown when attention-needed threads exist)
+ * - Projects -> single-line 32px `ThreadRow` list (Today/Yesterday/Earlier buckets when >10)
+ * - Collapsed Automations section + Footer Settings gear (`⌘,`)
+ */
 export function Sidebar({
   sessions,
   activeSessionId,
-  subagentItems = [],
   projects = [],
   activeWorkspaceDir,
   sessionStates = {},
   sessionDiffCounts = {},
+  cronJobs = [],
   inboxCount = 0,
   onSelectSession,
+  onDeleteSession,
   onNewSession,
   onAddProject,
-  onSelectProject,
-  onNewProjectSession,
-  onOpenInbox,
+  onRemoveProject,
+  onOpenSettings,
+  onOpenAutomations,
+  onOpenPlugins,
 }: SidebarProps): React.JSX.Element {
-  const [collapsedProjects, setCollapsedProjects] = useState<
-    Record<string, boolean>
-  >({});
+  const [filterText, setFilterText] = useState("");
+  const [showFilter, setShowFilter] = useState(false);
+  const [pinnedIds, setPinnedIds] = useState<Set<string>>(() => new Set());
+  const [archivedIds, setArchivedIds] = useState<Set<string>>(() => new Set());
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(
+    () => new Set(),
+  );
 
-  const projectBuckets = useMemo(() => {
-    const byPath = new Map<
+  const visibleSessions = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    return sessions
+      .filter((s) => !archivedIds.has(s.id))
+      .filter((s) =>
+        q ? (s.title ?? "New thread").toLowerCase().includes(q) : true,
+      )
+      .sort((a, b) => {
+        const aPin = pinnedIds.has(a.id) ? 1 : 0;
+        const bPin = pinnedIds.has(b.id) ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        return (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt);
+      });
+  }, [sessions, archivedIds, filterText, pinnedIds]);
+
+  const inboxSessions = useMemo(
+    () =>
+      visibleSessions.filter((s) => {
+        const st = sessionStates[s.id];
+        return st === "approval" || st === "error" || st === "unread_done";
+      }),
+    [visibleSessions, sessionStates],
+  );
+
+  const projectGroups = useMemo(() => {
+    const map = new Map<
       string,
       { path: string; name: string; sessions: DesktopSessionRecord[] }
     >();
-
     for (const p of projects) {
-      byPath.set(p.path, { path: p.path, name: p.name, sessions: [] });
+      map.set(p.path, { path: p.path, name: p.name, sessions: [] });
     }
-    if (activeWorkspaceDir && !byPath.has(activeWorkspaceDir)) {
-      byPath.set(activeWorkspaceDir, {
+    if (activeWorkspaceDir && !map.has(activeWorkspaceDir)) {
+      const name =
+        activeWorkspaceDir.split("/").filter(Boolean).pop() ?? activeWorkspaceDir;
+      map.set(activeWorkspaceDir, {
         path: activeWorkspaceDir,
-        name: folderBasename(activeWorkspaceDir),
+        name,
         sessions: [],
       });
     }
-
-    for (const session of sessions) {
-      const pPath = resolveSessionProjectPath(session, activeWorkspaceDir);
-      let bucket = byPath.get(pPath);
-      if (!bucket) {
-        bucket = {
-          path: pPath,
-          name: folderBasename(pPath),
-          sessions: [],
-        };
-        byPath.set(pPath, bucket);
+    for (const s of visibleSessions) {
+      if (s.metadata?.scope === "conversation") {
+        continue;
       }
-      bucket.sessions.push(session);
+      const ws = s.workspaceDir;
+      if (!ws) {
+        continue;
+      }
+      const existing = map.get(ws);
+      if (existing) {
+        existing.sessions.push(s);
+      } else {
+        const name = ws.split("/").filter(Boolean).pop() ?? ws;
+        map.set(ws, { path: ws, name, sessions: [s] });
+      }
     }
+    return Array.from(map.values());
+  }, [projects, activeWorkspaceDir, visibleSessions]);
 
-    return Array.from(byPath.values());
-  }, [projects, sessions, activeWorkspaceDir]);
-
-  const showLegacyGrouped =
-    projects.length === 0 && !activeWorkspaceDir && !onAddProject;
-  const grouped = useMemo(
-    () => groupSessionsByEnvironment(sessions),
-    [sessions],
+  const standaloneConversations = useMemo(
+    () =>
+      visibleSessions.filter(
+        (s) => s.metadata?.scope === "conversation" || !s.workspaceDir,
+      ),
+    [visibleSessions],
   );
 
-  const renderSessionRow = (session: DesktopSessionRecord) => {
-    const active = session.id === activeSessionId;
-    const env = classifySessionEnvironment(session);
-    const state: ThreadProgressState = sessionStates[session.id] ?? "idle";
-    const diffStat = sessionDiffCounts[session.id];
-    const branchName =
-      typeof session.metadata?.branchName === "string"
-        ? session.metadata.branchName
-        : null;
+  const togglePin = (id: string) => {
+    setPinnedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
-    return (
-      <li key={session.id}>
-        <button
-          type="button"
-          className={`session-item ${active ? "active" : ""}`}
-          onClick={() => onSelectSession(session.id)}
-        >
-          <div className="session-item-row">
-            <span className={`progress-dot state-${state}`} aria-hidden="true" />
-            <span className="sr-only">{sessionStateLabel(state)}: </span>
-            <span className="session-title">
-              {session.title || session.id}
-            </span>
-            {env === "worktree" && (
-              <span className="env-mini-pill is-wt" title={branchName ?? "Git Worktree"}>
-                <GitBranch size={9} />
-                <span>wt</span>
-              </span>
-            )}
-            {env === "cloud" && (
-              <span className="env-mini-pill is-cloud" title="Cloud Space">
-                <Cloud size={9} />
-              </span>
-            )}
-          </div>
-          {(branchName || diffStat) && (
-            <div className="session-sub-stats">
-              {branchName && (
-                <span className="session-branch-label">{branchName}</span>
-              )}
-              {diffStat && (diffStat.additions > 0 || diffStat.deletions > 0) && (
-                <span className="session-diff-pill">
-                  <span className="diff-plus">+{diffStat.additions}</span>
-                  <span className="diff-minus">-{diffStat.deletions}</span>
-                </span>
-              )}
-            </div>
-          )}
-        </button>
-      </li>
-    );
+  const archiveSession = (id: string) => {
+    setArchivedIds((prev) => new Set(prev).add(id));
+  };
+
+  const toggleProject = (path: string) => {
+    setCollapsedProjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
   };
 
   return (
-    <aside className="sidebar-panel" aria-label="Projects and Threads Sidebar">
-      <div className="sidebar-section-header">
-        <div>
-          <div className="sidebar-panel-title">Projects</div>
-        </div>
-        <div className="sidebar-head-actions">
-          {onOpenInbox && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={onOpenInbox}
-              title="Open Agent Inbox"
-              aria-label="Open Agent Inbox"
-            >
-              <Inbox size={12} />
-              {inboxCount > 0 && <span className="badge">{inboxCount}</span>}
-            </button>
+    <nav className="sidebar" aria-label="Threads and Projects">
+      <div className="sidebar-nav-list">
+        <button
+          type="button"
+          className="sidebar-nav-item"
+          onClick={() => onNewSession("local", undefined, true)}
+          title="New Conversation (⌘N)"
+        >
+          <Icon icon={Plus} size="meta" />
+          <span>New Conversation</span>
+        </button>
+        <button
+          type="button"
+          className="sidebar-nav-item"
+          onClick={onOpenAutomations ?? onOpenSettings}
+          title="Automations"
+        >
+          <Icon icon={Clock} size="meta" />
+          <span>Automations</span>
+          {cronJobs.length > 0 && (
+            <span className="sidebar-nav-count">{cronJobs.length}</span>
           )}
-          <button
-            type="button"
-            className="btn btn-subtle btn-sm"
-            onClick={() =>
-              onAddProject ? onAddProject() : onNewSession("local")
-            }
-            title={onAddProject ? "Add Project Folder" : "New Thread"}
-          >
-            {onAddProject ? <FolderPlus size={12} /> : <Plus size={12} />}
-            <span>{onAddProject ? "Add Project" : "New Thread"}</span>
-          </button>
-        </div>
+        </button>
+        <button
+          type="button"
+          className="sidebar-nav-item"
+          onClick={onOpenPlugins ?? onOpenSettings}
+          title="Plugins"
+        >
+          <Icon icon={Puzzle} size="meta" />
+          <span>Plugins</span>
+        </button>
       </div>
 
-      <div className="panel-scroll">
-        {showLegacyGrouped ? (
-          GROUP_LABELS.map(({ key, label }) => {
-            const items = grouped[key];
-            return (
-              <section key={key} className="session-group">
-                <div className="session-group-header">
-                  <span>{label}</span>
-                  <div className="session-group-actions">
-                    <span className="badge">{items.length}</span>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      title={`New ${label} session`}
-                      onClick={() => onNewSession(key)}
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
-                {items.length === 0 ? (
-                  <div className="empty-muted">
-                    No {label.toLowerCase()} threads
-                  </div>
-                ) : (
-                  <ul className="session-list">{items.map(renderSessionRow)}</ul>
-                )}
-              </section>
-            );
-          })
-        ) : (
-          <div className="project-rows-list" role="list">
-            {projectBuckets.map((project) => {
-              const isActiveProject =
-                activeWorkspaceDir === project.path ||
-                project.sessions.some((s) => s.id === activeSessionId);
-              const isCollapsed = collapsedProjects[project.path] === true;
-              const projState = aggregateProjectState(
-                project.sessions,
-                sessionStates,
-              );
-              let additions = 0;
-              let deletions = 0;
-              for (const s of project.sessions) {
-                const d = sessionDiffCounts[s.id];
-                if (d) {
-                  additions += d.additions;
-                  deletions += d.deletions;
-                }
-              }
+      <div className="sidebar-divider" />
 
-              return (
-                <section
-                  key={project.path}
-                  role="listitem"
-                  className={`project-group ${isActiveProject ? "is-active" : ""}`}
-                >
-                  <div className={`project-row ${isActiveProject ? "is-active" : ""}`}>
-                    <button
-                      type="button"
-                      className="project-chevron-btn"
-                      aria-label={
-                        isCollapsed
-                          ? `Expand ${project.name}`
-                          : `Collapse ${project.name}`
-                      }
-                      aria-expanded={!isCollapsed}
-                      onClick={() =>
-                        setCollapsedProjects((prev) => ({
-                          ...prev,
-                          [project.path]: !isCollapsed,
-                        }))
-                      }
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight size={12} />
-                      ) : (
-                        <ChevronDown size={12} />
-                      )}
-                    </button>
+      {showFilter && (
+        <div className="sidebar-filter-box">
+          <input
+            type="search"
+            className="sidebar-filter-input"
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder="Filter threads…"
+            aria-label="Filter threads"
+          />
+        </div>
+      )}
 
-                    <button
-                      type="button"
-                      className="project-row-btn"
-                      onClick={() => {
-                        if (onSelectProject) {
-                          onSelectProject(project.path);
-                        } else if (project.sessions[0]) {
-                          onSelectSession(project.sessions[0].id);
-                        }
-                      }}
-                      title={`${project.path} (${project.sessions.length} threads · ${sessionStateLabel(projState)})`}
-                    >
-                      <span
-                        className={`progress-dot state-${projState}`}
-                        aria-hidden="true"
-                      />
-                      <span className="sr-only">
-                        {sessionStateLabel(projState)}:{" "}
-                      </span>
-                      <Folder size={13} className="accent-icon" />
-                      <span className="project-name">{project.name}</span>
-                      {(additions > 0 || deletions > 0) && (
-                        <span className="session-diff-pill">
-                          <span className="diff-plus">+{additions}</span>
-                          <span className="diff-minus">-{deletions}</span>
-                        </span>
-                      )}
-                    </button>
-
-                    <div className="project-actions">
-                      <span
-                        className="badge"
-                        title={`${project.sessions.length} conversations`}
-                      >
-                        {project.sessions.length}
-                      </span>
-                      <button
-                        type="button"
-                        className="icon-btn project-new-btn"
-                        aria-label={`New conversation in ${project.name}`}
-                        title={`New conversation in ${project.name}`}
-                        onClick={() => {
-                          setCollapsedProjects((prev) => ({
-                            ...prev,
-                            [project.path]: false,
-                          }));
-                          if (onNewProjectSession) {
-                            onNewProjectSession(project.path, "local");
-                          } else {
-                            onNewSession("local");
-                          }
-                        }}
-                      >
-                        <Plus size={12} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {!isCollapsed &&
-                    (project.sessions.length > 0 ? (
-                      <ul
-                        className="session-list project-session-list"
-                        aria-label={`Conversations in ${project.name}`}
-                      >
-                        {project.sessions.map(renderSessionRow)}
-                      </ul>
-                    ) : (
-                      <div className="empty-muted project-empty">
-                        No conversations yet
-                      </div>
-                    ))}
-                </section>
-              );
-            })}
+      <div className="sidebar-scroll">
+        {/* Inbox section — visible ONLY when non-empty */}
+        {(inboxSessions.length > 0 || inboxCount > 0) && (
+          <div className="sidebar-section">
+            <div className="sidebar-group-header">
+              <span className="sidebar-group-label">
+                <Icon icon={Inbox} size="meta" />
+                <span>Inbox</span>
+              </span>
+              <span className="type-meta">
+                {Math.max(inboxSessions.length, inboxCount)}
+              </span>
+            </div>
+            <div className="project-session-list">
+              {inboxSessions.map((s) => (
+                <ThreadRow
+                  key={`inbox-${s.id}`}
+                  session={s}
+                  active={s.id === activeSessionId}
+                  pinned={pinnedIds.has(s.id)}
+                  state={sessionStates[s.id]}
+                  diffCounts={sessionDiffCounts[s.id]}
+                  onSelect={onSelectSession}
+                  onPin={togglePin}
+                  onArchive={archiveSession}
+                  onDelete={onDeleteSession}
+                />
+              ))}
+            </div>
           </div>
         )}
 
-        {subagentItems.length > 0 && (
-          <section className="subagent-inbox" aria-label="Subagent Inbox">
-            <div className="session-group-header">
-              <span>Subagent Inbox</span>
-              <span className="badge">{subagentItems.length}</span>
+        {/* Projects -> Threads */}
+        <div className="sidebar-section">
+          <div className="sidebar-section-heading">
+            <span>Projects</span>
+            <div className="sidebar-section-actions">
+              <button
+                type="button"
+                className={`icon-btn ${showFilter ? "is-active" : ""}`.trim()}
+                aria-label="Filter threads"
+                title="Filter threads"
+                onClick={() => setShowFilter((prev) => !prev)}
+              >
+                <Icon icon={Search} size="meta" />
+              </button>
+              {onAddProject && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Add project"
+                  title="Add project"
+                  onClick={onAddProject}
+                >
+                  <Icon icon={FolderPlus} size="meta" />
+                </button>
+              )}
             </div>
-            <ul className="subagent-list">
-              {subagentItems.map((item) => (
-                <li key={item.childSessionId} className="subagent-item">
-                  <div className="subagent-top">
-                    <strong>{item.role}</strong>
-                    <span className={`status-pill status-${item.status}`}>
-                      {item.status}
+          </div>
+
+          {projectGroups.map((group) => {
+            const isCollapsed = collapsedProjects.has(group.path);
+            const buckets = bucketByRecency(group.sessions);
+            return (
+              <div key={group.path} className="project-group">
+                <div className="project-row">
+                  <button
+                    type="button"
+                    className="project-row-toggle"
+                    aria-expanded={!isCollapsed}
+                    onClick={() => toggleProject(group.path)}
+                  >
+                    <Icon icon={Folder} size="meta" />
+                    <span className="project-row-name" title={group.path}>
+                      {group.name}
                     </span>
+                  </button>
+                  <div className="project-row-actions">
+                    <button
+                      type="button"
+                      className="icon-btn project-new-btn"
+                      aria-label={`New thread in ${group.name}`}
+                      title={`New thread in ${group.name}`}
+                      onClick={() =>
+                        onNewSession(
+                          "local",
+                          group.path === "__default__" ? undefined : group.path,
+                        )
+                      }
+                    >
+                      <Icon icon={Plus} size="meta" />
+                    </button>
+                    {onRemoveProject && group.path !== "__default__" && (
+                      <button
+                        type="button"
+                        className="icon-btn project-remove-btn"
+                        aria-label={`Remove project ${group.name}`}
+                        title={`Remove project ${group.name}`}
+                        onClick={() => onRemoveProject(group.path)}
+                      >
+                        <Icon icon={Trash2} size="meta" />
+                      </button>
+                    )}
                   </div>
-                  {item.summary && (
-                    <div className="subagent-summary">{item.summary}</div>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
+                </div>
+
+                {!isCollapsed && group.sessions.length > 0 && (
+                  <div className="project-session-list">
+                    {buckets.map((bucket) => (
+                      <React.Fragment key={bucket.label || "all"}>
+                        {bucket.label && (
+                          <div className="sidebar-recency-label">
+                            {bucket.label}
+                          </div>
+                        )}
+                        {bucket.items.map((session) => (
+                          <ThreadRow
+                            key={session.id}
+                            session={session}
+                            active={session.id === activeSessionId}
+                            pinned={pinnedIds.has(session.id)}
+                            state={sessionStates[session.id]}
+                            diffCounts={sessionDiffCounts[session.id]}
+                            onSelect={onSelectSession}
+                            onPin={togglePin}
+                            onArchive={archiveSession}
+                            onDelete={onDeleteSession}
+                          />
+                        ))}
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="sidebar-divider" />
+
+        {/* Conversations */}
+        <div className="sidebar-section">
+          <div className="sidebar-section-heading">
+            <span>Conversations</span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="New conversation"
+              title="New conversation"
+              onClick={() => onNewSession("local", undefined, true)}
+            >
+              <Icon icon={Plus} size="meta" />
+            </button>
+          </div>
+          <div className="project-session-list sidebar-conversations-list">
+            {standaloneConversations.map((session) => (
+              <ThreadRow
+                key={`conv-${session.id}`}
+                session={session}
+                active={session.id === activeSessionId}
+                pinned={pinnedIds.has(session.id)}
+                state={sessionStates[session.id]}
+                diffCounts={sessionDiffCounts[session.id]}
+                onSelect={onSelectSession}
+                onPin={togglePin}
+                onArchive={archiveSession}
+                onDelete={onDeleteSession}
+              />
+            ))}
+          </div>
+        </div>
       </div>
-    </aside>
+
+      {/* Sidebar footer: Settings gear (⌘,) */}
+      <footer className="sidebar-footer">
+        {onOpenSettings && (
+          <button
+            type="button"
+            className="sidebar-footer-btn"
+            onClick={onOpenSettings}
+            title="Settings (⌘,)"
+            aria-label="Settings"
+          >
+            <Icon icon={Settings} size="meta" />
+            <span>Settings</span>
+          </button>
+        )}
+      </footer>
+    </nav>
   );
 }

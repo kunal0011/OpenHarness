@@ -101,7 +101,7 @@ export function DownloadHero({
             Web, or Telegram.
           </h1>
           <p className="hero-subtitle">
-            Single compiled Bun daemon + Tauri v2 Desktop shell with 4-mode
+            Single compiled Bun daemon + Electron 35 Desktop workbench with 4-mode
             approval policies, atomic <code>/rewind</code> checkpoints, SEP-1865
             MCP App canvases, and on-demand gVisor Spaces under{" "}
             <strong>$40/mo on GCP</strong>.
@@ -203,8 +203,8 @@ export function DownloadHero({
               <span className="meta-label">darwin / linux / musl / win</span>
             </div>
             <div className="meta-stat">
-              <span className="meta-value">40–80 MB</span>
-              <span className="meta-label">Tauri v2 idle footprint</span>
+              <span className="meta-value">Electron 35</span>
+              <span className="meta-label">Native Desktop workbench</span>
             </div>
             <div className="meta-stat">
               <span className="meta-value">$0 Egress</span>

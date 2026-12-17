@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import {
   EventBus,
   LaneScheduler,
   SpaceManager,
+  type ChannelSource,
   type HarnessEvent,
 } from "@harness/core";
 import {
@@ -31,6 +33,7 @@ import {
   type OutboundChunk,
   type OutboundTarget,
 } from "../src/index";
+import { PairingLockoutError } from "../src/pairing";
 
 /** Helper to read SSE chunks until predicate is satisfied or timeout expires. */
 async function readSseEvents(
@@ -282,6 +285,25 @@ describe("GatewayServer HTTP, SSE, WebSocket & Control Plane", () => {
     const laneScheduler = new LaneScheduler();
     const webhookLog: Array<{ source: string; payload: unknown }> = [];
 
+    const githubSecret = "test-gh-webhook-secret";
+    const githubAdapter: ChannelAdapter & {
+      verifyWebhookSignature: (rawBody: string, headers: Headers) => boolean;
+    } = {
+      id: "github",
+      name: "GitHub Webhook",
+      channel: "github" as ChannelSource,
+      start: () => {},
+      stop: () => {},
+      sendMessage: () => {},
+      onInboundMessage: () => {},
+      verifyWebhookSignature: (rawBody, headers) => {
+        const sig = headers.get("x-hub-signature-256") ?? "";
+        const expected =
+          "sha256=" + createHmac("sha256", githubSecret).update(rawBody).digest("hex");
+        return sig === expected;
+      },
+    };
+
     const server = new GatewayServer({
       port: 0,
       store,
@@ -295,6 +317,7 @@ describe("GatewayServer HTTP, SSE, WebSocket & Control Plane", () => {
         return { handled: true };
       },
     });
+    server.registerAdapter(githubAdapter);
     activeServers.push(server);
     const { url } = await server.start();
 
@@ -335,11 +358,36 @@ describe("GatewayServer HTTP, SSE, WebSocket & Control Plane", () => {
     expect(turnBody.ok).toBe(true);
     expect(turnBody.result.reply).toBe("echo:ping");
 
-    // Webhook ingestion
-    const hookRes = await fetch(`${url}/webhooks/github`, {
+    // Unknown webhook source fails closed with 404 (never executes raw prompt)
+    const unknownHookRes = await fetch(`${url}/webhooks/unregistered`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "opened", pr: 42 }),
+      body: JSON.stringify({ prompt: "evil prompt" }),
+    });
+    expect(unknownHookRes.status).toBe(404);
+
+    // Bad webhook signature fails closed with 401
+    const rawHookBody = JSON.stringify({ action: "opened", pr: 42 });
+    const badHookRes = await fetch(`${url}/webhooks/github`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": "sha256=invalid",
+      },
+      body: rawHookBody,
+    });
+    expect(badHookRes.status).toBe(401);
+
+    // Signed webhook ingestion
+    const validHookSig =
+      "sha256=" + createHmac("sha256", githubSecret).update(rawHookBody).digest("hex");
+    const hookRes = await fetch(`${url}/webhooks/github`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-hub-signature-256": validHookSig,
+      },
+      body: rawHookBody,
     });
     expect(hookRes.status).toBe(202);
     expect(store.getSession("webhook:github")).not.toBeNull();
@@ -630,6 +678,35 @@ describe("PairingManager", () => {
     // Revoking immediately blocks peer
     expect(pairing.revokePeer("slack", "U123")).toBe(true);
     expect(pairing.isAllowed("slack", "U123")).toBe(false);
+  });
+
+  test("enforces 5-attempt failure lockout in PairingManager.approveCode()", () => {
+    const store = new SqliteStore(":memory:");
+    stores.push(store);
+    let nowMs = 1_700_000_000_000;
+
+    const pairing = new PairingManager({
+      store,
+      codeTtlMs: 300_000,
+      lockoutMs: 60_000,
+      now: () => nowMs,
+    });
+    const pending = pairing.requestPairing("telegram", "user-lock");
+
+    // 5 bad attempts succeed in returning null before lockout activates
+    for (let i = 0; i < 5; i += 1) {
+      expect(pairing.approveCode(`BAD00${i}`, "client-a")).toBeNull();
+    }
+
+    // 6th attempt throws PairingLockoutError (even with valid code!) while locked out
+    expect(() => pairing.approveCode(pending.code!, "client-a")).toThrow(
+      PairingLockoutError,
+    );
+
+    // Different client is unaffected; original client unlocks after lockoutMs elapses
+    nowMs += 60_001;
+    const approved = pairing.approveCode(pending.code!, "client-a");
+    expect(approved?.status).toBe("approved");
   });
 
   test("rejects expired pairing codes", () => {
@@ -1576,9 +1653,25 @@ describe("GatewayServer Spaces API", () => {
       }),
     ).rejects.toThrow();
 
+    // URL ?token= query auth MUST be rejected (V4-E02-S01)
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(
+          `${wsBase}/ws?token=${encodeURIComponent("secret-boot-token-123")}`,
+        );
+        ws.onopen = () => {
+          ws.close();
+          resolve();
+        };
+        ws.onerror = () => reject(new Error("Query token WS rejected"));
+      }),
+    ).rejects.toThrow();
+
+    // Authenticated WS via Sec-WebSocket-Protocol bearer subprotocol
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(
-        `${wsBase}/ws?token=${encodeURIComponent("secret-boot-token-123")}`,
+        `${wsBase}/ws`,
+        [`bearer.${"secret-boot-token-123"}`],
       );
       const timer = setTimeout(() => {
         ws.close();

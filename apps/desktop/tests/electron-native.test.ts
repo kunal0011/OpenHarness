@@ -175,7 +175,7 @@ describe("WorkspaceWatcher & shouldIgnoreWatchPath", () => {
   test("debounces file changes and cleans up watcher cleanly", async () => {
     const dir = makeTempDir("harness-watch-");
     mkdirSync(join(dir, "src"), { recursive: true });
-    const events: Array<{ workspaceDir: string; changedPaths: string[] }> = [];
+    const events: Array<{ workspaceDir: string; paths: string[] }> = [];
     const watcher = new WorkspaceWatcher(50);
 
     watcher.watch(dir, (event) => {

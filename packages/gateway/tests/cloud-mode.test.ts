@@ -174,6 +174,7 @@ describe("GatewayServer Cloud Run Hardening & Event Replay", () => {
       port: 0,
       cloudMode: true,
       hostname: "127.0.0.1",
+      trustProxy: true,
       rateLimit: { maxRequests: 2, windowMs: 10_000 },
     });
     activeServers.push(server);
@@ -210,6 +211,31 @@ describe("GatewayServer Cloud Run Hardening & Event Replay", () => {
       });
       expect(health.status).toBe(200);
     }
+  });
+
+  test("ignores spoofed X-Forwarded-For unless trustProxy is true (V4-E02-S02)", async () => {
+    const server = new GatewayServer({
+      port: 0,
+      cloudMode: true,
+      hostname: "127.0.0.1",
+      rateLimit: { maxRequests: 2, windowMs: 10_000 },
+    });
+    activeServers.push(server);
+    const { url } = await server.start();
+
+    const r1 = await fetch(`${url}/api/sessions`, {
+      headers: { "x-forwarded-for": "198.51.100.1" },
+    });
+    const r2 = await fetch(`${url}/api/sessions`, {
+      headers: { "x-forwarded-for": "198.51.100.2" },
+    });
+    // Rotating X-Forwarded-For headers must still hit the same socket bucket
+    const r3 = await fetch(`${url}/api/sessions`, {
+      headers: { "x-forwarded-for": "198.51.100.3" },
+    });
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(429);
   });
 
   test("SSE /event includes monotonic id and replays missed events via Last-Event-ID or lastEventId", async () => {
@@ -266,7 +292,10 @@ describe("GatewayServer Cloud Run Hardening & Event Replay", () => {
     // Wait a tick for async storageAdapter persistence
     await Bun.sleep(20);
     const persisted = await storageAdapter.listEventsSince("sess-r1", 0);
-    expect(persisted.map((e) => e.eventId)).toEqual([1, 3, 4]);
+    // V4-E04-S03: raw text.delta stays in RAM replayBuffer only; durable log stores lifecycle events
+    expect(
+      persisted.map((e) => (e.event as { type?: string }).type),
+    ).toEqual(["turn.started", "turn.completed"]);
 
     // Replay via Last-Event-ID header for sess-r1 after eventId 1 -> expects ids 3 and 4
     const c1 = new AbortController();
@@ -293,6 +322,30 @@ describe("GatewayServer Cloud Run Hardening & Event Replay", () => {
     c2.abort();
 
     expect(replayedByQuery.map((e) => e.id)).toEqual(["2", "3", "4"]);
+
+    // V4-E04-S03 gate: streaming 1,000 deltas generates <= 10 durable writes
+    for (let i = 0; i < 1_000; i += 1) {
+      eventBus.emit({
+        type: "text.delta",
+        sessionId: "sess-delta-burst",
+        turnId: "t-burst",
+        delta: `tok-${i}`,
+        timestamp: 2000 + i,
+      });
+    }
+    eventBus.emit({
+      type: "turn.completed",
+      sessionId: "sess-delta-burst",
+      turnId: "t-burst",
+      timestamp: 5000,
+    });
+    await Bun.sleep(20);
+    const burstPersisted = await storageAdapter.listEventsSince(
+      "sess-delta-burst",
+      0,
+    );
+    expect(burstPersisted.length).toBeLessThanOrEqual(10);
+    expect(burstPersisted.length).toBe(1);
   });
 
   test("WebSocket /ws replays missed events via ?lastEventId and room.resume frame", async () => {

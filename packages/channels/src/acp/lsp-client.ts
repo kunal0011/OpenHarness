@@ -1,5 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { dirname, extname, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Unsubscribe } from "@harness/core";
+import {
+  PathGuardError,
+  classifyPath,
+  type PathGuardOptions,
+} from "@harness/sandbox";
 
 export interface LspPosition {
   line: number;
@@ -76,16 +83,39 @@ export interface LspClientOptions {
   command?: string;
   /** Arguments for `command`. */
   args?: string[];
-  /** Working directory for spawned LSP server. */
+  /** Working directory for spawned LSP server (and default PathGuard root). */
   cwd?: string;
+  /** Explicit workspace directory for PathGuard containment checks. */
+  workspaceDir?: string;
+  /** Custom PathGuard options. */
+  pathGuardOptions?: PathGuardOptions;
+  /** Enforce PathGuard checks on document operations (default: true). */
+  enforcePathGuard?: boolean;
   /** Request timeout in milliseconds (default: 15000). */
   requestTimeoutMs?: number;
+  /** Maximum stdio receive buffer size in bytes (default: 16 MiB). */
+  maxBufferBytes?: number;
 }
 
 export type DiagnosticsListener = (
   uri: string,
   diagnostics: LspDiagnostic[],
+  version?: number,
 ) => void;
+
+const DEFAULT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_HEADER_BYTES = 64 * 1024;
+
+function uriToFsPath(uriOrPath: string): string {
+  if (uriOrPath.startsWith("file://")) {
+    try {
+      return fileURLToPath(uriOrPath);
+    } catch {
+      return uriOrPath.slice("file://".length);
+    }
+  }
+  return uriOrPath;
+}
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -113,7 +143,11 @@ export class LspClient {
   private readonly command?: string;
   private readonly args: string[];
   private readonly cwd?: string;
+  private workspaceDir?: string;
+  private readonly pathGuardOptions?: PathGuardOptions;
+  private readonly enforcePathGuard: boolean;
   private readonly requestTimeoutMs: number;
+  private readonly maxBufferBytes: number;
 
   private child: ChildProcess | null = null;
   private spawnError: Error | null = null;
@@ -124,6 +158,8 @@ export class LspClient {
 
   private readonly pending = new Map<number, PendingRequest>();
   private readonly diagnostics = new Map<string, LspDiagnostic[]>();
+  private readonly diagnosticVersions = new Map<string, number | undefined>();
+  private readonly documentVersions = new Map<string, number>();
   private readonly listeners = new Set<DiagnosticsListener>();
   private onDataHandler: ((chunk: Buffer | string) => void) | null = null;
   private onCloseHandler: (() => void) | null = null;
@@ -135,7 +171,27 @@ export class LspClient {
     this.command = options.command;
     this.args = options.args ?? [];
     this.cwd = options.cwd;
+    this.workspaceDir = options.workspaceDir ?? options.cwd;
+    this.pathGuardOptions = options.pathGuardOptions;
+    this.enforcePathGuard = options.enforcePathGuard ?? true;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
+    this.maxBufferBytes = Math.max(
+      1024,
+      options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES,
+    );
+  }
+
+  private assertPathAllowed(uriOrPath: string, action: "read" | "write" = "read"): void {
+    if (!this.enforcePathGuard) return;
+    const fsPath = uriToFsPath(uriOrPath);
+    const baseDir = this.workspaceDir ?? dirname(resolve(fsPath));
+    const check = classifyPath(fsPath, baseDir, this.pathGuardOptions);
+    if (
+      check.zone === "protected" ||
+      (this.workspaceDir !== undefined && check.zone === "outside_workspace")
+    ) {
+      throw new PathGuardError(check, action);
+    }
   }
 
   /** Attaches to the configured stdio streams or spawns the language server process. */
@@ -166,7 +222,7 @@ export class LspClient {
         this.spawnError = err;
         this.failAllPending(err);
       };
-      this.child.on("error", this.onChildErrorHandler);
+      (this.child as unknown as NodeJS.EventEmitter).on("error", this.onChildErrorHandler);
       this.child.stdin?.on("error", this.onChildErrorHandler);
 
       this.input = this.child.stdout;
@@ -178,6 +234,15 @@ export class LspClient {
     this.onDataHandler = (chunk: Buffer | string) => {
       const buf =
         typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      if (this.buffer.byteLength + buf.byteLength > this.maxBufferBytes) {
+        this.buffer = Buffer.alloc(0);
+        this.failAllPending(
+          new Error(
+            `LSP receive buffer exceeded maximum size (${this.maxBufferBytes} bytes)`,
+          ),
+        );
+        return;
+      }
       this.buffer = Buffer.concat([this.buffer, buf]);
       this.drainBuffer();
     };
@@ -189,11 +254,16 @@ export class LspClient {
     this.input!.on("data", this.onDataHandler);
     this.input!.on("close", this.onCloseHandler);
     this.input!.on("end", this.onCloseHandler);
-    this.child?.on("close", this.onCloseHandler);
+    if (this.child) {
+      (this.child as unknown as NodeJS.EventEmitter).on("close", this.onCloseHandler);
+    }
   }
 
   /** Sends LSP `initialize` request and follows up with the `initialized` notification. */
   async initialize(params: LspInitializeParams): Promise<LspInitializeResult> {
+    if (!this.workspaceDir && params.rootUri?.startsWith("file://")) {
+      this.workspaceDir = uriToFsPath(params.rootUri);
+    }
     if (!this.started) {
       this.start();
     }
@@ -214,6 +284,8 @@ export class LspClient {
 
   /** Notifies the language server that a document was opened. */
   didOpen(params: LspDidOpenParams): void {
+    this.assertPathAllowed(params.uri, "read");
+    this.documentVersions.set(params.uri, params.version);
     this.sendNotification("textDocument/didOpen", {
       textDocument: {
         uri: params.uri,
@@ -226,6 +298,8 @@ export class LspClient {
 
   /** Notifies the language server of full-text or incremental (`syncKind: 2`) document changes. */
   didChange(params: LspDidChangeParams): void {
+    this.assertPathAllowed(params.uri, "read");
+    this.documentVersions.set(params.uri, params.version);
     const contentChanges: LspContentChangeEvent[] =
       params.contentChanges !== undefined
         ? params.contentChanges
@@ -241,6 +315,7 @@ export class LspClient {
 
   /** Notifies the language server that a document was saved. */
   didSave(uri: string, text?: string): void {
+    this.assertPathAllowed(uri, "read");
     this.sendNotification("textDocument/didSave", {
       textDocument: { uri },
       ...(text !== undefined ? { text } : {}),
@@ -249,6 +324,9 @@ export class LspClient {
 
   /** Notifies the language server about watched file creations, changes, or deletions. */
   didChangeWatchedFiles(changes: Array<{ uri: string; type: 1 | 2 | 3 }>): void {
+    for (const change of changes) {
+      this.assertPathAllowed(change.uri, "read");
+    }
     this.sendNotification("workspace/didChangeWatchedFiles", {
       changes,
     });
@@ -256,10 +334,23 @@ export class LspClient {
 
   /** Notifies the language server that a document was closed. */
   didClose(uri: string): void {
+    this.assertPathAllowed(uri, "read");
     this.sendNotification("textDocument/didClose", {
       textDocument: { uri },
     });
     this.diagnostics.delete(uri);
+    this.diagnosticVersions.delete(uri);
+    this.documentVersions.delete(uri);
+  }
+
+  /** Returns the latest document version sent via `didOpen` / `didChange` for `uri`. */
+  getDocumentVersion(uri: string): number | undefined {
+    return this.documentVersions.get(uri);
+  }
+
+  /** Returns the version associated with the latest diagnostics published for `uri` (if provided by the server). */
+  getDiagnosticsVersion(uri: string): number | undefined {
+    return this.diagnosticVersions.get(uri);
   }
 
   /** Subscribes to `textDocument/publishDiagnostics` updates. */
@@ -329,12 +420,13 @@ export class LspClient {
     this.failAllPending(new Error("LSP client shut down"));
 
     if (this.child) {
+      const childEmitter = this.child as unknown as NodeJS.EventEmitter;
       if (this.onChildErrorHandler) {
-        this.child.off("error", this.onChildErrorHandler);
+        childEmitter.off("error", this.onChildErrorHandler);
         this.child.stdin?.off("error", this.onChildErrorHandler);
       }
       if (this.onCloseHandler) {
-        this.child.off("close", this.onCloseHandler);
+        childEmitter.off("close", this.onCloseHandler);
       }
       if (!this.child.killed) {
         this.child.kill();
@@ -390,8 +482,31 @@ export class LspClient {
 
   private drainBuffer(): void {
     while (true) {
+      if (this.buffer.byteLength > this.maxBufferBytes) {
+        this.buffer = Buffer.alloc(0);
+        this.failAllPending(
+          new Error(
+            `LSP receive buffer exceeded maximum size (${this.maxBufferBytes} bytes)`,
+          ),
+        );
+        break;
+      }
+
       const headerEnd = this.buffer.indexOf("\r\n\r\n");
-      if (headerEnd === -1) break;
+      if (headerEnd === -1) {
+        if (this.buffer.byteLength > MAX_HEADER_BYTES) {
+          this.buffer = Buffer.alloc(0);
+          this.failAllPending(
+            new Error("LSP header exceeded maximum size without terminator"),
+          );
+        }
+        break;
+      }
+
+      if (headerEnd > MAX_HEADER_BYTES) {
+        this.buffer = this.buffer.subarray(headerEnd + 4);
+        continue;
+      }
 
       const headerText = this.buffer.subarray(0, headerEnd).toString("ascii");
       const match = /Content-Length:\s*(\d+)/i.exec(headerText);
@@ -402,6 +517,20 @@ export class LspClient {
       }
 
       const contentLength = Number.parseInt(match[1]!, 10);
+      if (
+        !Number.isFinite(contentLength) ||
+        contentLength < 0 ||
+        contentLength > this.maxBufferBytes
+      ) {
+        this.buffer = Buffer.alloc(0);
+        this.failAllPending(
+          new Error(
+            `LSP frame Content-Length (${contentLength}) exceeds maxBufferBytes (${this.maxBufferBytes})`,
+          ),
+        );
+        break;
+      }
+
       const bodyStart = headerEnd + 4;
       if (this.buffer.byteLength < bodyStart + contentLength) {
         break;
@@ -447,18 +576,32 @@ export class LspClient {
     // Incoming notification
     if (msg.method === "textDocument/publishDiagnostics") {
       const params = msg.params as
-        | { uri?: unknown; diagnostics?: unknown }
+        | { uri?: unknown; version?: unknown; diagnostics?: unknown }
         | undefined;
       if (
         params &&
         typeof params.uri === "string" &&
         Array.isArray(params.diagnostics)
       ) {
+        const version =
+          typeof params.version === "number" && Number.isFinite(params.version)
+            ? params.version
+            : undefined;
+        const currentDocVersion = this.documentVersions.get(params.uri);
+        if (
+          version !== undefined &&
+          currentDocVersion !== undefined &&
+          version < currentDocVersion
+        ) {
+          // Discard stale diagnostics published for an older document version
+          return;
+        }
         const list = params.diagnostics as LspDiagnostic[];
         this.diagnostics.set(params.uri, list);
+        this.diagnosticVersions.set(params.uri, version);
         for (const listener of this.listeners) {
           try {
-            listener(params.uri, [...list]);
+            listener(params.uri, [...list], version);
           } catch {
             // Isolate listener errors
           }
@@ -472,6 +615,425 @@ export class LspClient {
       clearTimeout(pending.timer);
       this.pending.delete(id);
       pending.reject(err);
+    }
+  }
+}
+
+export interface LspServerSpec {
+  languageId: string;
+  extensions: readonly string[];
+  command: string;
+  args: readonly string[];
+}
+
+export const DEFAULT_LSP_SERVER_SPECS: readonly LspServerSpec[] = [
+  {
+    languageId: "typescript",
+    extensions: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+    command: "typescript-language-server",
+    args: ["--stdio"],
+  },
+  {
+    languageId: "python",
+    extensions: [".py", ".pyi"],
+    command: "pyright-langserver",
+    args: ["--stdio"],
+  },
+  {
+    languageId: "rust",
+    extensions: [".rs"],
+    command: "rust-analyzer",
+    args: [],
+  },
+];
+
+export interface FormattedLspDiagnostic {
+  filePath: string;
+  line: number;
+  column: number;
+  severity: number;
+  message: string;
+  code?: number | string;
+  source?: string;
+}
+
+export interface PostEditDiagnosticsResult {
+  available: boolean;
+  languageId?: string;
+  diagnostics: FormattedLspDiagnostic[];
+  /** Concise `path:line:col message` lines (capped at `maxDiagnostics`, default 20). */
+  formatted: string;
+  /** Ready-to-append `<new_diagnostics>...</new_diagnostics>` block (empty string if no errors). */
+  xmlBlock: string;
+  timedOut: boolean;
+}
+
+export interface LazyLspManagerOptions {
+  /** Override default language server specs (TypeScript, Python/Pyright, Rust). */
+  specs?: readonly LspServerSpec[];
+  /** Override binary lookup (`Bun.which` by default). */
+  which?: (bin: string) => string | null;
+  /** Optional custom `LspClient` factory (for deterministic unit tests). */
+  createClient?: (spec: LspServerSpec, workspaceDir: string) => LspClient;
+  /** Default diagnostics wait budget in ms (default: 750ms). */
+  defaultDiagnosticsTimeoutMs?: number;
+  /** Maximum error diagnostics returned per edit (default: 20). */
+  defaultMaxDiagnostics?: number;
+  /** Idle shutdown timeout in ms (default: 5 minutes). */
+  idleTimeoutMs?: number;
+  /** Optional PathGuard configuration for file inspections. */
+  pathGuardOptions?: PathGuardOptions;
+}
+
+export function detectLspServerSpec(
+  filePath: string,
+  specs: readonly LspServerSpec[] = DEFAULT_LSP_SERVER_SPECS,
+): LspServerSpec | null {
+  const ext = extname(filePath).toLowerCase();
+  if (!ext) return null;
+  for (const spec of specs) {
+    if (spec.extensions.includes(ext)) {
+      return spec;
+    }
+  }
+  return null;
+}
+
+interface ManagedLspEntry {
+  client: LspClient;
+  spec: LspServerSpec;
+  workspaceDir: string;
+  initPromise: Promise<void>;
+  openedVersions: Map<string, number>;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/**
+ * Lazy per-workspace / per-language LSP manager that auto-detects installed
+ * language servers (`typescript-language-server`, `pyright-langserver`, `rust-analyzer`),
+ * degrades cleanly to a zero-error no-op when a binary is missing, enforces a
+ * bounded `750ms` post-edit diagnostics wait (`<= 20` errors), and shuts down idle servers.
+ */
+export class LazyLspManager {
+  private readonly specs: readonly LspServerSpec[];
+  private readonly which: (bin: string) => string | null;
+  private readonly createClient?: LazyLspManagerOptions["createClient"];
+  private readonly defaultTimeoutMs: number;
+  private readonly defaultMaxDiagnostics: number;
+  private readonly idleTimeoutMs: number;
+  private readonly pathGuardOptions?: PathGuardOptions;
+  private readonly pool = new Map<string, ManagedLspEntry>();
+  private readonly uriQueues = new Map<string, Promise<void>>();
+
+  constructor(options: LazyLspManagerOptions = {}) {
+    this.specs = options.specs ?? DEFAULT_LSP_SERVER_SPECS;
+    this.which = options.which ?? ((bin) => Bun.which(bin));
+    this.createClient = options.createClient;
+    this.defaultTimeoutMs = options.defaultDiagnosticsTimeoutMs ?? 750;
+    this.defaultMaxDiagnostics = options.defaultMaxDiagnostics ?? 20;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 5 * 60 * 1000;
+    this.pathGuardOptions = options.pathGuardOptions;
+  }
+
+  private enqueueUri<T>(uri: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.uriQueues.get(uri) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.uriQueues.set(uri, tail);
+    void tail.finally(() => {
+      if (this.uriQueues.get(uri) === tail) {
+        this.uriQueues.delete(uri);
+      }
+    });
+    return next;
+  }
+
+  get activeServerCount(): number {
+    return this.pool.size;
+  }
+
+  private getPoolKey(workspaceDir: string, languageId: string): string {
+    return `${resolve(workspaceDir)}::${languageId}`;
+  }
+
+  private touchIdle(key: string, entry: ManagedLspEntry): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    if (!Number.isFinite(this.idleTimeoutMs) || this.idleTimeoutMs <= 0) {
+      return;
+    }
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = null;
+      this.pool.delete(key);
+      void entry.client.shutdown();
+    }, this.idleTimeoutMs);
+    entry.idleTimer.unref?.();
+  }
+
+  private async ensureClient(
+    workspaceDir: string,
+    spec: LspServerSpec,
+  ): Promise<ManagedLspEntry | null> {
+    const absWorkspace = resolve(workspaceDir);
+    const key = this.getPoolKey(absWorkspace, spec.languageId);
+    const existing = this.pool.get(key);
+    if (existing) {
+      this.touchIdle(key, existing);
+      try {
+        await existing.initPromise;
+        return existing;
+      } catch {
+        this.pool.delete(key);
+        return null;
+      }
+    }
+
+    if (!this.createClient) {
+      const resolvedBin = this.which(spec.command);
+      if (!resolvedBin) {
+        return null;
+      }
+    }
+
+    const client = this.createClient
+      ? this.createClient(spec, absWorkspace)
+      : new LspClient({
+          command: spec.command,
+          args: [...spec.args],
+          cwd: absWorkspace,
+          workspaceDir: absWorkspace,
+          pathGuardOptions: this.pathGuardOptions,
+          requestTimeoutMs: 5_000,
+        });
+
+    const entry: ManagedLspEntry = {
+      client,
+      spec,
+      workspaceDir: absWorkspace,
+      openedVersions: new Map(),
+      idleTimer: null,
+      initPromise: (async () => {
+        await client.initialize({
+          rootUri: pathToFileURL(absWorkspace).toString(),
+        });
+      })(),
+    };
+
+    this.pool.set(key, entry);
+    this.touchIdle(key, entry);
+
+    try {
+      await entry.initPromise;
+      return entry;
+    } catch {
+      if (entry.idleTimer) clearTimeout(entry.idleTimer);
+      this.pool.delete(key);
+      await client.shutdown().catch(() => {});
+      return null;
+    }
+  }
+
+  /**
+   * Notifies the relevant language server of a file edit (`didOpen`/`didChange` + `didSave`)
+   * and waits up to `timeoutMs` (default 750ms) for error-severity diagnostics (`<= 20`).
+   * Gracefully returns an empty no-op result when no language server binary exists.
+   */
+  async notifyFileEditedAndCollectErrors(
+    filePath: string,
+    content: string,
+    opts?: {
+      workspaceDir?: string;
+      timeoutMs?: number;
+      maxDiagnostics?: number;
+    },
+  ): Promise<PostEditDiagnosticsResult> {
+    const spec = detectLspServerSpec(filePath, this.specs);
+    if (!spec) {
+      return {
+        available: false,
+        diagnostics: [],
+        formatted: "",
+        xmlBlock: "",
+        timedOut: false,
+      };
+    }
+
+    const workspaceDir = resolve(opts?.workspaceDir ?? process.cwd());
+    const pathCheck = classifyPath(filePath, workspaceDir, this.pathGuardOptions);
+    if (pathCheck.zone !== "workspace") {
+      throw new PathGuardError(pathCheck, "read");
+    }
+    const absFile = pathCheck.resolvedPath;
+    const uri = pathToFileURL(absFile).toString();
+
+    return this.enqueueUri(uri, async () => {
+      const entry = await this.ensureClient(workspaceDir, spec);
+      if (!entry) {
+        return {
+          available: false,
+          languageId: spec.languageId,
+          diagnostics: [],
+          formatted: "",
+          xmlBlock: "",
+          timedOut: false,
+        };
+      }
+
+      const timeoutMs = Math.max(10, opts?.timeoutMs ?? this.defaultTimeoutMs);
+      const maxDiagnostics = Math.max(
+        1,
+        Math.min(100, opts?.maxDiagnostics ?? this.defaultMaxDiagnostics),
+      );
+
+      const clientVersion = entry.client.getDocumentVersion(uri);
+      const trackedVersion = entry.openedVersions.get(uri);
+      const prevVersion =
+        trackedVersion !== undefined && clientVersion !== undefined
+          ? Math.max(trackedVersion, clientVersion)
+          : (trackedVersion ?? clientVersion);
+      const targetVersion = prevVersion === undefined ? 1 : prevVersion + 1;
+      entry.openedVersions.set(uri, targetVersion);
+
+      let timedOut = false;
+      let rawDiagnostics: LspDiagnostic[] = [];
+
+      const waitForDiag = new Promise<LspDiagnostic[]>((resolveDiag) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const unsub = entry.client.onDiagnostics((diagUri, diags, diagVersion) => {
+          if (diagUri !== uri || settled) return;
+          if (diagVersion !== undefined && diagVersion !== targetVersion) {
+            if (diagVersion < targetVersion) {
+              return;
+            }
+          }
+          settled = true;
+          if (timer) clearTimeout(timer);
+          unsub();
+          resolveDiag(diags);
+        });
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          timedOut = true;
+          unsub();
+          const cachedVersion = entry.client.getDiagnosticsVersion(uri);
+          if (cachedVersion !== undefined && cachedVersion < targetVersion) {
+            resolveDiag([]);
+            return;
+          }
+          resolveDiag(entry.client.getDiagnostics(uri));
+        }, timeoutMs);
+        timer.unref?.();
+      });
+
+      if (prevVersion === undefined) {
+        entry.client.didOpen({
+          uri,
+          languageId: spec.languageId,
+          version: targetVersion,
+          text: content,
+        });
+      } else {
+        entry.client.didChange({
+          uri,
+          version: targetVersion,
+          text: content,
+        });
+      }
+      entry.client.didSave(uri, content);
+
+      rawDiagnostics = await waitForDiag;
+
+      const realWorkspaceDir = classifyPath(
+        ".",
+        workspaceDir,
+        this.pathGuardOptions,
+      ).resolvedPath;
+      const relDisplay = relative(realWorkspaceDir, absFile) || absFile;
+      const errorsOnly = rawDiagnostics
+        .filter((d) => d.severity === undefined || d.severity === 1)
+        .slice(0, maxDiagnostics)
+        .map<FormattedLspDiagnostic>((d) => ({
+          filePath: relDisplay,
+          line: d.range.start.line + 1,
+          column: d.range.start.character + 1,
+          severity: d.severity ?? 1,
+          message: d.message,
+          ...(d.code !== undefined ? { code: d.code } : {}),
+          ...(d.source !== undefined ? { source: d.source } : {}),
+        }));
+
+      const formatted = errorsOnly
+        .map((d) => `${d.filePath}:${d.line}:${d.column} ${d.message}`)
+        .join("\n");
+      const xmlBlock =
+        formatted.length > 0
+          ? `<new_diagnostics>\n${formatted}\n</new_diagnostics>`
+          : "";
+
+      return {
+        available: true,
+        languageId: spec.languageId,
+        diagnostics: errorsOnly,
+        formatted,
+        xmlBlock,
+        timedOut,
+      };
+    });
+  }
+
+  /** Returns currently cached error/warning diagnostics across active servers for a workspace. */
+  getWorkspaceDiagnostics(workspaceDir: string): FormattedLspDiagnostic[] {
+    const absWorkspace = resolve(workspaceDir);
+    const realWorkspaceDir = classifyPath(
+      ".",
+      absWorkspace,
+      this.pathGuardOptions,
+    ).resolvedPath;
+    const out: FormattedLspDiagnostic[] = [];
+    for (const entry of this.pool.values()) {
+      if (entry.workspaceDir !== absWorkspace) continue;
+      const all = entry.client.getAllDiagnostics();
+      for (const [uri, list] of Object.entries(all)) {
+        const fsPath = uriToFsPath(uri);
+        const check = classifyPath(fsPath, absWorkspace, this.pathGuardOptions);
+        if (check.zone !== "workspace") {
+          continue;
+        }
+        const displayPath = uri.startsWith("file://")
+          ? relative(realWorkspaceDir, check.resolvedPath) || uri
+          : uri;
+        for (const d of list) {
+          out.push({
+            filePath: displayPath,
+            line: d.range.start.line + 1,
+            column: d.range.start.character + 1,
+            severity: d.severity ?? 1,
+            message: d.message,
+            ...(d.code !== undefined ? { code: d.code } : {}),
+            ...(d.source !== undefined ? { source: d.source } : {}),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  async shutdownAll(): Promise<void> {
+    const entries = Array.from(this.pool.values());
+    this.pool.clear();
+    for (const entry of entries) {
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+      await entry.client.shutdown().catch(() => {});
     }
   }
 }

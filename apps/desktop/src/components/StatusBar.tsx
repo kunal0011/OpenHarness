@@ -1,82 +1,68 @@
 import React from "react";
-import { GitBranch, Shield, TerminalSquare } from "lucide-react";
+import { Activity, TerminalSquare } from "lucide-react";
 import type { ConnectionState } from "../lib/daemon-client";
 import type { ApprovalMode, GitStatusInfo } from "../lib/types";
+import { Icon } from "./Icon";
 
 export interface StatusBarProps {
+  visible?: boolean;
   connectionState: ConnectionState;
-  gitStatus: GitStatusInfo;
-  modelId: string;
-  mode: ApprovalMode;
+  gitStatus?: GitStatusInfo;
+  modelId?: string;
+  mode?: ApprovalMode;
+  runningTasksCount?: number;
   activeFilePath?: string;
   activeLanguage?: string;
   cursor?: { line: number; column: number };
   onToggleTerminal: () => void;
-  onOpenPalette: () => void;
+  onOpenTasks?: () => void;
+  onOpenPalette?: () => void;
 }
 
+/**
+ * Developer-mode StatusBar (E09-S01):
+ * Hidden by default (`visible === false`); when enabled in Settings -> Advanced,
+ * shows only non-duplicated facts: unhealthy connection indicator, running task count,
+ * and terminal toggle.
+ */
 export const StatusBar = React.memo(function StatusBar({
+  visible = true,
   connectionState,
-  gitStatus,
-  modelId,
-  mode,
-  activeFilePath,
-  activeLanguage,
-  cursor,
+  runningTasksCount = 0,
   onToggleTerminal,
-  onOpenPalette,
-}: StatusBarProps): React.JSX.Element {
-  return (
-    <footer className="statusbar" aria-label="Workbench Status Bar">
-      <div className="statusbar-left">
-        <span className={`statusbar-item status-conn is-${connectionState}`}>
-          ● {connectionState === "connected" ? "Braid Daemon Ready" : connectionState}
-        </span>
+  onOpenTasks,
+}: StatusBarProps): React.JSX.Element | null {
+  if (!visible) return null;
 
-        {gitStatus.isGitRepo && gitStatus.branch && (
-          <span className="statusbar-item">
-            <GitBranch size={11} />
-            <span>{gitStatus.branch}*</span>
-            {gitStatus.files.length > 0 && (
-              <span>({gitStatus.files.length})</span>
-            )}
+  return (
+    <footer className="statusbar" aria-label="Developer Status Bar">
+      <div className="statusbar-left">
+        {connectionState !== "connected" && (
+          <span className={`statusbar-item status-conn is-${connectionState}`}>
+            ● Daemon {connectionState}
           </span>
         )}
-
         <button
           type="button"
           className="statusbar-btn"
           onClick={onToggleTerminal}
         >
-          <TerminalSquare size={11} />
+          <Icon icon={TerminalSquare} size="meta" />
           <span>Terminal</span>
         </button>
       </div>
 
       <div className="statusbar-right">
-        {activeFilePath && cursor && (
-          <span className="statusbar-item">
-            Ln {cursor.line}, Col {cursor.column}
-          </span>
+        {runningTasksCount > 0 && onOpenTasks && (
+          <button
+            type="button"
+            className="statusbar-btn"
+            onClick={onOpenTasks}
+          >
+            <Icon icon={Activity} size="meta" />
+            <span>{runningTasksCount} running</span>
+          </button>
         )}
-        {activeLanguage && (
-          <span className="statusbar-item">{activeLanguage}</span>
-        )}
-        <button
-          type="button"
-          className="statusbar-btn"
-          onClick={onOpenPalette}
-        >
-          <Shield size={11} />
-          <span>{mode}</span>
-        </button>
-        <button
-          type="button"
-          className="statusbar-btn"
-          onClick={onOpenPalette}
-        >
-          <span>{modelId}</span>
-        </button>
       </div>
     </footer>
   );

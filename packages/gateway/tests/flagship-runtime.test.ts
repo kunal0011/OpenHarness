@@ -146,7 +146,7 @@ describe("Flagship Harness Runtime & Gateway Control Plane", () => {
       body: JSON.stringify({ mode: "plan", sessionId: "s-flag" }),
     });
     expect(planRes.status).toBe(200);
-    expect(engine.getPlanMode()).toBe("plan");
+    expect(engine.getPlanMode("s-flag")).toBe("plan");
 
     await fetch(`${url}/api/sessions`, {
       method: "POST",

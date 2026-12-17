@@ -159,12 +159,26 @@ if [[ "${PUSH_SANDBOX_IMAGE:-false}" == "true" ]]; then
   docker push "${SANDBOX_IMAGE}"
 fi
 
-echo "==> Packaging and uploading budget-guard Cloud Function source..."
+echo "==> Building, packaging, and uploading budget-guard Cloud Function source..."
+TMP_STAGE="$(mktemp -d -t budget-guard-stage-XXXXXX)"
 TMP_ZIP="$(mktemp -t budget-guard-XXXXXX.zip)"
-trap 'rm -f "${TMP_ZIP}"' EXIT
+trap 'rm -rf "${TMP_STAGE}" "${TMP_ZIP}"' EXIT
+bun build "${REPO_ROOT}/deploy/budget-guard/index.ts" \
+  --target=node \
+  --format=esm \
+  --outfile="${TMP_STAGE}/index.js"
+bun -e '
+  const fs = require("node:fs");
+  const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  pkg.main = "./index.js";
+  pkg.type = "module";
+  pkg.engines = { node: "20" };
+  delete pkg.scripts;
+  fs.writeFileSync(process.argv[2], JSON.stringify(pkg, null, 2) + "\n");
+' "${REPO_ROOT}/deploy/budget-guard/package.json" "${TMP_STAGE}/package.json"
 (
-  cd "${REPO_ROOT}/deploy/budget-guard"
-  zip -q -r "${TMP_ZIP}" package.json index.ts
+  cd "${TMP_STAGE}"
+  zip -q -r "${TMP_ZIP}" package.json index.js
 )
 gcloud storage cp "${TMP_ZIP}" "gs://${TF_STATE_BUCKET}/${BUDGET_GUARD_ZIP_OBJECT}" --quiet
 

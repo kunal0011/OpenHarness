@@ -1,10 +1,24 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
 import type { DiffHunk } from "@harness/core";
+import { classifyPath, type PathGuardOptions } from "@harness/sandbox";
 import { z } from "zod";
 import { computeUnifiedDiff } from "../diff-utils";
 import { computeFileHash, type FileTime } from "../file-time";
 import { defineTool } from "../tool";
+import {
+  countDiffChanges,
+  type PostEditDiagnosticsHook,
+  type PostEditDiagnosticsResult,
+  type PreEditBackupHook,
+} from "./edit";
+import {
+  assertNotSymlinkTarget,
+  assertPathAuthorized,
+  invokeBeforeWriteHooks,
+  type AcquireFileLockHook,
+  type BeforeWriteFileHook,
+  type PathAccessAuthorizer,
+} from "./read";
 import {
   HashlineMismatchError,
   computeLineHash,
@@ -40,6 +54,23 @@ export interface HashlineEditOutput {
   preview: string;
   unifiedDiff: string;
   hunks: DiffHunk[];
+  additions: number;
+  deletions: number;
+  diagnostics?: PostEditDiagnosticsResult["diagnostics"];
+  diagnosticsXml?: string;
+}
+
+export interface HashlineEditToolOptions {
+  pathGuardOptions?: PathGuardOptions;
+  authorizePath?: PathAccessAuthorizer;
+  /** Pre-edit backup hook (e.g. `FileHistory.recordBeforeEdit`). */
+  onBeforeEdit?: PreEditBackupHook;
+  /** Post-edit compiler/LSP diagnostics hook (bounded timeout, non-blocking on error). */
+  onAfterEdit?: PostEditDiagnosticsHook;
+  /** Optional write-guard / file-lock hook invoked before mutating files. */
+  onBeforeWriteFile?: BeforeWriteFileHook;
+  /** Optional file-lock acquisition hook invoked before mutating files. */
+  acquireFileLock?: AcquireFileLockHook;
 }
 
 interface ResolvedEdit {
@@ -144,12 +175,16 @@ function assertNoOverlappingEdits(sortedAscending: readonly ResolvedEdit[]): voi
   }
 }
 
-export function createHashlineEditTool(fileTime: FileTime) {
+export function createHashlineEditTool(
+  fileTime: FileTime,
+  options?: HashlineEditToolOptions,
+) {
   return defineTool({
     name: "hashline_edit",
     description:
       "Apply hash-anchored line edits (`L<line>:<hash4>`) to a previously read file, guarded by FileTime staleness verification and per-file locking.",
     inputSchema: hashlineEditInputSchema,
+    toolKind: "edit",
     isReadOnly: false,
     isConcurrencySafe: false,
     permission: "ask",
@@ -158,131 +193,191 @@ export function createHashlineEditTool(fileTime: FileTime) {
         throw new Error("hashline_edit aborted");
       }
 
-      const filePath = resolve(context.workspaceDir, input.path);
+      const pathCheck = classifyPath(
+        input.path,
+        context.workspaceDir,
+        options?.pathGuardOptions,
+      );
+      await assertPathAuthorized(
+        pathCheck,
+        "write",
+        context,
+        options?.authorizePath,
+      );
+
+      const filePath = pathCheck.resolvedPath;
       const resolvedEdits = input.edits.map(resolveEditSpec);
 
-      return await fileTime.assertAndLock(filePath, async () => {
-        const rawText = await readFile(filePath, "utf8");
-        const { lines, eol, hadTrailingNewline } =
-          splitPreservingNewline(rawText);
+      return await fileTime.assertAndLock(
+        filePath,
+        async () => {
+          await assertNotSymlinkTarget(filePath, pathCheck, "write");
+          const releaseLock = await invokeBeforeWriteHooks(
+            filePath,
+            context,
+            options,
+          );
+          try {
+            const rawText = await readFile(filePath, "utf8");
+            const { lines, eol, hadTrailingNewline } =
+              splitPreservingNewline(rawText);
 
-        for (const edit of resolvedEdits) {
-          if (edit.startLine > lines.length) {
-            throw new HashlineMismatchError({
-              filePath,
-              line: edit.startLine,
-              expectedHash: edit.startHash,
-              message: `Line ${edit.startLine} is out of range (file has ${lines.length} lines)`,
+            for (const edit of resolvedEdits) {
+              if (edit.startLine > lines.length) {
+                throw new HashlineMismatchError({
+                  filePath,
+                  line: edit.startLine,
+                  expectedHash: edit.startHash,
+                  message: `Line ${edit.startLine} is out of range (file has ${lines.length} lines)`,
+                });
+              }
+
+              const startText = lines[edit.startLine - 1]!;
+              const actualStartHash = computeLineHash(startText);
+              if (!hashesMatch(edit.startHash, actualStartHash)) {
+                throw new HashlineMismatchError({
+                  filePath,
+                  line: edit.startLine,
+                  expectedHash: edit.startHash,
+                  actualHash: actualStartHash,
+                  message: `Hash mismatch at line ${edit.startLine} of "${filePath}": expected ${edit.startHash}, got ${actualStartHash} ("${startText}")`,
+                });
+              }
+
+              if (edit.endLine !== edit.startLine) {
+                if (edit.endLine > lines.length) {
+                  throw new HashlineMismatchError({
+                    filePath,
+                    line: edit.endLine,
+                    expectedHash: edit.endHash,
+                    message: `End line ${edit.endLine} is out of range (file has ${lines.length} lines)`,
+                  });
+                }
+                const endText = lines[edit.endLine - 1]!;
+                const actualEndHash = computeLineHash(endText);
+                if (!hashesMatch(edit.endHash, actualEndHash)) {
+                  throw new HashlineMismatchError({
+                    filePath,
+                    line: edit.endLine,
+                    expectedHash: edit.endHash,
+                    actualHash: actualEndHash,
+                    message: `Hash mismatch at end line ${edit.endLine} of "${filePath}": expected ${edit.endHash}, got ${actualEndHash} ("${endText}")`,
+                  });
+                }
+              }
+            }
+
+            const opOrder = (op: ResolvedEdit["operation"]): number => {
+              if (op === "insert_before") return 0;
+              if (op === "replace" || op === "delete") return 1;
+              return 2;
+            };
+
+            const sortedAsc = [...resolvedEdits].sort((a, b) => {
+              if (a.startLine !== b.startLine) {
+                return a.startLine - b.startLine;
+              }
+              return opOrder(a.operation) - opOrder(b.operation);
             });
-          }
+            assertNoOverlappingEdits(sortedAsc);
 
-          const startText = lines[edit.startLine - 1]!;
-          const actualStartHash = computeLineHash(startText);
-          if (!hashesMatch(edit.startHash, actualStartHash)) {
-            throw new HashlineMismatchError({
-              filePath,
-              line: edit.startLine,
-              expectedHash: edit.startHash,
-              actualHash: actualStartHash,
-              message: `Hash mismatch at line ${edit.startLine} of "${filePath}": expected ${edit.startHash}, got ${actualStartHash} ("${startText}")`,
-            });
-          }
+            const nextLines = [...lines];
+            // Apply bottom-up so earlier line indices remain stable.
+            for (let i = sortedAsc.length - 1; i >= 0; i -= 1) {
+              const edit = sortedAsc[i]!;
+              const startIdx = edit.startLine - 1;
+              const span = edit.endLine - edit.startLine + 1;
 
-          if (edit.endLine !== edit.startLine) {
-            if (edit.endLine > lines.length) {
-              throw new HashlineMismatchError({
+              if (edit.operation === "replace") {
+                nextLines.splice(startIdx, span, ...edit.replacementLines);
+              } else if (edit.operation === "delete") {
+                nextLines.splice(startIdx, span);
+              } else if (edit.operation === "insert_before") {
+                nextLines.splice(startIdx, 0, ...edit.replacementLines);
+              } else if (edit.operation === "insert_after") {
+                nextLines.splice(startIdx + 1, 0, ...edit.replacementLines);
+              }
+            }
+
+            const updatedText = joinPreservingNewline(
+              nextLines,
+              eol,
+              hadTrailingNewline,
+            );
+            if (options?.onBeforeEdit) {
+              await options.onBeforeEdit({
+                sessionId: context.sessionId,
+                turnId: context.turnId,
                 filePath,
-                line: edit.endLine,
-                expectedHash: edit.endHash,
-                message: `End line ${edit.endLine} is out of range (file has ${lines.length} lines)`,
               });
             }
-            const endText = lines[edit.endLine - 1]!;
-            const actualEndHash = computeLineHash(endText);
-            if (!hashesMatch(edit.endHash, actualEndHash)) {
-              throw new HashlineMismatchError({
-                filePath,
-                line: edit.endLine,
-                expectedHash: edit.endHash,
-                actualHash: actualEndHash,
-                message: `Hash mismatch at end line ${edit.endLine} of "${filePath}": expected ${edit.endHash}, got ${actualEndHash} ("${endText}")`,
-              });
+
+            const { unifiedDiff, hunks } = computeUnifiedDiff(
+              filePath,
+              rawText,
+              updatedText,
+            );
+            const { additions, deletions } = countDiffChanges(hunks);
+            await assertNotSymlinkTarget(filePath, pathCheck, "write");
+            await writeFile(filePath, updatedText, "utf8");
+
+            context.emit?.({
+              type: "diff.proposed",
+              sessionId: context.sessionId,
+              turnId: context.turnId,
+              toolCallId: context.toolCallId,
+              path: filePath,
+              before: rawText,
+              after: updatedText,
+              unifiedDiff,
+              hunks,
+              additions,
+              deletions,
+              timestamp: Date.now(),
+            });
+
+            let postDiag: PostEditDiagnosticsResult | null | undefined;
+            if (options?.onAfterEdit) {
+              try {
+                postDiag = await options.onAfterEdit({
+                  workspaceDir: context.workspaceDir,
+                  filePath,
+                  content: updatedText,
+                });
+              } catch {
+                // Never fail a completed hashline edit due to LSP errors
+              }
             }
+
+            const fileHash = computeFileHash(updatedText);
+            const preview = nextLines
+              .slice(0, 40)
+              .map((lineText, idx) => formatHashline(idx + 1, lineText, true))
+              .join("\n");
+
+            return {
+              path: filePath,
+              editsApplied: resolvedEdits.length,
+              totalLines: nextLines.length,
+              fileHash,
+              preview,
+              unifiedDiff,
+              hunks,
+              additions,
+              deletions,
+              ...(postDiag && postDiag.diagnostics.length > 0
+                ? {
+                    diagnostics: postDiag.diagnostics,
+                    ...(postDiag.xmlBlock ? { diagnosticsXml: postDiag.xmlBlock } : {}),
+                  }
+                : {}),
+            };
+          } finally {
+            await releaseLock();
           }
-        }
-
-        const opOrder = (op: ResolvedEdit["operation"]): number => {
-          if (op === "insert_before") return 0;
-          if (op === "replace" || op === "delete") return 1;
-          return 2;
-        };
-
-        const sortedAsc = [...resolvedEdits].sort((a, b) => {
-          if (a.startLine !== b.startLine) {
-            return a.startLine - b.startLine;
-          }
-          return opOrder(a.operation) - opOrder(b.operation);
-        });
-        assertNoOverlappingEdits(sortedAsc);
-
-        const nextLines = [...lines];
-        // Apply bottom-up so earlier line indices remain stable.
-        for (let i = sortedAsc.length - 1; i >= 0; i -= 1) {
-          const edit = sortedAsc[i]!;
-          const startIdx = edit.startLine - 1;
-          const span = edit.endLine - edit.startLine + 1;
-
-          if (edit.operation === "replace") {
-            nextLines.splice(startIdx, span, ...edit.replacementLines);
-          } else if (edit.operation === "delete") {
-            nextLines.splice(startIdx, span);
-          } else if (edit.operation === "insert_before") {
-            nextLines.splice(startIdx, 0, ...edit.replacementLines);
-          } else if (edit.operation === "insert_after") {
-            nextLines.splice(startIdx + 1, 0, ...edit.replacementLines);
-          }
-        }
-
-        const updatedText = joinPreservingNewline(
-          nextLines,
-          eol,
-          hadTrailingNewline,
-        );
-        const { unifiedDiff, hunks } = computeUnifiedDiff(
-          filePath,
-          rawText,
-          updatedText,
-        );
-        await writeFile(filePath, updatedText, "utf8");
-
-        context.emit?.({
-          type: "diff.proposed",
-          sessionId: context.sessionId,
-          turnId: context.turnId,
-          path: filePath,
-          before: rawText,
-          after: updatedText,
-          unifiedDiff,
-          hunks,
-          timestamp: Date.now(),
-        });
-
-        const fileHash = computeFileHash(updatedText);
-        const preview = nextLines
-          .slice(0, 40)
-          .map((lineText, idx) => formatHashline(idx + 1, lineText, true))
-          .join("\n");
-
-        return {
-          path: filePath,
-          editsApplied: resolvedEdits.length,
-          totalLines: nextLines.length,
-          fileHash,
-          preview,
-          unifiedDiff,
-          hunks,
-        };
-      });
+        },
+        { sessionId: context.sessionId },
+      );
     },
   });
 }

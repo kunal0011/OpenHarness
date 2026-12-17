@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Unsubscribe } from "@harness/core";
 import type {
   ChannelAdapter,
@@ -8,6 +9,49 @@ import type {
   OutboundTarget,
 } from "@harness/gateway";
 import { ChunkedStreamer, PLATFORM_CHAR_LIMITS } from "./chunker";
+
+export interface VerifySlackSignatureInput {
+  signingSecret: string;
+  timestamp: string | null | undefined;
+  rawBody: string | Uint8Array;
+  signature: string | null | undefined;
+  /** Maximum clock skew / replay window in seconds (default: 300s = 5 min). */
+  maxAgeSeconds?: number;
+  nowSeconds?: number;
+}
+
+/**
+ * Verifies a Slack Events API `X-Slack-Signature` (`v0=<hmac-sha256>`) using
+ * constant-time comparison and replay timestamp window validation. Fails closed.
+ */
+export function verifySlackSignature(input: VerifySlackSignatureInput): boolean {
+  const { signingSecret, timestamp, rawBody, signature } = input;
+  if (!signingSecret || !timestamp || !signature) {
+    return false;
+  }
+  const tsNum = Number(timestamp);
+  if (!Number.isFinite(tsNum) || tsNum <= 0) {
+    return false;
+  }
+  const maxAge = input.maxAgeSeconds ?? 300;
+  const nowSec = input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - tsNum) > maxAge) {
+    return false;
+  }
+  const bodyStr =
+    typeof rawBody === "string"
+      ? rawBody
+      : Buffer.from(rawBody).toString("utf8");
+  const baseString = `v0:${timestamp}:${bodyStr}`;
+  const expected = `v0=${createHmac("sha256", signingSecret).update(baseString, "utf8").digest("hex")}`;
+
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const actualBuf = Buffer.from(signature.trim(), "utf8");
+  if (expectedBuf.byteLength !== actualBuf.byteLength) {
+    return false;
+  }
+  return timingSafeEqual(expectedBuf, actualBuf);
+}
 
 export interface SlackEvent {
   type: "message" | "app_mention" | string;
@@ -40,31 +84,79 @@ export interface SlackAdapterOptions {
   apiBaseUrl?: string;
   /** Injectable transport for Bolt/Socket Mode or deterministic unit tests. */
   transport?: SlackTransport;
+  /** Slack App Signing Secret used to verify `X-Slack-Signature` webhooks. */
+  signingSecret?: string;
+  /** Injectable `fetch` for built-in Web API transport. */
+  fetchFn?: typeof fetch;
   /** Override max chunk length (default: 4000). */
   maxChunkLength?: number;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolveWait) => {
+    const t = setTimeout(resolveWait, ms);
+    (t as { unref?: () => void }).unref?.();
+  });
 }
 
 function createFetchSlackTransport(
   botToken: string,
   apiBaseUrl: string,
+  fetchFn: typeof fetch = globalThis.fetch,
 ): SlackTransport {
   const base = apiBaseUrl.replace(/\/+$/, "");
   return {
     async postMessage(payload: SlackOutboundPayload): Promise<void> {
-      const res = await fetch(`${base}/chat.postMessage`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          authorization: `Bearer ${botToken}`,
-        },
-        body: JSON.stringify({
-          channel: payload.channel,
-          text: payload.text,
-          ...(payload.threadTs ? { thread_ts: payload.threadTs } : {}),
-        }),
+      const bodyStr = JSON.stringify({
+        channel: payload.channel,
+        text: payload.text,
+        ...(payload.threadTs ? { thread_ts: payload.threadTs } : {}),
       });
-      if (!res.ok) {
-        throw new Error(`Slack chat.postMessage failed with HTTP ${res.status}`);
+      const maxAttempts = 2;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const res = await fetchFn(`${base}/chat.postMessage`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            authorization: `Bearer ${botToken}`,
+          },
+          body: bodyStr,
+        });
+
+        if (res.status === 429) {
+          const retryAfterRaw = res.headers.get("retry-after");
+          const retryAfterSec =
+            retryAfterRaw !== null ? Number(retryAfterRaw.trim()) : Number.NaN;
+          if (
+            attempt === 0 &&
+            Number.isFinite(retryAfterSec) &&
+            retryAfterSec >= 0 &&
+            retryAfterSec <= 2
+          ) {
+            await sleepMs(Math.max(10, Math.ceil(retryAfterSec * 1000)));
+            continue;
+          }
+          throw new Error(
+            `Slack chat.postMessage rate limited (HTTP 429${
+              retryAfterRaw ? `, retry-after: ${retryAfterRaw}` : ""
+            })`,
+          );
+        }
+
+        if (!res.ok) {
+          throw new Error(`Slack chat.postMessage failed with HTTP ${res.status}`);
+        }
+
+        const rawText = await res.text();
+        if (rawText.trim().length > 0) {
+          const parsed = JSON.parse(rawText) as { ok?: boolean; error?: string } | null;
+          if (parsed && typeof parsed === "object" && parsed.ok === false) {
+            throw new Error(
+              `Slack chat.postMessage failed: ${parsed.error ?? "unknown_error"}`,
+            );
+          }
+        }
+        return;
       }
     },
   };
@@ -95,12 +187,14 @@ export class SlackAdapter implements ChannelAdapter {
 
   private readonly transport: SlackTransport;
   private readonly chunker: ChunkedStreamer;
+  private readonly signingSecret?: string;
   private readonly handlers = new Set<InboundMessageHandler>();
   private readonly peerChannels = new Map<string, string>();
   private started = false;
 
   constructor(options: SlackAdapterOptions = {}) {
     this.id = options.id ?? "slack";
+    this.signingSecret = options.signingSecret;
     this.chunker = new ChunkedStreamer(
       options.maxChunkLength ?? PLATFORM_CHAR_LIMITS.slack,
     );
@@ -111,6 +205,7 @@ export class SlackAdapter implements ChannelAdapter {
       this.transport = createFetchSlackTransport(
         options.botToken,
         options.apiBaseUrl ?? "https://slack.com/api",
+        options.fetchFn,
       );
     } else {
       throw new Error("SlackAdapter requires either a transport or a botToken");
@@ -138,6 +233,36 @@ export class SlackAdapter implements ChannelAdapter {
     return () => {
       this.handlers.delete(handler);
     };
+  }
+
+  /** Verifies an incoming Slack webhook request against `signingSecret`. Fails closed. */
+  verifyWebhookSignature(
+    rawBody: string | Uint8Array,
+    headers: Headers | Record<string, string | undefined>,
+    nowSeconds?: number,
+  ): boolean {
+    if (!this.signingSecret) {
+      return false;
+    }
+    const getHeader = (name: string): string | null => {
+      if (headers instanceof Headers) {
+        return headers.get(name);
+      }
+      const lower = name.toLowerCase();
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === lower) {
+          return v ?? null;
+        }
+      }
+      return null;
+    };
+    return verifySlackSignature({
+      signingSecret: this.signingSecret,
+      timestamp: getHeader("x-slack-request-timestamp"),
+      signature: getHeader("x-slack-signature"),
+      rawBody,
+      nowSeconds,
+    });
   }
 
   /** Processes an incoming Slack event and forwards non-bot messages to Gateway. */

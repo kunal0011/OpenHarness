@@ -1,12 +1,15 @@
 import type {
   EventBus,
   JsonlEntryLike,
+  MaybePromise,
   RewindScope,
   SessionId,
   TranscriptTreeLike,
 } from "@harness/core";
+import type { FileBackupRecord, FileHistory } from "./file-history";
 import type { ShadowGit } from "./shadow-git";
 import type { CheckpointRecord, SqliteStore } from "./sqlite-store";
+import type { StorageAdapter } from "./storage-adapter";
 
 export type ShadowLockRunner = <T>(
   shadowGit: ShadowGit | undefined,
@@ -22,10 +25,14 @@ export interface LaneLockLike {
 }
 
 export interface CheckpointManagerOptions {
-  store: SqliteStore;
+  store: StorageAdapter | SqliteStore;
   tree?: TranscriptTreeLike;
-  getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
   shadowGit?: ShadowGit;
+  /** Optional content-addressed pre-edit FileHistory for non-destructive workspace rewind (E13-S01). */
+  fileHistory?: FileHistory;
+  /** Optional callback invalidating `FileTime` caches after workspace rewind/redo. */
+  invalidateFileTime?: (sessionId: SessionId, paths: readonly string[]) => void;
   runWithShadowLock?: ShadowLockRunner;
   laneScheduler?: LaneLockLike;
   eventBus?: EventBus;
@@ -64,6 +71,7 @@ interface RedoStackEntry {
   headEntryId: string | null;
   workspaceCommitHash: string | null;
   checkpointId: string | null;
+  fileSnapshots?: FileBackupRecord[];
 }
 
 interface FtsEntry {
@@ -168,13 +176,20 @@ function findLatestCheckpointOnBranch(
 /**
  * Coordinates atomic turn checkpoints, point-in-time `/rewind` (`both`,
  * `conversation`, `workspace`), non-destructive redo, and `/fork` branching
- * across `SqliteStore`, `JsonlTree`, `ShadowGit`, and `EventBus`.
+ * across `StorageAdapter`/`SqliteStore`, `JsonlTree`, `ShadowGit`, and `EventBus`.
  */
 export class CheckpointManager {
-  private readonly store: SqliteStore;
+  private readonly store: StorageAdapter | SqliteStore;
   private readonly tree?: TranscriptTreeLike;
-  private readonly getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  private readonly getTree?: (
+    sessionId: SessionId,
+  ) => MaybePromise<TranscriptTreeLike>;
   private readonly shadowGit?: ShadowGit;
+  private readonly fileHistory?: FileHistory;
+  private readonly invalidateFileTime?: (
+    sessionId: SessionId,
+    paths: readonly string[],
+  ) => void;
   private readonly externalShadowLock?: ShadowLockRunner;
   private readonly laneScheduler?: LaneLockLike;
   private readonly eventBus?: EventBus;
@@ -187,28 +202,32 @@ export class CheckpointManager {
     this.tree = options.tree;
     this.getTree = options.getTree;
     this.shadowGit = options.shadowGit;
+    this.fileHistory = options.fileHistory;
+    this.invalidateFileTime = options.invalidateFileTime;
     this.externalShadowLock = options.runWithShadowLock;
     this.laneScheduler = options.laneScheduler;
     this.eventBus = options.eventBus;
     this.workspaceDir = options.workspaceDir;
   }
 
-  private resolveTree(sessionId: SessionId): TranscriptTreeLike | undefined {
+  private async resolveTree(
+    sessionId: SessionId,
+  ): Promise<TranscriptTreeLike | undefined> {
     if (this.getTree) {
-      return this.getTree(sessionId);
+      return await this.getTree(sessionId);
     }
     return this.tree;
   }
 
-  private resolveWorkspaceDir(
+  private async resolveWorkspaceDir(
     sessionId: SessionId,
     explicit?: string,
-  ): string | undefined {
-    return (
-      explicit ??
-      this.store.getSession(sessionId)?.workspaceDir ??
-      this.workspaceDir
-    );
+  ): Promise<string | undefined> {
+    if (explicit !== undefined) {
+      return explicit;
+    }
+    const session = await this.store.getSession(sessionId);
+    return session?.workspaceDir ?? this.workspaceDir;
   }
 
   private withShadowLock<T>(task: () => Promise<T>): Promise<T> {
@@ -245,7 +264,7 @@ export class CheckpointManager {
     input: CreateCheckpointInput,
   ): Promise<CheckpointRecord> {
     const checkpointId = crypto.randomUUID();
-    const workspaceDir = this.resolveWorkspaceDir(
+    const workspaceDir = await this.resolveWorkspaceDir(
       input.sessionId,
       input.workspaceDir,
     );
@@ -253,6 +272,9 @@ export class CheckpointManager {
     const postHash = input.postTurnCommitHash ?? null;
 
     let filesChanged: string[] = [];
+    if (this.fileHistory) {
+      filesChanged = this.fileHistory.tagCheckpoint(input.sessionId, checkpointId);
+    }
     if (this.shadowGit) {
       await this.withShadowLock(async () => {
         if (postHash) {
@@ -271,13 +293,14 @@ export class CheckpointManager {
             postHash,
             workspaceDir,
           );
-          filesChanged = diff.filesChanged;
+          const merged = new Set([...filesChanged, ...diff.filesChanged]);
+          filesChanged = Array.from(merged);
         }
       });
     }
 
-    const tree = this.resolveTree(input.sessionId);
-    const existingBranch = tree ? tree.getBranch(input.entryId) : [];
+    const tree = await this.resolveTree(input.sessionId);
+    const existingBranch = tree ? await tree.getBranch(input.entryId) : [];
     const parentCheckpointId =
       input.parentCheckpointId !== undefined
         ? (input.parentCheckpointId ?? null)
@@ -285,7 +308,7 @@ export class CheckpointManager {
 
     let persistedEntryId = input.entryId;
     if (tree && existingBranch.length > 0) {
-      const checkpointEntry = tree.appendEntry(input.entryId, {
+      const checkpointEntry = await tree.appendEntry(input.entryId, {
         type: "checkpoint",
         checkpointId,
         preTurnCommitHash: preHash,
@@ -294,12 +317,12 @@ export class CheckpointManager {
         promptPreview: input.promptPreview,
       });
       persistedEntryId = checkpointEntry.id;
-      this.store.updateSession(input.sessionId, {
+      await this.store.updateSession(input.sessionId, {
         headEntryId: checkpointEntry.id,
       });
     }
 
-    const record = this.store.insertCheckpoint({
+    const record = await this.store.insertCheckpoint({
       id: checkpointId,
       sessionId: input.sessionId,
       entryId: persistedEntryId,
@@ -311,6 +334,7 @@ export class CheckpointManager {
     });
 
     this.redoStacks.delete(input.sessionId);
+    await this.store.clearCheckpointRedo(input.sessionId);
 
     this.eventBus?.emit({
       type: "checkpoint.created",
@@ -325,16 +349,16 @@ export class CheckpointManager {
   }
 
   /** Lists checkpoints for `sessionId` in chronological order. */
-  listCheckpoints(sessionId: SessionId): CheckpointRecord[] {
-    return this.store.listCheckpoints(sessionId);
+  async listCheckpoints(sessionId: SessionId): Promise<CheckpointRecord[]> {
+    return await this.store.listCheckpoints(sessionId);
   }
 
-  private resolvePreRewindCheckpointId(
+  private async resolvePreRewindCheckpointId(
     sessionId: SessionId,
     headEntryId: string | null,
     tree: TranscriptTreeLike | undefined,
-  ): string | null {
-    const checkpoints = this.store.listCheckpoints(sessionId);
+  ): Promise<string | null> {
+    const checkpoints = await this.store.listCheckpoints(sessionId);
     if (headEntryId) {
       const directMatch = checkpoints.find((cp) => cp.entryId === headEntryId);
       if (directMatch) {
@@ -342,7 +366,7 @@ export class CheckpointManager {
       }
       if (tree) {
         const fromBranch = findLatestCheckpointOnBranch(
-          tree.getBranch(headEntryId),
+          await tree.getBranch(headEntryId),
         );
         if (fromBranch) {
           return fromBranch;
@@ -364,8 +388,8 @@ export class CheckpointManager {
     scope: RewindScope = "both",
   ): Promise<RewindResult> {
     return this.withSessionLane(sessionId, async () => {
-      const target = this.store.getCheckpoint(targetCheckpointId);
-      const session = this.store.getSession(sessionId);
+      const target = await this.store.getCheckpoint(targetCheckpointId);
+      const session = await this.store.getSession(sessionId);
       const previousHeadEntryId = session?.headEntryId ?? null;
 
       if (!target || target.sessionId !== sessionId) {
@@ -377,66 +401,125 @@ export class CheckpointManager {
           previousHeadEntryId,
           newHeadEntryId: previousHeadEntryId,
           restoredCommitHash: null,
-          canRedo: (this.redoStacks.get(sessionId)?.length ?? 0) > 0,
+          canRedo:
+            (this.redoStacks.get(sessionId)?.length ?? 0) > 0 ||
+            (await this.store.getCheckpointRedoDepth(sessionId)) > 0,
           reason: `Checkpoint "${targetCheckpointId}" not found for session "${sessionId}"`,
         };
       }
 
-      const workspaceDir = this.resolveWorkspaceDir(sessionId);
-      const tree = this.resolveTree(sessionId);
+      const workspaceDir = await this.resolveWorkspaceDir(sessionId);
+      const tree = await this.resolveTree(sessionId);
       const currentCommitHash = this.shadowGit
         ? await this.withShadowLock(() =>
             this.shadowGit!.getHeadCommit(workspaceDir),
           )
         : null;
 
-      const preRewindCheckpointId = this.resolvePreRewindCheckpointId(
+      const preRewindCheckpointId = await this.resolvePreRewindCheckpointId(
         sessionId,
         previousHeadEntryId,
         tree,
       );
 
       const stack = this.redoStacks.get(sessionId) ?? [];
-      stack.push({
+      const redoEntry: RedoStackEntry = {
         headEntryId: previousHeadEntryId,
         workspaceCommitHash: currentCommitHash,
         checkpointId: preRewindCheckpointId,
-      });
-      this.redoStacks.set(sessionId, stack);
+      };
 
       let restoredCommitHash: string | null = null;
       if (scope === "workspace" || scope === "both") {
-        const targetCommit =
-          target.postTurnCommitHash ?? target.preTurnCommitHash;
-        if (this.shadowGit && targetCommit) {
-          const checkoutRes = await this.withShadowLock(() =>
-            this.shadowGit!.checkoutSnapshot(targetCommit, workspaceDir),
+        if (this.fileHistory) {
+          const allCheckpoints = await this.store.listCheckpoints(sessionId);
+          const targetIdx = allCheckpoints.findIndex(
+            (cp) => cp.id === targetCheckpointId,
           );
-          if (!checkoutRes.ok) {
-            stack.pop();
-            return {
-              ok: false,
-              sessionId,
-              targetCheckpointId,
-              scope,
-              previousHeadEntryId,
-              newHeadEntryId: previousHeadEntryId,
-              restoredCommitHash: null,
-              canRedo: stack.length > 0,
-              reason: `Failed to checkout snapshot ${targetCommit}`,
-            };
+          const afterIds =
+            targetIdx >= 0
+              ? allCheckpoints.slice(targetIdx + 1).map((cp) => cp.id)
+              : [];
+          const touchedSet = new Set<string>();
+          for (const cp of allCheckpoints.slice(Math.max(0, targetIdx + 1))) {
+            for (const f of cp.filesChanged) {
+              touchedSet.add(f);
+            }
           }
-          restoredCommitHash = checkoutRes.commitHash;
+          for (const b of this.fileHistory.listBackups(sessionId)) {
+            if (b.checkpointId === null || afterIds.includes(b.checkpointId)) {
+              touchedSet.add(b.filePath);
+            }
+          }
+          if (touchedSet.size > 0) {
+            const redoTag = crypto.randomUUID().slice(0, 12);
+            redoEntry.fileSnapshots = await this.fileHistory.snapshotFiles(
+              sessionId,
+              Array.from(touchedSet),
+              `redo-${redoTag}`,
+            );
+            this.fileHistory.saveRedoSnapshot(
+              sessionId,
+              redoTag,
+              redoEntry.fileSnapshots,
+            );
+            redoEntry.workspaceCommitHash = `fh:${redoTag}`;
+          }
+          await this.fileHistory.restoreToCheckpoint(
+            sessionId,
+            targetCheckpointId,
+            {
+              checkpointsAfterTarget: afterIds,
+              invalidateFileTime: this.invalidateFileTime,
+            },
+          );
+          restoredCommitHash =
+            target.postTurnCommitHash ?? target.preTurnCommitHash ?? "file-history";
+        } else {
+          const targetCommit =
+            target.postTurnCommitHash ?? target.preTurnCommitHash;
+          if (this.shadowGit && targetCommit) {
+            const checkoutRes = await this.withShadowLock(() =>
+              this.shadowGit!.checkoutSnapshot(targetCommit, workspaceDir),
+            );
+            if (!checkoutRes.ok) {
+              return {
+                ok: false,
+                sessionId,
+                targetCheckpointId,
+                scope,
+                previousHeadEntryId,
+                newHeadEntryId: previousHeadEntryId,
+                restoredCommitHash: null,
+                canRedo:
+                  stack.length > 0 ||
+                  (await this.store.getCheckpointRedoDepth(sessionId)) > 0,
+                reason: `Failed to checkout snapshot ${targetCommit}`,
+              };
+            }
+            restoredCommitHash = checkoutRes.commitHash;
+            if (this.invalidateFileTime && workspaceDir) {
+              const allCps = await this.store.listCheckpoints(sessionId);
+              const touched = allCps.flatMap((c) => c.filesChanged);
+              if (touched.length > 0) {
+                this.invalidateFileTime(sessionId, touched);
+              }
+            }
+          }
         }
       }
 
+      stack.push(redoEntry);
+      this.redoStacks.set(sessionId, stack);
+      await this.store.pushCheckpointRedo(sessionId, redoEntry);
+
       let newHeadEntryId = previousHeadEntryId;
       if (scope === "conversation" || scope === "both") {
-        this.store.updateSession(sessionId, { headEntryId: target.entryId });
+        await this.store.updateSession(sessionId, { headEntryId: target.entryId });
         newHeadEntryId = target.entryId;
         if (tree) {
-          const branch = tree.getBranch(target.entryId);
-          this.store.rebuildSessionFts(
+          const branch = await tree.getBranch(target.entryId);
+          await this.store.rebuildSessionFts(
             sessionId,
             extractFtsEntriesFromBranch(branch),
           );
@@ -473,10 +556,20 @@ export class CheckpointManager {
     scope: RewindScope = "both",
   ): Promise<RewindResult> {
     return this.withSessionLane(sessionId, async () => {
-      const session = this.store.getSession(sessionId);
+      const session = await this.store.getSession(sessionId);
       const previousHeadEntryId = session?.headEntryId ?? null;
       const stack = this.redoStacks.get(sessionId);
-      const saved = stack?.pop();
+      const savedInMemory = stack?.pop();
+      const savedInDb = await this.store.popCheckpointRedo(sessionId);
+      const saved: RedoStackEntry | undefined =
+        savedInMemory ??
+        (savedInDb
+          ? {
+              headEntryId: savedInDb.headEntryId,
+              workspaceCommitHash: savedInDb.workspaceCommitHash,
+              checkpointId: savedInDb.checkpointId,
+            }
+          : undefined);
 
       if (!saved) {
         return {
@@ -492,47 +585,68 @@ export class CheckpointManager {
         };
       }
 
-      const workspaceDir = this.resolveWorkspaceDir(sessionId);
-      const tree = this.resolveTree(sessionId);
+      const workspaceDir = await this.resolveWorkspaceDir(sessionId);
+      const tree = await this.resolveTree(sessionId);
 
       let restoredCommitHash: string | null = null;
-      if (
-        (scope === "workspace" || scope === "both") &&
-        this.shadowGit &&
-        saved.workspaceCommitHash
-      ) {
-        const checkoutRes = await this.withShadowLock(() =>
-          this.shadowGit!.checkoutSnapshot(
-            saved.workspaceCommitHash!,
-            workspaceDir,
-          ),
-        );
-        if (!checkoutRes.ok) {
-          stack!.push(saved);
-          return {
-            ok: false,
+      if (scope === "workspace" || scope === "both") {
+        if (this.fileHistory && saved.fileSnapshots && saved.fileSnapshots.length > 0) {
+          await this.fileHistory.restoreRecords(
             sessionId,
-            targetCheckpointId: saved.checkpointId ?? "",
-            scope,
-            previousHeadEntryId,
-            newHeadEntryId: previousHeadEntryId,
-            restoredCommitHash: null,
-            canRedo: true,
-            reason: `Failed to checkout snapshot ${saved.workspaceCommitHash}`,
-          };
+            saved.fileSnapshots,
+            this.invalidateFileTime,
+          );
+          restoredCommitHash = saved.workspaceCommitHash ?? "file-history";
+        } else if (
+          this.fileHistory &&
+          saved.workspaceCommitHash?.startsWith("fh:")
+        ) {
+          const redoTag = saved.workspaceCommitHash.slice(3);
+          await this.fileHistory.restoreRedoSnapshot(
+            sessionId,
+            redoTag,
+            this.invalidateFileTime,
+          );
+          restoredCommitHash = saved.workspaceCommitHash;
+        } else if (this.shadowGit && saved.workspaceCommitHash) {
+          const checkoutRes = await this.withShadowLock(() =>
+            this.shadowGit!.checkoutSnapshot(
+              saved.workspaceCommitHash!,
+              workspaceDir,
+            ),
+          );
+          if (!checkoutRes.ok) {
+            if (stack) {
+              stack.push(saved);
+            } else {
+              this.redoStacks.set(sessionId, [saved]);
+            }
+            await this.store.pushCheckpointRedo(sessionId, saved);
+            return {
+              ok: false,
+              sessionId,
+              targetCheckpointId: saved.checkpointId ?? "",
+              scope,
+              previousHeadEntryId,
+              newHeadEntryId: previousHeadEntryId,
+              restoredCommitHash: null,
+              canRedo: true,
+              reason: `Failed to checkout snapshot ${saved.workspaceCommitHash}`,
+            };
+          }
+          restoredCommitHash = checkoutRes.commitHash;
         }
-        restoredCommitHash = checkoutRes.commitHash;
       }
 
       let newHeadEntryId = previousHeadEntryId;
       if (scope === "conversation" || scope === "both") {
-        this.store.updateSession(sessionId, { headEntryId: saved.headEntryId });
+        await this.store.updateSession(sessionId, { headEntryId: saved.headEntryId });
         newHeadEntryId = saved.headEntryId;
         if (tree) {
           const branch = saved.headEntryId
-            ? tree.getBranch(saved.headEntryId)
+            ? await tree.getBranch(saved.headEntryId)
             : [];
-          this.store.rebuildSessionFts(
+          await this.store.rebuildSessionFts(
             sessionId,
             extractFtsEntriesFromBranch(branch),
           );
@@ -557,7 +671,9 @@ export class CheckpointManager {
         previousHeadEntryId,
         newHeadEntryId,
         restoredCommitHash,
-        canRedo: (stack?.length ?? 0) > 0,
+        canRedo:
+          (stack?.length ?? 0) > 0 ||
+          (await this.store.getCheckpointRedoDepth(sessionId)) > 0,
       };
     });
   }
@@ -569,28 +685,39 @@ export class CheckpointManager {
   async forkFromCheckpoint(
     sessionId: SessionId,
     targetCheckpointId: string,
-    newTitle?: string,
+    newTitleOrOptions?: string | { title?: string; ownerUserId?: string },
+    options?: { ownerUserId?: string },
   ): Promise<ForkCheckpointResult> {
-    const target = this.store.getCheckpoint(targetCheckpointId);
+    const newTitle =
+      typeof newTitleOrOptions === "string"
+        ? newTitleOrOptions
+        : newTitleOrOptions?.title;
+    const explicitOwnerUserId =
+      options?.ownerUserId ??
+      (typeof newTitleOrOptions === "object" && newTitleOrOptions !== null
+        ? newTitleOrOptions.ownerUserId
+        : undefined);
+
+    const target = await this.store.getCheckpoint(targetCheckpointId);
     if (!target || target.sessionId !== sessionId) {
       throw new Error(
         `Checkpoint "${targetCheckpointId}" not found for session "${sessionId}"`,
       );
     }
 
-    const sourceSession = this.store.getSession(sessionId);
+    const sourceSession = await this.store.getSession(sessionId);
     const newSessionId = crypto.randomUUID();
-    const sourceTree = this.resolveTree(sessionId);
-    const targetTree = this.resolveTree(newSessionId);
+    const sourceTree = await this.resolveTree(sessionId);
+    const targetTree = await this.resolveTree(newSessionId);
 
-    const branch = sourceTree ? sourceTree.getBranch(target.entryId) : [];
+    const branch = sourceTree ? await sourceTree.getBranch(target.entryId) : [];
     let newHeadEntryId: string | null = sourceTree ? null : target.entryId;
 
     if (targetTree && branch.length > 0) {
       const sameTree = sourceTree === targetTree;
       let prevId: string | null = null;
       for (const entry of branch) {
-        const cloned = targetTree.appendEntry(
+        const cloned = await targetTree.appendEntry(
           prevId,
           structuredClone(entry.data),
           sameTree
@@ -608,7 +735,15 @@ export class CheckpointManager {
         ? `${sourceSession.title} (fork)`
         : `Fork of ${targetCheckpointId.slice(0, 8)}`);
 
-    this.store.createSession({
+    const resolvedOwnerUserId =
+      typeof explicitOwnerUserId === "string" && explicitOwnerUserId.trim().length > 0
+        ? explicitOwnerUserId.trim()
+        : typeof sourceSession?.metadata?.ownerUserId === "string" &&
+            sourceSession.metadata.ownerUserId.trim().length > 0
+          ? sourceSession.metadata.ownerUserId
+          : undefined;
+
+    await this.store.createSession({
       id: newSessionId,
       title: resolvedTitle,
       channel: sourceSession?.channel ?? "cli",
@@ -617,14 +752,15 @@ export class CheckpointManager {
       metadata: {
         forkedFromSessionId: sessionId,
         forkedFromCheckpointId: targetCheckpointId,
+        ...(resolvedOwnerUserId ? { ownerUserId: resolvedOwnerUserId } : {}),
       },
     });
 
     if (targetTree && newHeadEntryId) {
-      const forkedBranch = targetTree.getBranch(newHeadEntryId);
+      const forkedBranch = await targetTree.getBranch(newHeadEntryId);
       const ftsEntries = extractFtsEntriesFromBranch(forkedBranch);
       if (ftsEntries.length > 0) {
-        this.store.rebuildSessionFts(newSessionId, ftsEntries);
+        await this.store.rebuildSessionFts(newSessionId, ftsEntries);
       }
     }
 

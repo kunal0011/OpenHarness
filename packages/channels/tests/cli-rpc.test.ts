@@ -1993,7 +1993,7 @@ describe("CLI & Headless JSON-RPC", () => {
       await sendRpc(101, "turn.run", { sessionId: "sess-parity", input: "turn one" });
       writeFileSync(join(workspace, "file.txt"), "v2\n", "utf8");
       const post2 = await capturePostTurnSnapshot(shadowGit, workspace, "manual-2");
-      const cp1 = checkpointManager.listCheckpoints("sess-parity")[0];
+      const cp1 = (await checkpointManager.listCheckpoints("sess-parity"))[0];
       expect(cp1).toBeDefined();
       expect(baseCommit).toBeTruthy();
       expect(post2).toBeTruthy();
@@ -2009,7 +2009,7 @@ describe("CLI & Headless JSON-RPC", () => {
       expect(modeRes.error).toBeUndefined();
       expect(modeRes.result?.mode).toBe("agent_auto");
       expect(modeHistory).toContain("agent_auto");
-      expect(engine.getApprovalMode()).toBe("agent_auto");
+      expect(engine.getApprovalMode("sess-parity")).toBe("agent_auto");
 
       // 2. model/set
       const modelRes = await sendRpc(104, "model/set", {
@@ -2019,7 +2019,7 @@ describe("CLI & Headless JSON-RPC", () => {
       expect(modelRes.error).toBeUndefined();
       expect(modelRes.result?.modelId).toBe("claude-sonnet-4-6");
       expect(modelHistory).toContain("claude-sonnet-4-6");
-      expect(engine.getModelId()).toBe("anthropic/claude-sonnet-4-6");
+      expect(engine.getModelId("sess-parity")).toBe("anthropic/claude-sonnet-4-6");
 
       // 3. checkpoint/list
       const cpListRes = await sendRpc(105, "checkpoint/list", {
@@ -2062,11 +2062,19 @@ describe("CLI & Headless JSON-RPC", () => {
         requestId: "req-external-1",
         decision: "deny",
         reason: "Blocked",
+        scope: "always_deny",
+        rulePattern: "bash:rm *",
       });
       expect(extPermRes.error).toBeUndefined();
       expect(extPermRes.result?.ok).toBe(true);
       expect(permResolves).toEqual([
-        { requestId: "req-external-1", decision: "deny", reason: "Blocked" },
+        {
+          requestId: "req-external-1",
+          decision: "deny",
+          reason: "Blocked",
+          scope: "always_deny",
+          rulePattern: "bash:rm *",
+        },
       ]);
 
       // 6. marketplace/install

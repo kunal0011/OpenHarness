@@ -1,12 +1,28 @@
 import type { ModelMessage } from "ai";
 import type {
   AgentEngine,
+  EffortLevel,
   EventBus,
   PermissionDecision,
   SessionId,
   TokenUsage,
+  ToolRegistryLike,
 } from "@harness/core";
 import { clampPermission } from "@harness/sandbox";
+
+/**
+ * Parameters preserved byte-identically from the parent session into a forked
+ * child so prompt caching (Anthropic ephemeral / provider KV-cache) hits the
+ * shared prefix cleanly (`E13-S04`).
+ */
+export interface CacheSafeParams {
+  systemPrompt?: string;
+  modelId?: string;
+  effortLevel?: EffortLevel;
+  toolRegistry?: ToolRegistryLike;
+  skillsIndexBlock?: string;
+  spaceContextBlock?: string;
+}
 
 /**
  * Deterministic placeholder inserted for unresolved parent tool calls when
@@ -17,6 +33,13 @@ export const FORK_PLACEHOLDER_RESULT =
 
 /** Marker tag injected into forked child prompts to detect and block recursive sub-forks. */
 export const FORK_CHILD_MARKER = "<fork-child>";
+
+/** Closing delimiter tag paired with {@link FORK_CHILD_MARKER}. */
+export const FORK_CHILD_CLOSING_MARKER = "</fork-child>";
+
+/** Exact header line immediately following {@link FORK_CHILD_MARKER} in forked child prompts. */
+export const FORK_CHILD_HEADER =
+  "You are running in a forked child session. Do not spawn recursive sub-forks.";
 
 /** Error thrown when a forked child attempts to recursively fork another child. */
 export class RecursiveForkError extends Error {
@@ -44,6 +67,8 @@ export interface ForkSubagentOptions {
   eventBus?: EventBus;
   /** Explicit override indicating caller is already inside a forked child. */
   isForkChild?: boolean;
+  /** Parent KV-cache-safe prefix parameters preserved verbatim in the forked child. */
+  cacheSafeParams?: CacheSafeParams;
 }
 
 export interface ForkSubagentResult {
@@ -152,12 +177,25 @@ function findUnresolvedTrailingToolCalls(
 }
 
 function formatForkChildPrompt(forkPrompt: string): string {
-  return `${FORK_CHILD_MARKER}\nYou are running in a forked child session. Do not spawn recursive sub-forks.\n\n${forkPrompt}\n</fork-child>`;
+  return `${FORK_CHILD_MARKER}\n${FORK_CHILD_HEADER}\n\n${forkPrompt}\n${FORK_CHILD_CLOSING_MARKER}`;
+}
+
+function hasExactForkChildEnvelope(text: string): boolean {
+  const normalized = text.replace(/\r\n/g, "\n").trim();
+  const expectedPrefix = `${FORK_CHILD_MARKER}\n${FORK_CHILD_HEADER}`;
+  if (
+    !normalized.startsWith(`${expectedPrefix}\n`) &&
+    normalized !== expectedPrefix
+  ) {
+    return false;
+  }
+  return normalized.endsWith(`\n${FORK_CHILD_CLOSING_MARKER}`);
 }
 
 /**
  * Returns `true` if the given message history or context indicates execution
- * is already inside a forked child session.
+ * is already inside a forked child session, scoped strictly to exact
+ * `<fork-child>...</fork-child>` delimiter/header envelopes on user messages.
  */
 export function isInForkChild(
   input:
@@ -165,8 +203,10 @@ export function isInForkChild(
     | { isForkChild?: boolean; messages?: readonly ModelMessage[] },
 ): boolean {
   if (Array.isArray(input)) {
-    return input.some((msg) =>
-      extractMessageText(msg).includes(FORK_CHILD_MARKER),
+    return input.some(
+      (msg) =>
+        msg.role === "user" &&
+        hasExactForkChildEnvelope(extractMessageText(msg)),
     );
   }
   const obj = input as {
@@ -283,6 +323,24 @@ export async function forkSubagent(
         agentDepth: childDepth,
         parentSessionId: options.parentSessionId,
         maxSteps: options.maxSteps,
+        ...(options.cacheSafeParams?.systemPrompt !== undefined
+          ? { systemPrompt: options.cacheSafeParams.systemPrompt }
+          : {}),
+        ...(options.cacheSafeParams?.modelId !== undefined
+          ? { modelId: options.cacheSafeParams.modelId }
+          : {}),
+        ...(options.cacheSafeParams?.effortLevel !== undefined
+          ? { effortLevel: options.cacheSafeParams.effortLevel }
+          : {}),
+        ...(options.cacheSafeParams?.toolRegistry !== undefined
+          ? { toolRegistry: options.cacheSafeParams.toolRegistry }
+          : {}),
+        ...(options.cacheSafeParams?.skillsIndexBlock !== undefined
+          ? { skillsIndexBlock: options.cacheSafeParams.skillsIndexBlock }
+          : {}),
+        ...(options.cacheSafeParams?.spaceContextBlock !== undefined
+          ? { spaceContextBlock: options.cacheSafeParams.spaceContextBlock }
+          : {}),
       },
     );
 

@@ -1,3 +1,5 @@
+import type { HarnessEvent } from "@harness/core";
+
 export interface CoalescedActionButton {
   id: string;
   label: string;
@@ -66,6 +68,7 @@ export class StreamCoalescer {
   private truncated = false;
   private flushCount = 0;
   private disposed = false;
+  private sawV2TextDelta = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private flushChain: Promise<void> = Promise.resolve();
 
@@ -107,6 +110,39 @@ export class StreamCoalescer {
         this.timer = null;
         void this.flushNow();
       }, this.flushIntervalMs);
+    }
+  }
+
+  /**
+   * Consumes a {@link HarnessEvent} (supporting Turn Items v2 `item.delta`
+   * and legacy `text.delta` without duplicating dual-emitted deltas).
+   */
+  feedEvent(event: HarnessEvent): void {
+    if (this.disposed) return;
+    switch (event.type) {
+      case "turn.started": {
+        this.sawV2TextDelta = false;
+        break;
+      }
+      case "item.delta": {
+        if (event.field === "text") {
+          this.sawV2TextDelta = true;
+          this.push(event.delta);
+        }
+        break;
+      }
+      case "text.delta": {
+        if (!this.sawV2TextDelta) {
+          this.push(event.delta);
+        }
+        break;
+      }
+      case "turn.completed":
+      case "turn.failed": {
+        this.sawV2TextDelta = false;
+        void this.flushNow();
+        break;
+      }
     }
   }
 

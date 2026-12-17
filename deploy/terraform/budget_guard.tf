@@ -64,6 +64,7 @@ resource "google_cloudfunctions2_function" "budget_guard" {
     environment_variables = {
       GCP_PROJECT_ID            = var.project_id
       GCP_REGION                = var.region
+      GCP_ZONE                  = var.zone
       ENABLE_BILLING_KILLSWITCH = tostring(var.enable_billing_killswitch)
       CLOUD_RUN_SERVICE         = google_cloud_run_v2_service.gateway.name
     }

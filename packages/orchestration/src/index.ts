@@ -7,7 +7,9 @@ export {
   formatTaskNotification,
   parseTaskNotification,
   spawnSubagent,
+  type AgentPersonaResolver,
   type ParsedTaskNotification,
+  type ResolvedAgentPersona,
   type SpawnSubagentRequest,
   type SubagentHandle,
   type SubagentOrchestratorOptions,
@@ -27,6 +29,7 @@ export {
   buildForkedMessages,
   forkSubagent,
   isInForkChild,
+  type CacheSafeParams,
   type ForkAgentConfig,
   type ForkSubagentOptions,
   type ForkSubagentResult,
@@ -37,6 +40,7 @@ export {
   type CreateWorktreeOptions,
   type MergeWorktreeOptions,
   type RemoveWorktreeOptions,
+  type SessionWorktreeStoreLike,
   type WorktreeCommitResult,
   type WorktreeHandle,
   type WorktreeListEntry,
@@ -74,3 +78,11 @@ export {
   type TaskNode,
   type TaskStatus,
 } from "./task-graph";
+
+export {
+  AsyncKeyedMutex,
+  FileLockManager,
+  readJsonFileOrDefault,
+  writeJsonAtomic,
+  type FileLockRecord,
+} from "./file-lock";

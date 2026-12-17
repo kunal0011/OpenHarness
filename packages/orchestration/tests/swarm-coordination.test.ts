@@ -111,14 +111,21 @@ describe("SwarmMailbox, SharedTaskGraph, and CoordinatorMode coordination", () =
       graph.addTask({ id: "t-self", title: "Self", dependsOn: ["t-self"] }),
     ).rejects.toBeInstanceOf(CyclicDependencyError);
 
-    // Cycle across existing nodes rejected (t4 -> t3 -> t2 -> t1, and if t1 depended on t4; test adding cycle when pre-referenced)
-    await graph.addTask({ id: "c1", title: "Cycle 1", dependsOn: ["c3"] });
-    await graph.addTask({ id: "c2", title: "Cycle 2", dependsOn: ["c1"] });
+    // Missing dependsOn ID rejected fail-closed with TaskDependencyError
     await expect(
-      graph.addTask({ id: "c3", title: "Cycle 3", dependsOn: ["c2"] }),
+      graph.addTask({ id: "bad-dep", title: "Bad Dep", dependsOn: ["missing-id"] }),
+    ).rejects.toBeInstanceOf(TaskDependencyError);
+
+    // Cycle across existing nodes rejected via addTasks batch
+    await expect(
+      graph.addTasks([
+        { id: "c1", title: "Cycle 1", dependsOn: ["c3"] },
+        { id: "c2", title: "Cycle 2", dependsOn: ["c1"] },
+        { id: "c3", title: "Cycle 3", dependsOn: ["c2"] },
+      ]),
     ).rejects.toBeInstanceOf(CyclicDependencyError);
 
-    // Ready tasks before t1 completes: t1 (and c1? no, c3 doesn't exist so c1 isn't ready)
+    // Ready tasks before t1 completes: only t1
     const ready0 = await graph.getReadyTasks();
     expect(ready0.map((t) => t.id)).toEqual(["t1"]);
 

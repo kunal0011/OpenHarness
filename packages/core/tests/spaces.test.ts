@@ -143,11 +143,11 @@ function createInMemorySpaceStore(): SpaceStoreLike {
 }
 
 describe("SpaceManager", () => {
-  test("creates a Space with generated spaceId, fail-closed egressPolicy, and automatic owner membership", () => {
+  test("creates a Space with generated spaceId, fail-closed egressPolicy, and automatic owner membership", async () => {
     const store = createInMemorySpaceStore();
     const manager = new SpaceManager({ store });
 
-    const space = manager.createSpace({
+    const space = await manager.createSpace({
       name: "Security Ops",
       description: "Incident response workspace",
       instructions: "Always inspect logs before proposing remediation.",
@@ -167,26 +167,26 @@ describe("SpaceManager", () => {
     expect(space.mcpConnectorIds).toEqual([]);
     expect(space.cronTriggers).toEqual([]);
 
-    expect(manager.getMemberRole(space.spaceId, "user-alice")).toBe("owner");
-    expect(manager.listMembers(space.spaceId)).toHaveLength(1);
-    expect(manager.getSpace(space.spaceId)?.name).toBe("Security Ops");
-    expect(manager.listSpaces()).toHaveLength(1);
+    expect(await manager.getMemberRole(space.spaceId, "user-alice")).toBe("owner");
+    expect(await manager.listMembers(space.spaceId)).toHaveLength(1);
+    expect((await manager.getSpace(space.spaceId))?.name).toBe("Security Ops");
+    expect(await manager.listSpaces()).toHaveLength(1);
   });
 
-  test("enforces maxInstructionsLength on createSpace and updateSpace", () => {
+  test("enforces maxInstructionsLength on createSpace and updateSpace", async () => {
     const store = createInMemorySpaceStore();
     const manager = new SpaceManager({ store, maxInstructionsLength: 32 });
 
-    expect(() =>
+    await expect(
       manager.createSpace({
         name: "Too Long",
         instructions: "x".repeat(33),
         imageHash: "sha256:def",
         ownerId: "user-1",
       }),
-    ).toThrow(/instructions/i);
+    ).rejects.toThrow(/instructions/i);
 
-    const created = manager.createSpace({
+    const created = await manager.createSpace({
       spaceId: "space-len-ok",
       name: "Valid",
       instructions: "x".repeat(32),
@@ -195,18 +195,18 @@ describe("SpaceManager", () => {
     });
     expect(created.instructions).toHaveLength(32);
 
-    expect(() =>
+    await expect(
       manager.updateSpace("space-len-ok", {
         instructions: "y".repeat(33),
       }),
-    ).toThrow(/instructions/i);
+    ).rejects.toThrow(/instructions/i);
   });
 
-  test("supports doc pinning/unpinning and connector binding/unbinding", () => {
+  test("supports doc pinning/unpinning and connector binding/unbinding", async () => {
     const store = createInMemorySpaceStore();
     const manager = new SpaceManager({ store });
 
-    const space = manager.createSpace({
+    const space = await manager.createSpace({
       spaceId: "space-docs",
       name: "Knowledge Base",
       instructions: "Use pinned docs.",
@@ -214,7 +214,7 @@ describe("SpaceManager", () => {
       ownerId: "owner-1",
     });
 
-    const withDoc1 = manager.pinDoc(space.spaceId, {
+    const withDoc1 = await manager.pinDoc(space.spaceId, {
       id: "doc-1",
       title: "Runbook",
       uri: "file:///docs/runbook.md",
@@ -226,7 +226,7 @@ describe("SpaceManager", () => {
     expect(withDoc1.pinnedDocs[0]?.title).toBe("Runbook");
 
     // Re-pinning same id upserts rather than duplicating
-    const updatedDoc1 = manager.pinDoc(space.spaceId, {
+    const updatedDoc1 = await manager.pinDoc(space.spaceId, {
       id: "doc-1",
       title: "Runbook v2",
       uri: "file:///docs/runbook-v2.md",
@@ -234,27 +234,27 @@ describe("SpaceManager", () => {
     expect(updatedDoc1.pinnedDocs).toHaveLength(1);
     expect(updatedDoc1.pinnedDocs[0]?.title).toBe("Runbook v2");
 
-    const afterUnpin = manager.unpinDoc(space.spaceId, "doc-1");
+    const afterUnpin = await manager.unpinDoc(space.spaceId, "doc-1");
     expect(afterUnpin.pinnedDocs).toEqual([]);
 
-    const bound = manager.bindConnector(space.spaceId, "github-mcp");
+    const bound = await manager.bindConnector(space.spaceId, "github-mcp");
     expect(bound.mcpConnectorIds).toEqual(["github-mcp"]);
     // Binding twice deduplicates
-    const boundAgain = manager.bindConnector(space.spaceId, "github-mcp");
+    const boundAgain = await manager.bindConnector(space.spaceId, "github-mcp");
     expect(boundAgain.mcpConnectorIds).toEqual(["github-mcp"]);
 
-    const boundTwo = manager.bindConnector(space.spaceId, "linear-mcp");
+    const boundTwo = await manager.bindConnector(space.spaceId, "linear-mcp");
     expect(boundTwo.mcpConnectorIds).toEqual(["github-mcp", "linear-mcp"]);
 
-    const unbound = manager.unbindConnector(space.spaceId, "github-mcp");
+    const unbound = await manager.unbindConnector(space.spaceId, "github-mcp");
     expect(unbound.mcpConnectorIds).toEqual(["linear-mcp"]);
   });
 
-  test("manages RBAC member roles (owner, editor, viewer, approver) and deletion", () => {
+  test("manages RBAC member roles (owner, editor, viewer, approver) and deletion", async () => {
     const store = createInMemorySpaceStore();
     const manager = new SpaceManager({ store });
 
-    const space = manager.createSpace({
+    const space = await manager.createSpace({
       spaceId: "space-rbac",
       name: "RBAC Space",
       instructions: "Test roles",
@@ -262,27 +262,51 @@ describe("SpaceManager", () => {
       ownerId: "u-owner",
     });
 
-    manager.addMember(space.spaceId, "u-editor", "editor");
-    manager.addMember(space.spaceId, "u-viewer", "viewer");
-    manager.addMember(space.spaceId, "u-approver", "approver");
+    await manager.addMember(space.spaceId, "u-editor", "editor");
+    await manager.addMember(space.spaceId, "u-viewer", "viewer");
+    await manager.addMember(space.spaceId, "u-approver", "approver");
 
-    expect(manager.getMemberRole(space.spaceId, "u-owner")).toBe("owner");
-    expect(manager.getMemberRole(space.spaceId, "u-editor")).toBe("editor");
-    expect(manager.getMemberRole(space.spaceId, "u-viewer")).toBe("viewer");
-    expect(manager.getMemberRole(space.spaceId, "u-approver")).toBe("approver");
-    expect(manager.getMemberRole(space.spaceId, "u-unknown")).toBeNull();
-    expect(manager.listMembers(space.spaceId)).toHaveLength(4);
+    expect(await manager.getMemberRole(space.spaceId, "u-owner")).toBe("owner");
+    expect(await manager.getMemberRole(space.spaceId, "u-editor")).toBe("editor");
+    expect(await manager.getMemberRole(space.spaceId, "u-viewer")).toBe("viewer");
+    expect(await manager.getMemberRole(space.spaceId, "u-approver")).toBe("approver");
+    expect(await manager.getMemberRole(space.spaceId, "u-unknown")).toBeNull();
+    expect(await manager.listMembers(space.spaceId)).toHaveLength(4);
 
     // Promote viewer to editor
-    manager.addMember(space.spaceId, "u-viewer", "editor");
-    expect(manager.getMemberRole(space.spaceId, "u-viewer")).toBe("editor");
+    await manager.addMember(space.spaceId, "u-viewer", "editor");
+    expect(await manager.getMemberRole(space.spaceId, "u-viewer")).toBe("editor");
 
-    expect(manager.removeMember(space.spaceId, "u-editor")).toBe(true);
-    expect(manager.removeMember(space.spaceId, "u-editor")).toBe(false);
-    expect(manager.listMembers(space.spaceId)).toHaveLength(3);
+    expect(await manager.removeMember(space.spaceId, "u-editor")).toBe(true);
+    expect(await manager.removeMember(space.spaceId, "u-editor")).toBe(false);
+    expect(await manager.listMembers(space.spaceId)).toHaveLength(3);
 
-    expect(manager.deleteSpace(space.spaceId)).toBe(true);
-    expect(manager.getSpace(space.spaceId)).toBeNull();
-    expect(manager.listMembers(space.spaceId)).toEqual([]);
+    expect(await manager.deleteSpace(space.spaceId)).toBe(true);
+    expect(await manager.getSpace(space.spaceId)).toBeNull();
+    expect(await manager.listMembers(space.spaceId)).toEqual([]);
+  });
+
+  test("supports async Promise-returning SpaceStoreLike implementations", async () => {
+    const syncStore = createInMemorySpaceStore();
+    const asyncStore: SpaceStoreLike = {
+      createSpace: async (input) => syncStore.createSpace(input),
+      getSpace: async (id) => syncStore.getSpace(id),
+      listSpaces: async () => syncStore.listSpaces(),
+      updateSpace: async (id, patch) => syncStore.updateSpace(id, patch),
+      deleteSpace: async (id) => syncStore.deleteSpace(id),
+      upsertSpaceMember: async (sid, uid, role, addedAt) =>
+        syncStore.upsertSpaceMember(sid, uid, role, addedAt),
+      listSpaceMembers: async (sid) => syncStore.listSpaceMembers(sid),
+      removeSpaceMember: async (sid, uid) => syncStore.removeSpaceMember(sid, uid),
+      getSpaceMemberRole: async (sid, uid) => syncStore.getSpaceMemberRole(sid, uid),
+    };
+    const manager = new SpaceManager({ store: asyncStore });
+    const space = await manager.createSpace({
+      spaceId: "async-space",
+      name: "Async Space",
+      ownerId: "user-async",
+    });
+    expect(await manager.getMemberRole(space.spaceId, "user-async")).toBe("owner");
+    expect((await manager.listSpaces()).map((s) => s.spaceId)).toEqual(["async-space"]);
   });
 });

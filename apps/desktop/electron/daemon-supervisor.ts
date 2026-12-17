@@ -1,13 +1,20 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import {
+  DEFAULT_LOCAL_DAEMON_HOST,
+  DEFAULT_LOCAL_DAEMON_PORT,
+  discoverHealthyDaemon,
+  getDaemonDiscoveryPath,
+  removeDaemonDiscovery,
+  resolveDaemonBindPort,
+  writeDaemonDiscovery,
+} from "@harness/core";
 
-export const DEFAULT_DAEMON_HOST = "127.0.0.1";
-export const DEFAULT_DAEMON_PORT = 18789;
+export const DEFAULT_DAEMON_HOST = DEFAULT_LOCAL_DAEMON_HOST;
+export const DEFAULT_DAEMON_PORT = DEFAULT_LOCAL_DAEMON_PORT;
 const LOOPBACK_NO_PROXY_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
 
 /**
@@ -38,6 +45,7 @@ export interface DaemonConnectionInfo {
   daemonUrl: string;
   wsUrl: string;
   daemonToken: string;
+  uiCapToken?: string;
   workspaceDir: string;
   managed: boolean;
   pid: number | null;
@@ -65,6 +73,12 @@ export interface DaemonSupervisorOptions {
   resourcesPath?: string;
   preferredPort?: number;
   host?: string;
+  /** Attach to an already-healthy `~/.harness/daemon.json` daemon instead of spawning a second instance. Defaults to `false` when `preferredPort` is explicitly set, `true` otherwise. */
+  attachToExisting?: boolean;
+  /** Override path to shared `daemon.json` discovery file (defaults to `~/.harness/daemon.json`). */
+  discoveryFilePath?: string;
+  /** Optional explicit UI capability token forwarded via `HARNESS_UI_CAP_TOKEN`. */
+  uiCapToken?: string;
   env?: Record<string, string | undefined>;
   getExtraEnv?: () => Record<string, string>;
   onLog?: (entry: DaemonLogEntry) => void;
@@ -138,24 +152,6 @@ export function parseHarnessDeepLink(
   };
 }
 
-function canBindPort(port: number, host: string): Promise<number | null> {
-  return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.once("error", () => {
-      resolve(null);
-    });
-    srv.listen(port, host, () => {
-      const addr = srv.address();
-      const boundPort =
-        addr && typeof addr === "object" ? addr.port : port || null;
-      srv.close(() => {
-        resolve(boundPort);
-      });
-    });
-  });
-}
-
 /**
  * Probes loopback ports starting at `startPort` and returns the first free port
  * so a pre-existing process on `18789` is never touched or collided with.
@@ -164,17 +160,7 @@ export async function findAvailablePort(
   startPort = DEFAULT_DAEMON_PORT,
   host = DEFAULT_DAEMON_HOST,
 ): Promise<number> {
-  for (let candidate = startPort; candidate < startPort + 25; candidate += 1) {
-    const bound = await canBindPort(candidate, host);
-    if (bound !== null) {
-      return bound;
-    }
-  }
-  const ephemeral = await canBindPort(0, host);
-  if (ephemeral !== null) {
-    return ephemeral;
-  }
-  throw new Error(`Unable to find an open loopback TCP port on ${host}`);
+  return resolveDaemonBindPort(startPort, host);
 }
 
 function resolveBunBinary(): string {
@@ -195,24 +181,13 @@ function resolveBunBinary(): string {
   return "bun";
 }
 
-function probeHealthHttp(url: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const req = http.get(`${url}/health`, { timeout: 1500 }, (res) => {
-      res.resume();
-      resolve(res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 300);
-    });
-    req.on("error", () => resolve(false));
-    req.on("timeout", () => {
-      req.destroy();
-      resolve(false);
-    });
-  });
-}
-
 export class DaemonSupervisor {
   private readonly host: string;
   private readonly preferredPort: number;
-  private readonly daemonToken: string;
+  private daemonToken: string;
+  private uiCapToken: string;
+  private readonly attachToExisting: boolean;
+  private readonly discoveryFilePath: string;
   private readonly isPackaged: boolean;
   private readonly resourcesPath?: string;
   private readonly repoRoot: string;
@@ -224,6 +199,8 @@ export class DaemonSupervisor {
   private workspaceDir: string;
   private port: number;
   private proc: ChildProcess | null = null;
+  private attachedPid: number | null = null;
+  private managed = true;
   private logs: DaemonLogEntry[] = [];
   private status: DaemonConnectionInfo["status"] = "stopped";
   private stopping = false;
@@ -233,6 +210,11 @@ export class DaemonSupervisor {
     this.host = options.host ?? DEFAULT_DAEMON_HOST;
     this.preferredPort = options.preferredPort ?? DEFAULT_DAEMON_PORT;
     this.daemonToken = randomBytes(32).toString("hex");
+    this.uiCapToken = options.uiCapToken ?? randomBytes(32).toString("hex");
+    this.attachToExisting =
+      options.attachToExisting ?? options.preferredPort === undefined;
+    this.discoveryFilePath =
+      options.discoveryFilePath ?? getDaemonDiscoveryPath();
     this.isPackaged = options.isPackaged ?? false;
     this.resourcesPath = options.resourcesPath;
     this.repoRoot =
@@ -250,9 +232,10 @@ export class DaemonSupervisor {
       daemonUrl: `http://${this.host}:${this.port}`,
       wsUrl: `ws://${this.host}:${this.port}/ws`,
       daemonToken: this.daemonToken,
+      uiCapToken: this.uiCapToken,
       workspaceDir: this.workspaceDir,
-      managed: true,
-      pid: this.proc?.pid ?? null,
+      managed: this.managed,
+      pid: this.proc?.pid ?? this.attachedPid ?? null,
       status: this.status,
     };
   }
@@ -332,6 +315,33 @@ export class DaemonSupervisor {
     this.stopping = false;
     this.setStatus("starting");
 
+    // 1. Reuse already-running shared daemon from `~/.harness/daemon.json` when healthy (`E10-S01`)
+    if (this.attachToExisting) {
+      const discovered = await discoverHealthyDaemon({
+        filePath: this.discoveryFilePath,
+      });
+      if (discovered) {
+        const existing = discovered.record;
+        this.port = existing.port;
+        if (existing.token) {
+          this.daemonToken = existing.token;
+        }
+        if (existing.uiCapToken) {
+          this.uiCapToken = existing.uiCapToken;
+        }
+        this.managed = false;
+        this.attachedPid = existing.pid;
+        this.appendLog(
+          "system",
+          `Attached to existing healthy daemon on ${existing.url} (pid=${existing.pid})`,
+        );
+        this.setStatus("running");
+        return this.getConnectionInfo();
+      }
+    }
+
+    this.managed = true;
+    this.attachedPid = null;
     this.port = await findAvailablePort(this.preferredPort, this.host);
     const spec = this.resolveSpawnSpec();
     this.appendLog(
@@ -344,6 +354,7 @@ export class DaemonSupervisor {
       ...(this.getExtraEnv ? this.getExtraEnv() : {}),
       ...(this.customEnv ?? {}),
       HARNESS_DAEMON_TOKEN: this.daemonToken,
+      HARNESS_UI_CAP_TOKEN: this.uiCapToken,
     };
     const noProxy = mergeLoopbackNoProxy(mergedEnv);
     mergedEnv.NO_PROXY = noProxy;
@@ -392,14 +403,36 @@ export class DaemonSupervisor {
       }
     });
 
+    const { probeDaemonHealth } = await import("@harness/core");
     const url = `http://${this.host}:${this.port}`;
     const deadline = Date.now() + HEALTH_POLL_TIMEOUT_MS;
     while (Date.now() < deadline) {
       if (this.proc !== child) {
         break;
       }
-      if (await probeHealthHttp(url)) {
+      const probe = await probeDaemonHealth(url, { timeoutMs: 1200 });
+      if (probe.healthy) {
         this.restartCount = 0;
+        if (child.pid) {
+          try {
+            writeDaemonDiscovery(
+              {
+                pid: child.pid,
+                host: this.host,
+                port: this.port,
+                url,
+                wsUrl: `ws://${this.host}:${this.port}/ws`,
+                token: this.daemonToken,
+                uiCapToken: this.uiCapToken,
+                workspaceDir: this.workspaceDir,
+                startedAt: Date.now(),
+              },
+              { filePath: this.discoveryFilePath },
+            );
+          } catch {
+            // Non-fatal if discovery file cannot be written
+          }
+        }
         this.setStatus("running");
         return this.getConnectionInfo();
       }
@@ -419,8 +452,10 @@ export class DaemonSupervisor {
   async stop(): Promise<void> {
     this.stopping = true;
     const child = this.proc;
+    const ownedPid = child?.pid ?? null;
     this.proc = null;
     if (!child) {
+      this.attachedPid = null;
       this.setStatus("stopped");
       return;
     }
@@ -450,6 +485,12 @@ export class DaemonSupervisor {
       }, 2500);
     });
 
+    if (ownedPid !== null) {
+      removeDaemonDiscovery({
+        filePath: this.discoveryFilePath,
+        expectedPid: ownedPid,
+      });
+    }
     this.setStatus("stopped");
   }
 

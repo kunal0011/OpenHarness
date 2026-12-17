@@ -1,50 +1,59 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Brain,
-  Check,
+  ArrowDown,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Compass,
-  Copy,
-  FileCode2,
   GitBranch,
   GitCompare,
   GitMerge,
-  Loader2,
-  Plus,
+  Sparkles,
   Trash2,
 } from "lucide-react";
+import type { WorkspaceSearchResult } from "../lib/daemon-client";
 import type {
   ApprovalMode,
   ChatMessageItem,
   ContextTelemetry,
+  DesktopCheckpointRecord,
   DesktopSessionRecord,
   EffortLevel,
+  GitStatusInfo,
+  PermissionDecision,
   PlanMode,
   PlanStepItem,
   ProposedDiffEntry,
+  RewindScope,
+  SlashCommandEntry,
   ThreadProgressState,
+  ToolCallTurnItem,
+  TurnView,
   WorkspaceTreeNode,
 } from "../lib/types";
+import { hydrateSessionFromLegacyMessages, createEmptyTimelineStore } from "../lib/turn-items-reducer";
 import { HarnessLogo } from "./HarnessLogo";
+import { Icon } from "./Icon";
 import {
   ConversationTurnRail,
   type ConversationTurnDot,
 } from "./ConversationTurnRail";
 import { PlanProgressCard } from "./PlanProgressCard";
 import { SmartComposer } from "./SmartComposer";
-import { ToolActivityGroup } from "./ToolActivityGroup";
+import { TurnBlock } from "./TurnBlock";
 import { WorkingSetBar } from "./WorkingSetBar";
+import { EmptyState } from "./EmptyState";
 
 export interface AgentChatPaneProps {
   session?: DesktopSessionRecord;
   projectName?: string;
   projectSessions?: readonly DesktopSessionRecord[];
   sessionStates?: Record<string, ThreadProgressState>;
-  messages: readonly ChatMessageItem[];
+  /** Canonical Turn Items v2 timeline (preferred). */
+  turns?: readonly TurnView[];
+  /** Legacy messages fallback (auto-projected into turns if `turns` is omitted). */
+  messages?: readonly ChatMessageItem[];
+  checkpoints?: readonly DesktopCheckpointRecord[];
+  gitStatus?: GitStatusInfo | null;
   promptDraft: string;
   attachedFiles: readonly string[];
   activeEditorPath?: string;
@@ -59,16 +68,25 @@ export interface AgentChatPaneProps {
   effort?: EffortLevel;
   planMode?: PlanMode;
   queueMode: "followUp" | "steer";
+  environment?: "local" | "worktree" | "cloud";
+  cloudSpacesAvailable?: boolean;
   isRunning?: boolean;
   contextTelemetry?: ContextTelemetry | null;
+  slashCommands?: readonly SlashCommandEntry[];
   showThinkingTraces?: boolean;
   showTokenUsage?: boolean;
   showWelcomePrompts?: boolean;
   statusNote?: string;
+  activeApprovalAnnouncement?: string;
   onSelectSession?: (sessionId: string) => void;
   onNewConversation?: (environment: "local" | "worktree" | "cloud") => void;
+  onEnvironmentChange?: (environment: "local" | "worktree" | "cloud") => void;
   onPromptDraftChange: (value: string) => void;
-  onSendPrompt: (overridePrompt?: string) => void;
+  onSendPrompt: (
+    overridePrompt?: string,
+    overrideQueueMode?: "followUp" | "steer",
+  ) => void;
+  onRunUserCommand?: (command: string) => void;
   onCancelTurn?: () => void;
   onAttachFile?: (path: string) => void;
   onRemoveAttachment: (path: string) => void;
@@ -83,102 +101,44 @@ export interface AgentChatPaneProps {
   onNewThread: () => void;
   onOpenFilePath?: (path: string) => void;
   onReviewDiff?: (path?: string) => void;
+  onOpenCanvas?: (canvasId: string) => void;
   onOpenCodeRight?: (path: string) => void;
   onKeepAllDiffs?: () => void;
   onUndoAllDiffs?: () => void;
   onReviewWorktree?: () => void;
   onMergeWorktree?: () => void;
   onDiscardWorktree?: () => void;
-}
-
-const STARTER_PROMPTS: ReadonlyArray<{
-  title: string;
-  description: string;
-  prompt: string;
-  Icon: React.ComponentType<{ size?: number }>;
-}> = [
-  {
-    title: "Map this codebase",
-    description: "Trace packages, entrypoints, and module boundaries across the workspace.",
-    prompt:
-      "Inspect this workspace structure and summarize the key packages, entrypoints, and architecture patterns.",
-    Icon: Compass,
-  },
-  {
-    title: "Review uncommitted changes",
-    description: "Inspect working tree diffs and surface edge cases or missing tests.",
-    prompt:
-      "Review the current uncommitted git changes in this repository and flag any bugs, edge cases, or missing tests.",
-    Icon: GitCompare,
-  },
-  {
-    title: "Run test suite",
-    description: "Execute workspace checks inside the sandbox and summarize failures.",
-    prompt:
-      "Run the relevant unit tests for this workspace and report the exact pass/fail results.",
-    Icon: CheckCircle2,
-  },
-];
-
-function CodeBlockWithCopy({
-  language,
-  code,
-}: {
-  language?: string;
-  code: string;
-}): React.JSX.Element {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    }
-  };
-
-  return (
-    <div className="md-code-block">
-      <div className="md-code-header">
-        <span className="md-code-lang">{language || "text"}</span>
-        <button
-          type="button"
-          className="md-copy-btn"
-          onClick={handleCopy}
-          title="Copy code"
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copied ? "Copied" : "Copy"}</span>
-        </button>
-      </div>
-      <pre className="md-pre">
-        <code>{code}</code>
-      </pre>
-    </div>
-  );
-}
-
-function ThinkingBlock({ text }: { text: string }): React.JSX.Element {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="thinking-accordion">
-      <button
-        type="button"
-        className="thinking-toggle"
-        onClick={() => setOpen((o) => !o)}
-      >
-        <Brain size={12} />
-        <span>Reasoning trace ({text.length} chars)</span>
-        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-      </button>
-      {open && <pre className="thinking-body">{text}</pre>}
-    </div>
-  );
+  onResolvePermission?: (
+    requestId: string,
+    decision: PermissionDecision,
+    scope?: string,
+  ) => void;
+  onOpenInTerminal?: (item: ToolCallTurnItem) => void;
+  onMoveToBackground?: (taskId: string) => void;
+  onStopTask?: (taskId: string) => void;
+  getSubagentTurns?: (childSessionId: string) => readonly TurnView[];
+  onLoadSubagentTurns?: (childSessionId: string) => void;
+  onInspectSubagent?: (
+    childSessionId: string,
+    role: string,
+    prompt?: string,
+  ) => void;
+  onRewindCheckpoint?: (checkpointId: string, scope: RewindScope) => void;
+  onForkCheckpoint?: (checkpointId: string) => void;
+  onCopyText?: (text: string) => void;
+  onSearchWorkspace?: (
+    query: string,
+    kind?: "files" | "symbols",
+  ) => Promise<WorkspaceSearchResult>;
 }
 
 export function AgentChatPane({
   session,
-  messages,
+  projectName,
+  turns: turnsProp,
+  messages = [],
+  checkpoints = [],
+  gitStatus,
   promptDraft,
   attachedFiles,
   activeEditorPath,
@@ -193,15 +153,19 @@ export function AgentChatPane({
   effort = "medium",
   planMode = "act",
   queueMode,
+  environment = "local",
+  cloudSpacesAvailable = false,
   isRunning = false,
   contextTelemetry,
-  showThinkingTraces = true,
-  showTokenUsage = true,
+  slashCommands,
+  showThinkingTraces = false,
   showWelcomePrompts = true,
   statusNote,
-  onNewConversation,
+  activeApprovalAnnouncement,
+  onEnvironmentChange,
   onPromptDraftChange,
   onSendPrompt,
+  onRunUserCommand,
   onCancelTurn,
   onAttachFile,
   onRemoveAttachment,
@@ -213,414 +177,521 @@ export function AgentChatPane({
   onQueueModeChange,
   onCompactContext,
   onSlashCommand,
-  onNewThread,
   onOpenFilePath,
   onReviewDiff,
-  onOpenCodeRight,
-  onKeepAllDiffs,
-  onUndoAllDiffs,
+  onOpenCanvas,
   onReviewWorktree,
   onMergeWorktree,
   onDiscardWorktree,
+  onResolvePermission,
+  onOpenInTerminal,
+  onMoveToBackground,
+  onStopTask,
+  getSubagentTurns,
+  onLoadSubagentTurns,
+  onInspectSubagent,
+  onRewindCheckpoint,
+  onForkCheckpoint,
+  onCopyText,
+  onSearchWorkspace,
+  onOpenCodeRight,
+  onKeepAllDiffs,
+  onUndoAllDiffs,
 }: AgentChatPaneProps): React.JSX.Element {
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const contentHostRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const ignoreScrollSpyUntilRef = useRef(0);
+  const [hasNewActivityBelow, setHasNewActivityBelow] = useState(false);
 
+  // Normalize timeline: prefer Turn Items v2 `turns`, fallback seamlessly to `messages`
+  const turns = useMemo<readonly TurnView[]>(() => {
+    if (turnsProp !== undefined) return turnsProp;
+    if (messages.length === 0) return [];
+    const hydrated = hydrateSessionFromLegacyMessages(
+      createEmptyTimelineStore(),
+      session?.id ?? "default",
+      messages,
+    );
+    return hydrated.get(session?.id ?? "default")?.turns ?? [];
+  }, [turnsProp, messages, session?.id]);
+
+  // Virtualizer for smooth 500+ turn timelines (`V4-E07-S03`), with SSR/static markup fallback
+  const turnVirtualizer = useVirtualizer({
+    count: turns.length,
+    getScrollElement: () => messagesScrollRef.current,
+    estimateSize: () => 220,
+    overscan: 6,
+  });
+  const virtualItems = turnVirtualizer.getVirtualItems();
+  const useVirtualizedRows =
+    typeof window !== "undefined" &&
+    Boolean(messagesScrollRef.current) &&
+    virtualItems.length > 0;
+
+  // Reset scroll state on session switch
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    setHasNewActivityBelow(false);
+  }, [session?.id]);
+
+  // Build hover-revealed right-gutter turn dots (shown when >= 4 turns)
   const turnDots = useMemo<ConversationTurnDot[]>(() => {
-    const out: ConversationTurnDot[] = [];
-    let userCount = 0;
-    for (let i = 0; i < messages.length; i += 1) {
-      const msg = messages[i]!;
-      if (msg.role !== "user") continue;
-      let hasSystemError = false;
-      for (let j = i + 1; j < messages.length; j += 1) {
-        const next = messages[j]!;
-        if (next.role === "user") break;
-        if (next.role === "system") {
-          hasSystemError = true;
-          break;
-        }
-      }
-      out.push({
-        id: msg.id,
-        index: userCount,
-        prompt: msg.text,
-        state: hasSystemError ? "error" : "idle",
-      });
-      userCount += 1;
-    }
-    if (out.length > 0 && isRunning && out[out.length - 1]!.state !== "error") {
-      const last = out[out.length - 1]!;
-      out[out.length - 1] = { ...last, state: "running" };
-    }
-    return out;
-  }, [messages, isRunning]);
+    return turns.map((t, index) => {
+      const userItem = t.items.find((i) => i.kind === "user_message");
+      const prompt =
+        userItem && userItem.kind === "user_message"
+          ? userItem.text
+          : `Turn ${index + 1}`;
+      const matchedCheckpoint = checkpoints[index];
+      return {
+        id: t.turnId,
+        index,
+        prompt,
+        checkpointId: matchedCheckpoint?.id,
+        state:
+          t.status === "running"
+            ? "running"
+            : t.status === "failed"
+              ? "error"
+              : "idle",
+      };
+    });
+  }, [turns, checkpoints]);
 
   const [activeTurnId, setActiveTurnId] = useState<string>("");
 
   useEffect(() => {
-    const latestTurnId = turnDots[turnDots.length - 1]?.id ?? "";
-    setActiveTurnId(latestTurnId);
+    setActiveTurnId(turnDots[turnDots.length - 1]?.id ?? "");
   }, [session?.id, turnDots.length]);
 
-  useEffect(() => {
+  // ResizeObserver sticky-bottom autoscroll (never scrollIntoView — preserves Allotment invariant)
+  const scrollToBottom = useCallback(() => {
     const el = messagesScrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages.length, messages[messages.length - 1]?.text]);
-
-  const handleSelectTurn = useCallback((turnId: string) => {
-    setActiveTurnId(turnId);
-    ignoreScrollSpyUntilRef.current = Date.now() + 400;
-    const el = messagesScrollRef.current;
-    if (!el) return;
-    const target = Array.from(
-      el.querySelectorAll<HTMLElement>("[data-turn-id]"),
-    ).find((node) => node.dataset.turnId === turnId);
-    if (!target) return;
-    el.scrollTo({
-      top: Math.max(0, target.offsetTop - 16),
-      behavior: "smooth",
-    });
+    stickToBottomRef.current = true;
+    setHasNewActivityBelow(false);
   }, []);
 
-  const handleMessagesScroll = useCallback(() => {
-    if (Date.now() < ignoreScrollSpyUntilRef.current) return;
-    const el = messagesScrollRef.current;
-    if (!el) return;
-    const turnEls = Array.from(
-      el.querySelectorAll<HTMLElement>("[data-turn-id]"),
-    );
-    if (turnEls.length === 0) return;
-    const nearBottom =
-      el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
-    if (nearBottom) {
-      const lastId = turnEls[turnEls.length - 1]?.dataset.turnId ?? "";
-      if (lastId) {
-        setActiveTurnId((cur) => (cur === lastId ? cur : lastId));
-      }
-      return;
-    }
-    let nextActive = turnEls[0]?.dataset.turnId ?? "";
-    for (const node of turnEls) {
-      if (node.offsetTop <= el.scrollTop + 56) {
-        nextActive = node.dataset.turnId ?? nextActive;
+  useEffect(() => {
+    const scrollEl = messagesScrollRef.current;
+    const hostEl = contentHostRef.current;
+    if (!scrollEl || !hostEl || typeof ResizeObserver === "undefined") return;
+
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
       } else {
-        break;
+        setHasNewActivityBelow(true);
+      }
+    });
+    observer.observe(hostEl);
+    return () => observer.disconnect();
+  }, [turns.length > 0]);
+
+  const handleScroll = useCallback(() => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 48;
+    stickToBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setHasNewActivityBelow(false);
+    }
+
+    if (Date.now() < ignoreScrollSpyUntilRef.current) return;
+    let current = "";
+    if (useVirtualizedRows) {
+      const vItems = turnVirtualizer.getVirtualItems();
+      for (const vRow of vItems) {
+        if (vRow.start <= el.scrollTop + 120 && vRow.end > el.scrollTop) {
+          const turn = turns[vRow.index];
+          if (turn) {
+            current = turn.turnId;
+          }
+        }
+      }
+      if (!current && vItems.length > 0) {
+        const first = vItems[0];
+        if (first) {
+          current = turns[first.index]?.turnId ?? "";
+        }
+      }
+    } else {
+      const nodes = el.querySelectorAll<HTMLElement>("[data-turn-id]");
+      for (const node of nodes) {
+        if (node.offsetTop - el.scrollTop <= 120) {
+          current = node.dataset.turnId ?? "";
+        }
       }
     }
-    if (nextActive) {
-      setActiveTurnId((cur) => (cur === nextActive ? cur : nextActive));
-    }
-  }, []);
+    if (current) setActiveTurnId(current);
+  }, [useVirtualizedRows, turnVirtualizer, turns]);
 
-  const branchName =
-    typeof session?.metadata?.branchName === "string"
-      ? session.metadata.branchName
-      : null;
+  const handleSelectTurn = useCallback(
+    (turnId: string) => {
+      setActiveTurnId(turnId);
+      ignoreScrollSpyUntilRef.current = Date.now() + 400;
+      const idx = turns.findIndex((t) => t.turnId === turnId);
+      const el = messagesScrollRef.current;
+      if (!el || idx < 0) return;
+      stickToBottomRef.current = false;
+      if (useVirtualizedRows) {
+        turnVirtualizer.scrollToIndex(idx, { align: "start" });
+        return;
+      }
+      const target = Array.from(
+        el.querySelectorAll<HTMLElement>("[data-turn-id]"),
+      ).find((node) => node.dataset.turnId === turnId);
+      if (!target) return;
+      el.scrollTop = Math.max(0, target.offsetTop - 16);
+    },
+    [turns, useVirtualizedRows, turnVirtualizer],
+  );
+
   const isWorktree =
     session?.metadata?.environment === "worktree" ||
     session?.metadata?.worktree === true;
+  const worktreeBranch =
+    typeof session?.metadata?.branchName === "string"
+      ? session.metadata.branchName
+      : "worktree";
+
+  const repoDisplayName =
+    projectName ||
+    (workspaceDir ? workspaceDir.split("/").filter(Boolean).pop() : undefined) ||
+    "this workspace";
+
+  const dirtyCount = gitStatus?.files?.length ?? 0;
+
+  // 3 repo-aware starter chips for calm Welcome screen (04-§3.5)
+  const starterChips = useMemo(
+    () => [
+      {
+        label:
+          dirtyCount > 0
+            ? `Review ${dirtyCount} uncommitted change${dirtyCount === 1 ? "" : "s"}`
+            : "Review recent changes",
+        icon: GitCompare,
+        prompt:
+          "Review the current uncommitted git changes in this repository and flag any bugs, edge cases, or missing tests.",
+      },
+      {
+        label: "Map this codebase",
+        icon: Compass,
+        prompt:
+          "Inspect this workspace structure and summarize the key packages, entrypoints, and architecture patterns.",
+      },
+      {
+        label: "Run test suite",
+        icon: CheckCircle2,
+        prompt:
+          "Run the relevant unit tests for this workspace and report the exact pass/fail results.",
+      },
+    ],
+    [dirtyCount],
+  );
+
+  const isWelcome = turns.length === 0;
+
+  const composerElement = (
+    <div className="composer-column">
+      {planSteps.length > 0 && (
+        <PlanProgressCard
+          steps={planSteps}
+          planMode={planMode}
+          onApproveAndExecute={
+            planMode === "plan"
+              ? () => {
+                  onPlanModeChange?.("act");
+                  onSendPrompt("Plan approved. Proceed with execution.");
+                }
+              : undefined
+          }
+        />
+      )}
+
+      {diffs.length > 0 && onReviewDiff && (
+        <WorkingSetBar
+          diffs={diffs}
+          onReviewDiff={onReviewDiff}
+          onOpenCode={onOpenCodeRight ?? onOpenFilePath}
+          onKeepAll={onKeepAllDiffs}
+          onUndoAll={onUndoAllDiffs}
+        />
+      )}
+
+      <SmartComposer
+        promptDraft={promptDraft}
+        attachedFiles={attachedFiles}
+        activeEditorPath={activeEditorPath}
+        files={files}
+        isRunning={isRunning}
+        isFirstTurn={isWelcome}
+        modelId={modelId}
+        availableModels={availableModels}
+        mode={mode}
+        approvalModes={approvalModes}
+        effort={effort}
+        planMode={planMode}
+        queueMode={queueMode}
+        environment={environment}
+        cloudSpacesAvailable={cloudSpacesAvailable}
+        contextTelemetry={contextTelemetry}
+        slashCommands={slashCommands}
+        statusNote={statusNote}
+        onSearchWorkspace={onSearchWorkspace}
+        onPromptDraftChange={onPromptDraftChange}
+        onSendPrompt={onSendPrompt}
+        onRunUserCommand={onRunUserCommand}
+        onCancelTurn={onCancelTurn}
+        onAttachFile={onAttachFile}
+        onRemoveAttachment={onRemoveAttachment}
+        onAttachActiveFile={onAttachActiveFile}
+        onModelChange={onModelChange}
+        onModeChange={onModeChange}
+        onEffortChange={onEffortChange}
+        onPlanModeChange={onPlanModeChange}
+        onQueueModeChange={onQueueModeChange}
+        onEnvironmentChange={onEnvironmentChange}
+        onCompactContext={onCompactContext}
+        onSlashCommand={onSlashCommand}
+      />
+    </div>
+  );
 
   return (
-    <section className="chat-pane" aria-label="Agent HQ Thread">
-      <header className="chat-topbar">
-        <div className="chat-thread-meta">
-          <HarnessLogo size={16} variant="badge" />
-          <div>
-            <div className="chat-thread-title">
-              {session?.title || "New Conversation"}
-              {isWorktree && branchName && (
-                <span className="worktree-badge">
-                  <GitBranch size={10} />
-                  <span>{branchName}</span>
-                </span>
-              )}
-            </div>
-            <div className="chat-thread-sub">
-              {session?.workspaceDir || workspaceDir || "No workspace mounted"}
-            </div>
-          </div>
-        </div>
+    <section className="chat-pane" aria-label="Agent Conversation">
+      {/* Dedicated assertive screen-reader live slot strictly for approval prompts */}
+      <div className="sr-only" role="status" aria-live="assertive" aria-atomic="true">
+        {activeApprovalAnnouncement || ""}
+      </div>
 
-        <div className="chat-controls">
-          {isWorktree && (
-            <div className="worktree-action-bar">
-              {onReviewWorktree && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={onReviewWorktree}
-                >
-                  Review Worktree
-                </button>
-              )}
-              {onMergeWorktree && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={onMergeWorktree}
-                >
-                  <GitMerge size={11} />
-                  <span>Merge</span>
-                </button>
-              )}
-              {onDiscardWorktree && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={onDiscardWorktree}
-                  title="Discard worktree & branch"
-                >
-                  <Trash2 size={11} />
-                </button>
-              )}
-            </div>
-          )}
-
-          {onNewConversation ? (
-            <div className="chat-new-actions">
+      {/* Worktree contextual chip ONLY when thread is running in an isolated git worktree */}
+      {isWorktree && (
+        <div className="worktree-strip">
+          <span className="worktree-chip">
+            <Icon icon={GitBranch} size="meta" />
+            <span>worktree: {worktreeBranch}</span>
+          </span>
+          <div className="worktree-strip-actions">
+            {onReviewWorktree && (
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => onNewConversation("local")}
-                title="New conversation in this project (⌘N)"
+                className="btn btn-sm btn-subtle"
+                onClick={onReviewWorktree}
               >
-                <Plus size={12} />
-                <span>New</span>
+                <Icon icon={GitCompare} size="meta" />
+                <span>Review</span>
               </button>
+            )}
+            {onMergeWorktree && (
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => onNewConversation("worktree")}
-                title="New isolated Git worktree conversation"
+                className="btn btn-sm btn-primary"
+                onClick={onMergeWorktree}
               >
-                <GitBranch size={11} />
-                <span>Worktree</span>
+                <Icon icon={GitMerge} size="meta" />
+                <span>Merge</span>
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={onNewThread}
-              title="New Conversation (⌘N)"
-            >
-              <Plus size={12} />
-              <span>New</span>
-            </button>
-          )}
-        </div>
-      </header>
-
-      <div className="chat-messages-stage">
-        {turnDots.length > 0 && (
-          <ConversationTurnRail
-            turns={turnDots}
-            activeTurnId={activeTurnId || turnDots[turnDots.length - 1]!.id}
-            onSelectTurn={handleSelectTurn}
-          />
-        )}
-        <div
-          className={`messages-scroll${turnDots.length > 0 ? " has-turn-rail" : ""}`}
-          ref={messagesScrollRef}
-          onScroll={handleMessagesScroll}
-        >
-        {planSteps.length > 0 && (
-          <div className="pinned-plan-host">
-            <PlanProgressCard
-              steps={planSteps}
-              planMode={planMode}
-              onApproveAndExecute={
-                onPlanModeChange ? () => onPlanModeChange("act") : undefined
-              }
-            />
+            )}
+            {onDiscardWorktree && (
+              <button
+                type="button"
+                className="btn btn-sm btn-subtle"
+                onClick={onDiscardWorktree}
+              >
+                <Icon icon={Trash2} size="meta" />
+                <span>Discard</span>
+              </button>
+            )}
           </div>
-        )}
+        </div>
+      )}
 
-        {messages.length === 0 ? (
-          <div className="welcome-stage">
-            <div className="welcome-brand-logo">
-              <HarnessLogo size={44} variant="app" />
+      {isWelcome ? (
+        <main className="welcome-center-shell" aria-label="New conversation">
+          <div className="welcome-center-inner">
+            <div className="welcome-greeting-row">
+              <HarnessLogo size={24} variant="mark" className="welcome-mark-muted" />
+              <h1 className="welcome-greeting-title">
+                What should we build in <span>{repoDisplayName}</span>?
+              </h1>
             </div>
-            <h1 className="welcome-title">
-              What are we building?
-            </h1>
-            <p className="welcome-subtitle">
-              Run parallel threads across workspaces and isolated Git worktrees, inspect diffs beside source code, and steer execution inline.
-            </p>
 
-            {showWelcomePrompts && (
-              <div className="starter-list" role="list">
-                {STARTER_PROMPTS.map(({ title, description, prompt, Icon }) => (
+            {composerElement}
+
+            {showWelcomePrompts ? (
+              <div className="welcome-chip-row">
+                {starterChips.map((chip) => (
                   <button
-                    key={title}
+                    key={chip.label}
                     type="button"
-                    role="listitem"
-                    className="starter-row"
-                    onClick={() => onSendPrompt(prompt)}
+                    className="welcome-suggestion-chip"
+                    onClick={() => onSendPrompt(chip.prompt)}
                   >
-                    <span className="starter-icon" aria-hidden="true">
-                      <Icon size={14} />
-                    </span>
-                    <span className="starter-copy">
-                      <span className="starter-title">{title}</span>
-                      <span className="starter-desc">{description}</span>
-                    </span>
+                    <Icon icon={chip.icon} size="meta" />
+                    <span>{chip.label}</span>
                   </button>
                 ))}
               </div>
+            ) : (
+              <EmptyState
+                icon={Sparkles}
+                message={`Start a new turn in ${repoDisplayName}.`}
+              />
+            )}
+          </div>
+        </main>
+      ) : (
+        <>
+          <div className="chat-messages-stage">
+            <main
+              ref={messagesScrollRef}
+              className={`messages-scroll ${turnDots.length > 0 ? "has-turn-rail" : ""}`.trim()}
+              role="log"
+              aria-live="polite"
+              aria-relevant="additions"
+              onScroll={handleScroll}
+            >
+              <div ref={contentHostRef} className="turn-stream">
+                {useVirtualizedRows ? (
+                  <div
+                    style={{
+                      height: `${turnVirtualizer.getTotalSize()}px`,
+                      width: "100%",
+                      position: "relative",
+                    }}
+                  >
+                    {virtualItems.map((vRow) => {
+                      const turn = turns[vRow.index];
+                      if (!turn) return null;
+                      const matchingCp = checkpoints[vRow.index];
+                      return (
+                        <div
+                          key={turn.turnId}
+                          data-index={vRow.index}
+                          ref={turnVirtualizer.measureElement}
+                          style={{
+                            position: "absolute",
+                            top: 0,
+                            left: 0,
+                            width: "100%",
+                            transform: `translateY(${vRow.start}px)`,
+                          }}
+                        >
+                          <TurnBlock
+                            turn={turn}
+                            showThinkingByDefault={showThinkingTraces}
+                            onResolvePermission={onResolvePermission}
+                            onOpenFilePath={onOpenFilePath}
+                            onOpenDiffPath={onReviewDiff}
+                            onOpenCanvas={onOpenCanvas}
+                            onOpenInTerminal={onOpenInTerminal}
+                            onMoveToBackground={onMoveToBackground}
+                            onStopTask={onStopTask}
+                            getSubagentTurns={getSubagentTurns}
+                            onLoadSubagentTurns={onLoadSubagentTurns}
+                            onInspectSubagent={onInspectSubagent}
+                            onCopyText={onCopyText}
+                            disableRetry={isRunning}
+                            onRetryTurn={(t) => {
+                              if (isRunning) return;
+                              const userMsg = t.items.find(
+                                (i) => i.kind === "user_message",
+                              );
+                              if (userMsg && userMsg.kind === "user_message") {
+                                onSendPrompt(userMsg.text);
+                              }
+                            }}
+                            onRestoreCheckpoint={
+                              matchingCp && onRewindCheckpoint
+                                ? () => onRewindCheckpoint(matchingCp.id, "both")
+                                : undefined
+                            }
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  turns.map((turn, idx) => {
+                    const matchingCp = checkpoints[idx];
+                    return (
+                      <TurnBlock
+                        key={turn.turnId}
+                        turn={turn}
+                        showThinkingByDefault={showThinkingTraces}
+                        onResolvePermission={onResolvePermission}
+                        onOpenFilePath={onOpenFilePath}
+                        onOpenDiffPath={onReviewDiff}
+                        onOpenCanvas={onOpenCanvas}
+                        onOpenInTerminal={onOpenInTerminal}
+                        onMoveToBackground={onMoveToBackground}
+                        onStopTask={onStopTask}
+                        getSubagentTurns={getSubagentTurns}
+                        onLoadSubagentTurns={onLoadSubagentTurns}
+                        onInspectSubagent={onInspectSubagent}
+                        onCopyText={onCopyText}
+                        disableRetry={isRunning}
+                        onRetryTurn={(t) => {
+                          if (isRunning) return;
+                          const userMsg = t.items.find(
+                            (i) => i.kind === "user_message",
+                          );
+                          if (userMsg && userMsg.kind === "user_message") {
+                            onSendPrompt(userMsg.text);
+                          }
+                        }}
+                        onRestoreCheckpoint={
+                          matchingCp && onRewindCheckpoint
+                            ? () => onRewindCheckpoint(matchingCp.id, "both")
+                            : undefined
+                        }
+                      />
+                    );
+                  })
+                )}
+              </div>
+            </main>
+
+            {hasNewActivityBelow && (
+              <button
+                type="button"
+                className="new-activity-pill"
+                onClick={scrollToBottom}
+              >
+                <Icon icon={ArrowDown} size="meta" />
+                <span>New activity</span>
+              </button>
             )}
 
-            <div className="welcome-hints">
-              <span>
-                <kbd className="kbd-chip">⌘K</kbd> Commands
-              </span>
-              <span>
-                <kbd className="kbd-chip">@</kbd> Attach file
-              </span>
-              <span>
-                <kbd className="kbd-chip">/</kbd> Slash actions
-              </span>
-              <span>
-                <kbd className="kbd-chip">⌘J</kbd> Terminal
-              </span>
-            </div>
+            {/* Hover-revealed right-gutter minimap when >= 4 turns */}
+            <ConversationTurnRail
+              turns={turnDots}
+              activeTurnId={activeTurnId}
+              onSelectTurn={handleSelectTurn}
+              onRestoreBoth={
+                onRewindCheckpoint
+                  ? (cpId) => onRewindCheckpoint(cpId, "both")
+                  : undefined
+              }
+              onRestoreCodeOnly={
+                onRewindCheckpoint
+                  ? (cpId) => onRewindCheckpoint(cpId, "workspace")
+                  : undefined
+              }
+              onFork={onForkCheckpoint}
+              onEditAndResubmit={(prompt) => {
+                onPromptDraftChange(prompt);
+              }}
+            />
           </div>
-        ) : (
-          messages.map((msg, idx) => {
-            const isStreamingThisMsg =
-              isRunning && msg.role === "assistant" && idx === messages.length - 1;
-            return (
-              <article
-                key={msg.id}
-                data-turn-id={msg.role === "user" ? msg.id : undefined}
-                className={`message-card role-${msg.role}${idx < messages.length - 6 ? " is-deferred" : ""}`}
-              >
-                <header className="message-head">
-                  <span className="message-role">
-                    {msg.role === "user"
-                      ? "You"
-                      : msg.role === "assistant"
-                        ? "Braid"
-                        : "System"}
-                  </span>
-                  {showTokenUsage && msg.usage && (
-                    <span className="message-usage">
-                      {msg.usage.inputTokens ?? 0} in / {msg.usage.outputTokens ?? 0} out
-                    </span>
-                  )}
-                </header>
 
-                {msg.attachedFiles && msg.attachedFiles.length > 0 && (
-                  <div className="msg-attachments">
-                    {msg.attachedFiles.map((filePath) => (
-                      <button
-                        key={filePath}
-                        type="button"
-                        className="attachment-chip"
-                        onClick={() => onOpenFilePath?.(filePath)}
-                      >
-                        <FileCode2 size={11} />
-                        <span>{filePath}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {showThinkingTraces && msg.thinking && (
-                  <ThinkingBlock text={msg.thinking} />
-                )}
-
-                {msg.toolCalls && msg.toolCalls.length > 0 && (
-                  <ToolActivityGroup
-                    toolCalls={msg.toolCalls}
-                    onOpenFilePath={onOpenFilePath}
-                  />
-                )}
-
-                {(msg.text || isStreamingThisMsg) && (
-                  <div className="message-markdown">
-                    {msg.text ? (
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={{
-                          code({ className, children, ...props }) {
-                            const match = /language-(\w+)/.exec(className || "");
-                            const raw = String(children).replace(/\n$/, "");
-                            if (match || raw.includes("\n")) {
-                              return (
-                                <CodeBlockWithCopy
-                                  language={match?.[1]}
-                                  code={raw}
-                                />
-                              );
-                            }
-                            return (
-                              <code className="md-inline-code" {...props}>
-                                {children}
-                              </code>
-                            );
-                          },
-                        }}
-                      >
-                        {msg.text}
-                      </ReactMarkdown>
-                    ) : (
-                      <span className="streaming-placeholder">
-                        <Loader2 size={13} className="spin" /> Working…
-                      </span>
-                    )}
-                  </div>
-                )}
-              </article>
-            );
-          })
-        )}
-        </div>
-      </div>
-
-      <div className="composer-region">
-        {onReviewDiff && (
-          <WorkingSetBar
-            diffs={diffs}
-            onReviewDiff={onReviewDiff}
-            onOpenCode={onOpenCodeRight}
-            onKeepAll={onKeepAllDiffs}
-            onUndoAll={onUndoAllDiffs}
-          />
-        )}
-
-        <SmartComposer
-          promptDraft={promptDraft}
-          attachedFiles={attachedFiles}
-          activeEditorPath={activeEditorPath}
-          files={files}
-          isRunning={isRunning}
-          statusNote={statusNote}
-          modelId={modelId}
-          availableModels={availableModels}
-          mode={mode}
-          approvalModes={approvalModes}
-          effort={effort}
-          planMode={planMode}
-          queueMode={queueMode}
-          contextTelemetry={contextTelemetry}
-          onPromptDraftChange={onPromptDraftChange}
-          onSendPrompt={onSendPrompt}
-          onCancelTurn={onCancelTurn}
-          onAttachFile={onAttachFile}
-          onAttachActiveFile={onAttachActiveFile}
-          onRemoveAttachment={onRemoveAttachment}
-          onModelChange={onModelChange}
-          onModeChange={onModeChange}
-          onEffortChange={onEffortChange}
-          onPlanModeChange={onPlanModeChange}
-          onQueueModeChange={onQueueModeChange}
-          onCompactContext={onCompactContext}
-          onSlashCommand={onSlashCommand}
-        />
-      </div>
+          <div className="composer-region">{composerElement}</div>
+        </>
+      )}
     </section>
   );
 }

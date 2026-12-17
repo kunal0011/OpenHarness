@@ -8,10 +8,12 @@ import type {
   EventBus,
   HarnessEvent,
   LaneScheduler,
+  MaybePromise,
   SessionId,
   SessionStoreLike,
   TranscriptTreeLike,
 } from "@harness/core";
+import { hydrateTurnsFromJsonlEntries } from "@harness/gateway";
 import type { ShadowGit } from "@harness/storage";
 import {
   capturePostTurnSnapshot,
@@ -56,6 +58,94 @@ const APPROVAL_MODE_CYCLE: readonly ApprovalMode[] = [
   "full_auto",
 ];
 
+export const MAX_TUI_TRANSCRIPT_ITEMS = 500;
+
+interface TreeWithLeaves extends TranscriptTreeLike {
+  getLeaves?: () => MaybePromise<Array<{ id: string }>>;
+}
+
+async function loadSessionTranscriptItems(
+  sessionId: SessionId,
+  opts: {
+    store?: SessionStoreLike;
+    tree?: TranscriptTreeLike;
+    getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
+    maxItems: number;
+  },
+): Promise<TranscriptItem[]> {
+  const sessionTree = opts.getTree ? await opts.getTree(sessionId) : opts.tree;
+  if (!sessionTree) {
+    return [];
+  }
+  const sessionRecord = opts.store ? await opts.store.getSession(sessionId) : null;
+  let headEntryId = sessionRecord?.headEntryId ?? null;
+  if (!headEntryId) {
+    const leaves = await (sessionTree as TreeWithLeaves).getLeaves?.();
+    if (leaves && leaves.length > 0) {
+      headEntryId = leaves[leaves.length - 1]?.id ?? null;
+    }
+  }
+  if (!headEntryId) {
+    return [];
+  }
+  const branch = await sessionTree.getBranch(headEntryId);
+  const turns = hydrateTurnsFromJsonlEntries(sessionId, branch);
+  const loaded: TranscriptItem[] = [];
+  for (const turn of turns) {
+    let turnTools: ToolActivity[] = [];
+    for (const item of turn.items) {
+      if (item.kind === "user_message") {
+        if (turnTools.length > 0) {
+          loaded.push({
+            id: crypto.randomUUID(),
+            role: "assistant",
+            text: "",
+            tools: turnTools,
+          });
+          turnTools = [];
+        }
+        loaded.push({
+          id: item.id || crypto.randomUUID(),
+          role: "user",
+          text: item.text,
+        });
+      } else if (item.kind === "tool_call") {
+        turnTools.push({
+          toolCallId: item.toolCallId,
+          toolName: item.toolName,
+          status:
+            item.status === "completed"
+              ? "done"
+              : item.status === "failed" || item.status === "cancelled"
+                ? "error"
+                : "running",
+          durationMs: item.durationMs,
+          error: item.error,
+        });
+      } else if (item.kind === "agent_message") {
+        loaded.push({
+          id: item.id || crypto.randomUUID(),
+          role: "assistant",
+          text: item.text,
+          ...(turnTools.length > 0 ? { tools: turnTools } : {}),
+        });
+        turnTools = [];
+      }
+    }
+    if (turnTools.length > 0) {
+      loaded.push({
+        id: crypto.randomUUID(),
+        role: "assistant",
+        text: "",
+        tools: turnTools,
+      });
+    }
+  }
+  return loaded.length > opts.maxItems
+    ? loaded.slice(loaded.length - opts.maxItems)
+    : loaded;
+}
+
 export interface AppProps {
   engine: AgentEngine;
   eventBus: EventBus;
@@ -67,9 +157,10 @@ export interface AppProps {
   marketplaceManager?: MarketplaceManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
-  getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
   compaction?: CompactionPipeline;
   contextBudget?: CompactionBudget;
+  maxTranscriptItems?: number;
   initialPrompt?: string;
   initialMode?: ApprovalMode;
   initialModelId?: string;
@@ -117,12 +208,12 @@ export function App(props: AppProps): React.JSX.Element {
   const resolvedInitialMode: ApprovalMode =
     initialMode ??
     (typeof (engine as Partial<AgentEngine>).getApprovalMode === "function"
-      ? engine.getApprovalMode()
+      ? engine.getApprovalMode(props.sessionId)
       : "manual");
   const resolvedInitialModelId: string =
     initialModelId ??
     (typeof (engine as Partial<AgentEngine>).getModelId === "function"
-      ? engine.getModelId()
+      ? engine.getModelId(props.sessionId)
       : "default");
 
   const [mode, setMode] = useState<ApprovalMode>(resolvedInitialMode);
@@ -160,9 +251,22 @@ export function App(props: AppProps): React.JSX.Element {
   const turnQueueRef = useRef<Promise<void>>(Promise.resolve());
   const initialRanRef = useRef<boolean>(false);
 
-  const appendItem = useCallback((item: Omit<TranscriptItem, "id">) => {
-    setItems((prev) => [...prev, { ...item, id: crypto.randomUUID() }]);
-  }, []);
+  const maxTranscriptItems = Math.max(
+    1,
+    props.maxTranscriptItems ?? MAX_TUI_TRANSCRIPT_ITEMS,
+  );
+
+  const appendItem = useCallback(
+    (item: Omit<TranscriptItem, "id">) => {
+      setItems((prev) => {
+        const next = [...prev, { ...item, id: crypto.randomUUID() }];
+        return next.length > maxTranscriptItems
+          ? next.slice(next.length - maxTranscriptItems)
+          : next;
+      });
+    },
+    [maxTranscriptItems],
+  );
 
   const applyModeChange = useCallback(
     async (nextMode: ApprovalMode) => {
@@ -214,7 +318,7 @@ export function App(props: AppProps): React.JSX.Element {
         engine.setModel(nextModelId, activeSessionRef.current);
         resolvedId =
           typeof (engine as Partial<AgentEngine>).getModelId === "function"
-            ? engine.getModelId()
+            ? engine.getModelId(activeSessionRef.current)
             : nextModelId;
       }
       modelIdRef.current = resolvedId;
@@ -225,6 +329,9 @@ export function App(props: AppProps): React.JSX.Element {
   );
 
   useEffect(() => {
+    let sawV2TextDelta = false;
+    let sawV2ThinkingDelta = false;
+
     const unsubscribe = eventBus.subscribe("*", (event: HarnessEvent) => {
       if (event.sessionId !== activeSessionRef.current) {
         return;
@@ -232,6 +339,8 @@ export function App(props: AppProps): React.JSX.Element {
 
       switch (event.type) {
         case "turn.started": {
+          sawV2TextDelta = false;
+          sawV2ThinkingDelta = false;
           statusRef.current = "running";
           setStatus("running");
           streamingTextRef.current = "";
@@ -242,22 +351,158 @@ export function App(props: AppProps): React.JSX.Element {
           break;
         }
         case "thinking.delta": {
-          setStreamingThinking((prev) => prev + event.delta);
+          if (!sawV2ThinkingDelta) {
+            setStreamingThinking((prev) => prev + event.delta);
+          }
           break;
         }
         case "text.delta": {
-          streamingTextRef.current += event.delta;
-          setStreamingText(streamingTextRef.current);
+          if (!sawV2TextDelta) {
+            streamingTextRef.current += event.delta;
+            setStreamingText(streamingTextRef.current);
+          }
+          break;
+        }
+        case "item.started": {
+          const item = event.item;
+          if (item.kind === "tool_call") {
+            const exists = activeToolsRef.current.some(
+              (t) => t.toolCallId === item.toolCallId,
+            );
+            if (!exists) {
+              const next: ToolActivity = {
+                toolCallId: item.toolCallId,
+                toolName: item.toolName,
+                status: "running",
+              };
+              activeToolsRef.current = [...activeToolsRef.current, next];
+              setActiveTools(activeToolsRef.current);
+            }
+          }
+          break;
+        }
+        case "item.delta": {
+          if (event.field === "text") {
+            if (!sawV2TextDelta) {
+              sawV2TextDelta = true;
+            }
+            streamingTextRef.current += event.delta;
+            setStreamingText(streamingTextRef.current);
+          } else if (event.field === "summary" || event.field === "raw") {
+            if (!sawV2ThinkingDelta) {
+              sawV2ThinkingDelta = true;
+            }
+            setStreamingThinking((prev) => prev + event.delta);
+          }
+          break;
+        }
+        case "item.updated": {
+          const patch = event.patch as Partial<{
+            toolCallId?: string;
+            status?: string;
+            durationMs?: number;
+            error?: string;
+          }>;
+          if (patch.toolCallId) {
+            const statusVal: ToolActivity["status"] =
+              patch.status === "completed"
+                ? "done"
+                : patch.status === "failed" || patch.status === "cancelled"
+                  ? "error"
+                  : "running";
+            activeToolsRef.current = activeToolsRef.current.map((tool) =>
+              tool.toolCallId === patch.toolCallId
+                ? {
+                    ...tool,
+                    status: statusVal,
+                    durationMs: patch.durationMs ?? tool.durationMs,
+                    error: patch.error ?? tool.error,
+                  }
+                : tool,
+            );
+            setActiveTools(activeToolsRef.current);
+          }
+          break;
+        }
+        case "item.completed": {
+          const item = event.item;
+          if (item.kind === "tool_call") {
+            const statusVal: ToolActivity["status"] =
+              item.status === "completed"
+                ? "done"
+                : item.status === "failed" || item.status === "cancelled"
+                  ? "error"
+                  : "running";
+            const exists = activeToolsRef.current.some(
+              (t) => t.toolCallId === item.toolCallId,
+            );
+            if (exists) {
+              activeToolsRef.current = activeToolsRef.current.map((tool) =>
+                tool.toolCallId === item.toolCallId
+                  ? {
+                      ...tool,
+                      status: statusVal,
+                      durationMs: item.durationMs ?? tool.durationMs,
+                      error: item.error ?? tool.error,
+                    }
+                  : tool,
+              );
+            } else {
+              activeToolsRef.current = [
+                ...activeToolsRef.current,
+                {
+                  toolCallId: item.toolCallId,
+                  toolName: item.toolName,
+                  status: statusVal,
+                  durationMs: item.durationMs,
+                  error: item.error,
+                },
+              ];
+            }
+            setActiveTools(activeToolsRef.current);
+          } else if (
+            item.kind === "agent_message" &&
+            streamingTextRef.current.length === 0 &&
+            item.text.length > 0
+          ) {
+            streamingTextRef.current = item.text;
+            setStreamingText(item.text);
+          }
+          break;
+        }
+        case "step.retrying": {
+          appendItem({
+            role: "system",
+            text: `[retry] step ${event.stepIndex} attempt ${event.attempt}: ${event.reason}`,
+          });
+          break;
+        }
+        case "turn.plan_updated": {
+          if (event.steps.length > 0) {
+            const summary = event.steps
+              .map((s) => `[${s.status}] ${s.title}`)
+              .join(" · ");
+            appendItem({
+              role: "system",
+              text: `[plan] ${summary}`,
+            });
+          }
           break;
         }
         case "tool.call_started": {
-          const next: ToolActivity = {
-            toolCallId: event.toolCallId,
-            toolName: event.toolName,
-            status: "running",
-          };
-          activeToolsRef.current = [...activeToolsRef.current, next];
-          setActiveTools(activeToolsRef.current);
+          if (
+            !activeToolsRef.current.some(
+              (t) => t.toolCallId === event.toolCallId,
+            )
+          ) {
+            const next: ToolActivity = {
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              status: "running",
+            };
+            activeToolsRef.current = [...activeToolsRef.current, next];
+            setActiveTools(activeToolsRef.current);
+          }
           break;
         }
         case "tool.call_completed": {
@@ -386,7 +631,7 @@ export function App(props: AppProps): React.JSX.Element {
       const trimmed = rawLine.trim();
       if (!trimmed) return;
 
-      if (trimmed.startsWith("/")) {
+      if (trimmed.startsWith("/") || trimmed.startsWith("!")) {
         const res = await executeSlashCommand(trimmed, {
           sessionId: activeSessionRef.current,
           workspaceDir,
@@ -418,9 +663,26 @@ export function App(props: AppProps): React.JSX.Element {
             return undefined;
           },
           onModelChange: applyModelChange,
-          onSessionChange: (newSessionId) => {
+          onSessionChange: async (newSessionId) => {
             activeSessionRef.current = newSessionId;
             setActiveSessionId(newSessionId);
+            streamingTextRef.current = "";
+            setStreamingText("");
+            setStreamingThinking("");
+            activeToolsRef.current = [];
+            setActiveTools([]);
+            setApprovalQueue([]);
+            try {
+              const reloaded = await loadSessionTranscriptItems(newSessionId, {
+                store,
+                tree,
+                getTree,
+                maxItems: maxTranscriptItems,
+              });
+              setItems(reloaded);
+            } catch {
+              setItems([]);
+            }
           },
         });
 
@@ -547,6 +809,7 @@ export function App(props: AppProps): React.JSX.Element {
       exit,
       getTree,
       laneScheduler,
+      maxTranscriptItems,
       onExit,
       onModeChange,
       shadowGit,

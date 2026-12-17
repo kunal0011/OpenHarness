@@ -1,18 +1,18 @@
 # Harness
 
-> Universal Multi-Channel AI Agent Harness (v2): compiled Bun daemon + Tauri v2 Desktop workbench, SEP-1865 sandboxed MCP canvases, `@pierre/diffs` interactive review, 4 approval modes, atomic `/rewind` checkpoints, and `<$40/mo` GCP Remote Spaces.
+> Universal Multi-Channel AI Agent Harness (v2): compiled Bun daemon + Electron 35 Desktop workbench, SEP-1865 sandboxed MCP canvases, `@pierre/diffs` interactive review, 4 approval modes, atomic `/rewind` checkpoints, and `<$40/mo` GCP Remote Spaces.
 
 ## Documentation & Guides
 
 - [Full Machine-Readable Reference](/llms-full.txt): Complete CLI subcommands, Gateway REST/WS API, 4 approval modes, and Marketplace schemas
-- [Documentation Hub](docs/README.md): Index of all 24 architecture, roadmap, and harness research documents
+- [Documentation Hub](docs/README.md): Index of architecture specs, v2/v3/v4 plans, and harness research documents
 - [v2 Epics & Stories](docs/roadmap/v2-epics-and-stories.md): Engineering backlog across Epics 6–10
 - [GCP <$40/mo Production & Launch Website](docs/architecture/gcp-production-and-launch-website.md): Cloud Run, Firestore, GCS Litestream, GCE Spot gVisor, and 8-target releases
 
 ## Runtime Interfaces & Protocols
 
 - CLI Subcommands: `tui`, `ask`, `rpc` (JSON-RPC stdio), `acp` (Agent Client Protocol stdio), `web`, `gateway`, `marketplace`, `upgrade`, `undo`, `redo`
-- Gateway HTTP/SSE/WS Endpoints: `/health`, `/event` (SSE), `/ws` (WebSocket with `?lastEventId`), `/api/sessions`, `/api/mode`, `/api/model`, `/api/marketplace/catalog`, `/api/spaces`
+- Gateway HTTP/SSE/WS Endpoints: `/health`, `/event` (SSE with `?sinceSeq=` / `Last-Event-ID`), `/ws` (WebSocket with `?sinceSeq=` / `?lastEventId`), `/api/sessions`, `/api/mode`, `/api/model`, `/api/marketplace/catalog`, `/api/spaces`
 - MCP & Desktop Deep Links: SEP-1865 `sandbox="allow-scripts"` iframe `AppBridge`, `harness://install?kind=<category>&id=<slug>`
 
 ## Installers & Downloads

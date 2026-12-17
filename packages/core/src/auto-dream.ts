@@ -4,14 +4,17 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { EventBus } from "./event-bus";
 import { redactSecrets } from "./memory";
 import type { SharedArtifactManager } from "./shared-artifacts";
+import type { MaybePromise } from "./types";
 
 export const AUTO_DREAM_MAX_LINES = 200;
 export const AUTO_DREAM_MAX_BYTES = 25 * 1024;
@@ -36,6 +39,19 @@ export interface AutoDreamConsolidateContext {
   recentSignals: string[];
 }
 
+export interface AutoDreamDistributedLock {
+  acquireDistributedLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: number,
+  ): MaybePromise<boolean>;
+  releaseDistributedLock(
+    lockKey: string,
+    ownerId: string,
+  ): MaybePromise<boolean | void>;
+}
+
 export interface AutoDreamConsolidatorOptions {
   stateDir: string;
   workspaceDir: string;
@@ -46,6 +62,12 @@ export interface AutoDreamConsolidatorOptions {
   consolidateFn?: (ctx: AutoDreamConsolidateContext) => Promise<string>;
   artifactManager?: SharedArtifactManager;
   eventBus?: EventBus;
+  /** Optional distributed lock store (e.g. `StorageAdapter`) for multi-replica Cloud Run execution. */
+  distributedLock?: AutoDreamDistributedLock;
+  /** Optional lock key override (defaults to `"autodream"` or space-scoped key). */
+  lockKey?: string;
+  /** Optional owner identity override for distributed locks. */
+  ownerId?: string;
 }
 
 export interface AutoDreamRunInput {
@@ -194,6 +216,9 @@ export class AutoDreamConsolidator {
   ) => Promise<string>;
   private readonly artifactManager?: SharedArtifactManager;
   private readonly eventBus?: EventBus;
+  private readonly distributedLock?: AutoDreamDistributedLock;
+  private readonly lockKey: string;
+  private readonly ownerId: string;
 
   constructor(options: AutoDreamConsolidatorOptions) {
     this.stateDir = options.stateDir;
@@ -206,6 +231,9 @@ export class AutoDreamConsolidator {
     this.consolidateFn = options.consolidateFn;
     this.artifactManager = options.artifactManager;
     this.eventBus = options.eventBus;
+    this.distributedLock = options.distributedLock;
+    this.lockKey = options.lockKey ?? "autodream";
+    this.ownerId = options.ownerId ?? `${process.pid}-${crypto.randomUUID()}`;
   }
 
   private get stateFilePath(): string {
@@ -241,7 +269,35 @@ export class AutoDreamConsolidator {
 
   private writeState(state: AutoDreamState): void {
     mkdirSync(this.stateDir, { recursive: true });
-    writeFileSync(this.stateFilePath, JSON.stringify(state, null, 2), "utf8");
+    const tmpPath = `${this.stateFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
+    renameSync(tmpPath, this.stateFilePath);
+  }
+
+  private async readStateAsync(): Promise<AutoDreamState> {
+    try {
+      const raw = await readFile(this.stateFilePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<AutoDreamState>;
+      const lastRunAt =
+        typeof parsed.lastRunAt === "number" && Number.isFinite(parsed.lastRunAt)
+          ? parsed.lastRunAt
+          : 0;
+      const sessionIdsTouched = Array.isArray(parsed.sessionIdsTouched)
+        ? parsed.sessionIdsTouched.filter(
+            (id): id is string => typeof id === "string" && id.length > 0,
+          )
+        : [];
+      return { lastRunAt, sessionIdsTouched };
+    } catch {
+      return { lastRunAt: 0, sessionIdsTouched: [] };
+    }
+  }
+
+  private async writeStateAsync(state: AutoDreamState): Promise<void> {
+    await mkdir(this.stateDir, { recursive: true });
+    const tmpPath = `${this.stateFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    await writeFile(tmpPath, JSON.stringify(state, null, 2), "utf8");
+    await rename(tmpPath, this.stateFilePath);
   }
 
   /** Records a unique session ID touched since the last consolidation run. */
@@ -393,7 +449,26 @@ export class AutoDreamConsolidator {
       };
     }
 
-    if (!this.tryAcquireLock(now)) {
+    const distLockKey = input.spaceId
+      ? `${this.lockKey}:${input.spaceId}`
+      : this.lockKey;
+
+    let acquiredDistributed = false;
+    if (this.distributedLock) {
+      acquiredDistributed = await this.distributedLock.acquireDistributedLock(
+        distLockKey,
+        this.ownerId,
+        this.lockStaleMs,
+        now,
+      );
+      if (!acquiredDistributed) {
+        return {
+          ran: false,
+          reason: "AutoDream distributed lock is currently held",
+          phasesCompleted: [],
+        };
+      }
+    } else if (!this.tryAcquireLock(now)) {
       return {
         ran: false,
         reason: "Failed to acquire AutoDream exclusive lock",
@@ -405,10 +480,13 @@ export class AutoDreamConsolidator {
 
     try {
       // Phase 1: Orient
-      mkdirSync(this.workspaceDir, { recursive: true });
-      const currentMemory = existsSync(this.memoryFilePath)
-        ? readFileSync(this.memoryFilePath, "utf8")
-        : "";
+      await mkdir(this.workspaceDir, { recursive: true });
+      let currentMemory = "";
+      try {
+        currentMemory = await readFile(this.memoryFilePath, "utf8");
+      } catch {
+        currentMemory = "";
+      }
       phasesCompleted.push("orient");
 
       // Phase 2: Gather
@@ -427,18 +505,20 @@ export class AutoDreamConsolidator {
       const sanitized = redactSecrets(rawConsolidated);
       const bounded = truncateToMemoryCaps(sanitized);
 
-      mkdirSync(dirname(this.memoryFilePath), { recursive: true });
-      writeFileSync(this.memoryFilePath, bounded, "utf8");
+      await mkdir(dirname(this.memoryFilePath), { recursive: true });
+      const tmpMemoryPath = `${this.memoryFilePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      await writeFile(tmpMemoryPath, bounded, "utf8");
+      await rename(tmpMemoryPath, this.memoryFilePath);
 
-      const prevState = this.readState();
+      const prevState = await this.readStateAsync();
       const sessionsProcessed = [...prevState.sessionIdsTouched];
-      this.writeState({
+      await this.writeStateAsync({
         lastRunAt: now,
         sessionIdsTouched: [],
       });
 
       if (this.artifactManager && input.spaceId) {
-        this.artifactManager.writeArtifact({
+        await this.artifactManager.writeArtifact({
           spaceId: input.spaceId,
           path: "MEMORY.md",
           content: bounded,
@@ -471,7 +551,13 @@ export class AutoDreamConsolidator {
         memoryPath: this.memoryFilePath,
       };
     } finally {
-      this.releaseLock();
+      if (acquiredDistributed && this.distributedLock) {
+        await Promise.resolve(
+          this.distributedLock.releaseDistributedLock(distLockKey, this.ownerId),
+        ).catch(() => undefined);
+      } else if (!this.distributedLock) {
+        this.releaseLock();
+      }
     }
   }
 

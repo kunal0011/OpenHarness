@@ -3,24 +3,28 @@ import React, { useId } from "react";
 export interface HarnessLogoProps {
   size?: number;
   variant?: "app" | "badge" | "mark";
+  asset?: "braid" | "harness";
   className?: string;
 }
 
 /**
  * Minimal woven Braid emblem — three-strand intertwined emerald-cyan ribbon,
  * paired with the rasterized macOS app icon when `variant="app"` is used.
+ * Uses relative `./` paths so Electron `file://` builds and Vite dev both resolve assets.
  */
 export function HarnessLogo({
   size = 18,
   variant = "mark",
+  asset = "braid",
   className = "",
 }: HarnessLogoProps): React.JSX.Element {
   const gradId = useId();
 
   if (variant === "app") {
+    const src = asset === "harness" ? "./harness-logo.png" : "./braid-logo.png";
     return (
       <img
-        src="./braid-logo.png"
+        src={src}
         width={size}
         height={size}
         alt="Braid"

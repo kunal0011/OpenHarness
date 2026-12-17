@@ -10,8 +10,7 @@
     }
   },
   "dependencies": {
-    "@harness/core": "workspace:*",
-    "@harness/tools": "workspace:*"
+    "@harness/core": "workspace:*"
   },
   "scripts": {
     "test": "bun test",

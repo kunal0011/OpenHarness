@@ -238,13 +238,28 @@ describe("GatewayServer workspace FS, Git, Cron, Skills/MCP, and PTY", () => {
       }),
     ).rejects.toThrow();
 
-    // Authorized PTY connection
+    // URL ?token= query parameter MUST be rejected (V4-E02-S01)
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const queryTokenWs = new WebSocket(
+          `ws://127.0.0.1:${port}/ws/pty?token=pty-token`,
+        );
+        queryTokenWs.onopen = () => {
+          queryTokenWs.close();
+          resolve();
+        };
+        queryTokenWs.onerror = () => reject(new Error("Rejected query token"));
+      }),
+    ).rejects.toThrow();
+
+    // Authorized PTY connection via Sec-WebSocket-Protocol bearer subprotocol
     const frames: Array<Record<string, unknown>> = [];
     let outputBuffer = "";
 
     await new Promise<void>((resolve, reject) => {
       const ptyWs = new WebSocket(
-        `ws://127.0.0.1:${port}/ws/pty?cols=100&rows=30&token=pty-token`,
+        `ws://127.0.0.1:${port}/ws/pty?cols=100&rows=30`,
+        ["bearer.pty-token"],
       );
       const timeout = setTimeout(() => {
         ptyWs.close();

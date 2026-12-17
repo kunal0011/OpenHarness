@@ -27,6 +27,8 @@ export interface SkillMetadata {
   filePath: string;
   license?: string;
   metadata?: Record<string, string>;
+  allowedTools?: string[];
+  frontmatter?: Record<string, unknown>;
 }
 
 /** Stage 2 progressive disclosure: full `SKILL.md` markdown body loaded on activation. */
@@ -50,59 +52,133 @@ export interface UpdateSkillInput {
 }
 
 interface ParsedSkillFile {
-  frontmatter: Record<string, string>;
+  frontmatter: Record<string, unknown>;
   body: string;
 }
 
 const VALID_SKILL_NAME = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 
-function unquoteYamlScalar(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
+function extractFrontmatter(content: string): {
+  rawYaml: string | null;
+  body: string;
+} {
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) {
+    return { rawYaml: null, body: normalized.trim() };
   }
-  return trimmed;
+
+  let searchFrom = 4;
+  while (searchFrom < normalized.length) {
+    const idx = normalized.indexOf("\n---", searchFrom);
+    if (idx === -1) {
+      return { rawYaml: null, body: normalized.trim() };
+    }
+    const afterMarker = normalized.slice(idx + 4);
+    if (
+      afterMarker === "" ||
+      afterMarker.startsWith("\n") ||
+      /^[ \t]*\n/.test(afterMarker)
+    ) {
+      const rawYaml = normalized.slice(4, idx);
+      const newlineAfter = afterMarker.indexOf("\n");
+      const body =
+        newlineAfter === -1
+          ? ""
+          : afterMarker.slice(newlineAfter + 1).trim();
+      return { rawYaml, body };
+    }
+    searchFrom = idx + 4;
+  }
+
+  return { rawYaml: null, body: normalized.trim() };
 }
 
 function parseSkillMarkdown(content: string): ParsedSkillFile {
-  const normalized = content.replace(/\r\n/g, "\n");
-  if (!normalized.startsWith("---\n")) {
-    return { frontmatter: {}, body: normalized.trim() };
+  const { rawYaml, body } = extractFrontmatter(content);
+  if (rawYaml === null || rawYaml.trim().length === 0) {
+    return { frontmatter: {}, body };
   }
 
-  const endIdx = normalized.indexOf("\n---", 4);
-  if (endIdx === -1) {
-    return { frontmatter: {}, body: normalized.trim() };
-  }
-
-  const rawFrontmatter = normalized.slice(4, endIdx);
-  let bodyStart = endIdx + 4;
-  if (normalized[bodyStart] === "\n") {
-    bodyStart += 1;
-  }
-  const body = normalized.slice(bodyStart).trim();
-
-  const frontmatter: Record<string, string> = {};
-  for (const line of rawFrontmatter.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) {
-      continue;
+  try {
+    const parsed: unknown = Bun.YAML.parse(rawYaml);
+    if (parsed === null || parsed === undefined) {
+      return { frontmatter: {}, body };
     }
-    const colonIdx = trimmed.indexOf(":");
-    if (colonIdx <= 0) {
-      continue;
+    if (typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { frontmatter: {}, body };
     }
-    const key = trimmed.slice(0, colonIdx).trim();
-    const value = unquoteYamlScalar(trimmed.slice(colonIdx + 1));
-    if (key) {
-      frontmatter[key] = value;
+    return {
+      frontmatter: { ...(parsed as Record<string, unknown>) },
+      body,
+    };
+  } catch {
+    return { frontmatter: {}, body };
+  }
+}
+
+function flattenMetadataMap(
+  value: unknown,
+  prefix: string,
+  out: Record<string, string>,
+): void {
+  if (value === null || value === undefined) {
+    return;
+  }
+  if (typeof value === "string") {
+    out[prefix] = value.trim();
+    return;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    out[prefix] = String(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    out[prefix] = JSON.stringify(value);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [subKey, subVal] of Object.entries(value as Record<string, unknown>)) {
+      const fullKey = prefix ? `${prefix}.${subKey}` : subKey;
+      flattenMetadataMap(subVal, fullKey, out);
     }
   }
+}
 
-  return { frontmatter, body };
+function extractAllowedTools(frontmatter: Record<string, unknown>): string[] | undefined {
+  const raw = frontmatter["allowed-tools"] ?? frontmatter.allowedTools;
+  if (Array.isArray(raw)) {
+    const list = raw
+      .filter((item): item is string => typeof item === "string")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return list.length > 0 ? list : undefined;
+  }
+  if (typeof raw === "string") {
+    const list = raw
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return list.length > 0 ? list : undefined;
+  }
+  return undefined;
+}
+
+function formatYamlField(key: string, value: string): string {
+  if (value.includes("\n")) {
+    const indented = value
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => `  ${line}`)
+      .join("\n");
+    return `${key}: |-\n${indented}`;
+  }
+  if (
+    value === "" ||
+    /[:#\[\]{}&*!|>'"%@`]|^\s|\s$/.test(value)
+  ) {
+    return `${key}: ${JSON.stringify(value)}`;
+  }
+  return `${key}: ${value}`;
 }
 
 function formatSkillMarkdown(input: {
@@ -113,11 +189,11 @@ function formatSkillMarkdown(input: {
 }): string {
   const lines = [
     "---",
-    `name: ${input.name}`,
-    `description: ${input.description}`,
+    formatYamlField("name", input.name),
+    formatYamlField("description", input.description),
   ];
   if (input.license) {
-    lines.push(`license: ${input.license}`);
+    lines.push(formatYamlField("license", input.license));
   }
   lines.push("---", "", input.body.trim(), "");
   return lines.join("\n");
@@ -185,16 +261,34 @@ export class SkillLoader {
       for (const { dirPath, filePath } of candidates) {
         const raw = readFileSync(filePath, "utf8");
         const { frontmatter } = parseSkillMarkdown(raw);
-        const name = frontmatter.name?.trim();
-        const description = frontmatter.description?.trim() ?? "";
+        const name =
+          typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
+        const description =
+          typeof frontmatter.description === "string"
+            ? frontmatter.description.trim()
+            : frontmatter.description !== undefined &&
+                frontmatter.description !== null
+              ? String(frontmatter.description).trim()
+              : "";
         if (!name || found.has(name)) {
           continue;
         }
 
+        const license =
+          typeof frontmatter.license === "string"
+            ? frontmatter.license.trim()
+            : undefined;
+        const allowedTools = extractAllowedTools(frontmatter);
+
         const extra: Record<string, string> = {};
         for (const [k, v] of Object.entries(frontmatter)) {
-          if (k !== "name" && k !== "description" && k !== "license") {
-            extra[k] = v;
+          if (k === "name" || k === "description" || k === "license") {
+            continue;
+          }
+          if (k === "metadata" && v && typeof v === "object" && !Array.isArray(v)) {
+            flattenMetadataMap(v, "", extra);
+          } else {
+            flattenMetadataMap(v, k, extra);
           }
         }
 
@@ -203,8 +297,10 @@ export class SkillLoader {
           description,
           dirPath,
           filePath,
-          ...(frontmatter.license ? { license: frontmatter.license } : {}),
+          ...(license ? { license } : {}),
+          ...(allowedTools ? { allowedTools } : {}),
           ...(Object.keys(extra).length > 0 ? { metadata: extra } : {}),
+          ...(Object.keys(frontmatter).length > 0 ? { frontmatter } : {}),
         };
         found.set(name, meta);
       }
@@ -344,6 +440,104 @@ export class SkillLoader {
     rmSync(existing.dirPath, { recursive: true, force: true });
     return true;
   }
+}
+
+function escapeSkillXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function summarizeOneLine(text: string, maxChars = 200): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxChars) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Builds a deterministic, byte-stable `<available_skills>` XML index containing
+ * ONLY `name`, a 1-line `description`, and `path` (never full markdown bodies)
+ * suitable for freezing into a session's KV-cache-stable startup prompt.
+ */
+export function buildFrozenSkillsIndexXml(
+  skills: readonly SkillMetadata[],
+): string {
+  const deduped = new Map<string, SkillMetadata>();
+  for (const skill of skills) {
+    if (skill.name && !deduped.has(skill.name)) {
+      deduped.set(skill.name, skill);
+    }
+  }
+  if (deduped.size === 0) {
+    return "";
+  }
+  const sorted = Array.from(deduped.values()).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  const rows = sorted.map((s) => {
+    const desc = escapeSkillXml(summarizeOneLine(s.description || ""));
+    return `  <skill name="${escapeSkillXml(s.name)}" path="${escapeSkillXml(s.filePath)}">${desc}</skill>`;
+  });
+  return ["<available_skills>", ...rows, "</available_skills>"].join("\n");
+}
+
+const activateSkillSchema = z.object({
+  name: z.string().min(1),
+});
+
+export type ActivateSkillInput = z.infer<typeof activateSkillSchema>;
+
+export interface ActivateSkillResult {
+  ok: boolean;
+  name: string;
+  description: string;
+  path: string;
+  body: string;
+  resources: string[];
+}
+
+/**
+ * Creates the read-only `activate_skill` tool for Stage 2 progressive disclosure:
+ * loads the full `SKILL.md` markdown body and lists bundled resources on demand.
+ */
+export function createActivateSkillTool(
+  skillLoader: SkillLoader,
+): ToolDefinition<typeof activateSkillSchema, ActivateSkillResult> {
+  return defineTool({
+    name: "activate_skill",
+    description:
+      "Load the full SKILL.md instructions and bundled resource list for a discovered skill by name.",
+    inputSchema: activateSkillSchema,
+    permission: "allow",
+    isReadOnly: true,
+    isConcurrencySafe: true,
+    execute(input): ActivateSkillResult {
+      const activated = skillLoader.activate(input.name);
+      if (!activated) {
+        const available = skillLoader
+          .discover()
+          .map((s) => s.name)
+          .sort()
+          .join(", ");
+        throw new Error(
+          `Skill "${input.name}" not found.${available ? ` Available skills: ${available}` : ""}`,
+        );
+      }
+      const resources = skillLoader.listResources(activated.name);
+      return {
+        ok: true,
+        name: activated.name,
+        description: activated.description,
+        path: activated.filePath,
+        body: activated.body,
+        resources,
+      };
+    },
+  });
 }
 
 export interface SkillWriteApprovalRequest {

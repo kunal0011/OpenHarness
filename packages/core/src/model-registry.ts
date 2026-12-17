@@ -1,3 +1,4 @@
+import { request as httpRequest } from "node:http";
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
@@ -40,13 +41,29 @@ export interface ModelPricing {
   cacheWriteCostPer1M?: number;
 }
 
-/** Built-in catalog of flagship models across all supported providers. */
+/** Built-in catalog of curated models for Claude, OpenAI, Gemini, and local Inkling. */
 export const BUILTIN_MODELS: readonly ModelCapabilities[] = [
   {
-    id: "anthropic/claude-sonnet-4-5",
+    id: "anthropic/claude-opus-5-5",
     provider: "anthropic",
-    modelName: "claude-sonnet-4-5-20250929",
-    contextWindow: 200_000,
+    modelName: "claude-opus-5-5",
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    supportsReasoning: true,
+    supportsVision: true,
+    supportsPromptCaching: true,
+    supportsMaxEffort: true,
+    inputCostPer1M: 5,
+    outputCostPer1M: 25,
+    cacheReadCostPer1M: 0.5,
+    cacheWriteCostPer1M: 6.25,
+    aliases: ["opus-5.5", "claude-opus-5.5", "claude-opus-5-5"],
+  },
+  {
+    id: "anthropic/claude-sonnet-5-5",
+    provider: "anthropic",
+    modelName: "claude-sonnet-5-5",
+    contextWindow: 1_000_000,
     maxOutputTokens: 64_000,
     supportsReasoning: true,
     supportsVision: true,
@@ -56,12 +73,7 @@ export const BUILTIN_MODELS: readonly ModelCapabilities[] = [
     outputCostPer1M: 15,
     cacheReadCostPer1M: 0.3,
     cacheWriteCostPer1M: 3.75,
-    aliases: [
-      "sonnet-4.5",
-      "claude-sonnet-4.5",
-      "claude-sonnet-4-5",
-      "anthropic/claude-sonnet-4.5",
-    ],
+    aliases: ["sonnet-5.5", "claude-sonnet-5.5", "claude-sonnet-5-5"],
   },
   {
     id: "anthropic/claude-sonnet-4-6",
@@ -130,19 +142,34 @@ export const BUILTIN_MODELS: readonly ModelCapabilities[] = [
     ],
   },
   {
-    id: "openai/gpt-4o",
+    id: "openai/gpt-5",
     provider: "openai",
-    modelName: "gpt-4o",
-    contextWindow: 128_000,
-    maxOutputTokens: 16_384,
-    supportsReasoning: false,
+    modelName: "gpt-5",
+    contextWindow: 400_000,
+    maxOutputTokens: 128_000,
+    supportsReasoning: true,
+    supportsVision: true,
+    supportsPromptCaching: true,
+    supportsMaxEffort: true,
+    inputCostPer1M: 1.25,
+    outputCostPer1M: 10,
+    cacheReadCostPer1M: 0.125,
+    aliases: ["gpt-5"],
+  },
+  {
+    id: "openai/gpt-5-mini",
+    provider: "openai",
+    modelName: "gpt-5-mini",
+    contextWindow: 400_000,
+    maxOutputTokens: 64_000,
+    supportsReasoning: true,
     supportsVision: true,
     supportsPromptCaching: true,
     supportsMaxEffort: false,
-    inputCostPer1M: 2.5,
-    outputCostPer1M: 10,
-    cacheReadCostPer1M: 1.25,
-    aliases: ["gpt-4o"],
+    inputCostPer1M: 0.25,
+    outputCostPer1M: 2,
+    cacheReadCostPer1M: 0.025,
+    aliases: ["gpt-5-mini"],
   },
   {
     id: "openai/o3",
@@ -160,19 +187,64 @@ export const BUILTIN_MODELS: readonly ModelCapabilities[] = [
     aliases: ["o3"],
   },
   {
-    id: "openai/gpt-5",
+    id: "openai/o4-mini",
     provider: "openai",
-    modelName: "gpt-5",
-    contextWindow: 400_000,
-    maxOutputTokens: 128_000,
+    modelName: "o4-mini",
+    contextWindow: 200_000,
+    maxOutputTokens: 100_000,
     supportsReasoning: true,
     supportsVision: true,
     supportsPromptCaching: true,
-    supportsMaxEffort: true,
-    inputCostPer1M: 1.25,
+    supportsMaxEffort: false,
+    inputCostPer1M: 1.1,
+    outputCostPer1M: 4.4,
+    cacheReadCostPer1M: 0.275,
+    aliases: ["o4-mini"],
+  },
+  {
+    id: "openai/gpt-4o",
+    provider: "openai",
+    modelName: "gpt-4o",
+    contextWindow: 128_000,
+    maxOutputTokens: 16_384,
+    supportsReasoning: false,
+    supportsVision: true,
+    supportsPromptCaching: true,
+    supportsMaxEffort: false,
+    inputCostPer1M: 2.5,
     outputCostPer1M: 10,
-    cacheReadCostPer1M: 0.125,
-    aliases: ["gpt-5"],
+    cacheReadCostPer1M: 1.25,
+    aliases: ["gpt-4o"],
+  },
+  {
+    id: "google/gemini-3.5-flash-lite",
+    provider: "google",
+    modelName: "gemini-3.5-flash-lite",
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsReasoning: true,
+    supportsVision: true,
+    supportsPromptCaching: true,
+    supportsMaxEffort: false,
+    inputCostPer1M: 0.1,
+    outputCostPer1M: 0.4,
+    cacheReadCostPer1M: 0.025,
+    aliases: ["gemini-3.5-flash-lite", "gemini-flash-lite", "gemini-flash"],
+  },
+  {
+    id: "google/gemini-3.5-flash",
+    provider: "google",
+    modelName: "gemini-3.5-flash",
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsReasoning: true,
+    supportsVision: true,
+    supportsPromptCaching: true,
+    supportsMaxEffort: false,
+    inputCostPer1M: 0.3,
+    outputCostPer1M: 2.5,
+    cacheReadCostPer1M: 0.075,
+    aliases: ["gemini-3.5-flash"],
   },
   {
     id: "google/gemini-2.5-pro",
@@ -190,137 +262,18 @@ export const BUILTIN_MODELS: readonly ModelCapabilities[] = [
     aliases: ["gemini-2.5-pro", "gemini-pro"],
   },
   {
-    id: "google/gemini-2.5-flash",
-    provider: "google",
-    modelName: "gemini-2.5-flash",
-    contextWindow: 1_048_576,
-    maxOutputTokens: 65_536,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsPromptCaching: true,
-    supportsMaxEffort: false,
-    inputCostPer1M: 0.3,
-    outputCostPer1M: 2.5,
-    cacheReadCostPer1M: 0.075,
-    aliases: ["gemini-2.5-flash", "gemini-flash"],
-  },
-  {
-    id: "bedrock/claude-sonnet-4-5",
-    provider: "bedrock",
-    modelName: "anthropic.claude-sonnet-4-5-20250929-v1:0",
-    contextWindow: 200_000,
-    maxOutputTokens: 64_000,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsPromptCaching: true,
-    supportsMaxEffort: false,
-    inputCostPer1M: 3,
-    outputCostPer1M: 15,
-    cacheReadCostPer1M: 0.3,
-    cacheWriteCostPer1M: 3.75,
-    aliases: [
-      "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
-      "bedrock/claude-sonnet-4.5",
-    ],
-  },
-  {
-    id: "bedrock/claude-sonnet-4-6",
-    provider: "bedrock",
-    modelName: "anthropic.claude-sonnet-4-6-v1",
-    contextWindow: 200_000,
-    maxOutputTokens: 64_000,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsPromptCaching: true,
-    supportsMaxEffort: false,
-    inputCostPer1M: 3,
-    outputCostPer1M: 15,
-    cacheReadCostPer1M: 0.3,
-    cacheWriteCostPer1M: 3.75,
-    aliases: [
-      "bedrock/anthropic.claude-sonnet-4-6-v1",
-      "bedrock/claude-sonnet-4.6",
-    ],
-  },
-  {
-    id: "bedrock/claude-opus-4-6",
-    provider: "bedrock",
-    modelName: "anthropic.claude-opus-4-6-v1",
-    contextWindow: 200_000,
-    maxOutputTokens: 128_000,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsPromptCaching: true,
-    supportsMaxEffort: true,
-    inputCostPer1M: 5,
-    outputCostPer1M: 25,
-    cacheReadCostPer1M: 0.5,
-    cacheWriteCostPer1M: 6.25,
-    aliases: [
-      "bedrock/anthropic.claude-opus-4-6-v1",
-      "bedrock/claude-opus-4.6",
-    ],
-  },
-  {
-    id: "bedrock/claude-haiku-4-5",
-    provider: "bedrock",
-    modelName: "anthropic.claude-haiku-4-5-20251001-v1:0",
-    contextWindow: 200_000,
-    maxOutputTokens: 64_000,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsPromptCaching: true,
-    supportsMaxEffort: false,
-    inputCostPer1M: 1,
-    outputCostPer1M: 5,
-    cacheReadCostPer1M: 0.1,
-    cacheWriteCostPer1M: 1.25,
-    aliases: [
-      "bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
-      "bedrock/claude-haiku-4.5",
-    ],
-  },
-  {
-    id: "openai-compatible/ollama",
+    id: "ollama/inkling-2-mini:UD-Q3_K_XL",
     provider: "openai-compatible",
-    modelName: "llama3.3",
-    contextWindow: 128_000,
-    maxOutputTokens: 8_192,
-    supportsReasoning: false,
+    modelName: "inkling-2-mini:UD-Q3_K_XL",
+    contextWindow: 32_768,
+    maxOutputTokens: 4_096,
+    supportsReasoning: true,
     supportsVision: false,
     supportsPromptCaching: false,
     supportsMaxEffort: false,
     inputCostPer1M: 0,
     outputCostPer1M: 0,
-    aliases: ["ollama"],
-  },
-  {
-    id: "openai-compatible/vllm",
-    provider: "openai-compatible",
-    modelName: "default",
-    contextWindow: 128_000,
-    maxOutputTokens: 8_192,
-    supportsReasoning: false,
-    supportsVision: false,
-    supportsPromptCaching: false,
-    supportsMaxEffort: false,
-    inputCostPer1M: 0,
-    outputCostPer1M: 0,
-    aliases: ["vllm"],
-  },
-  {
-    id: "openai-compatible/openrouter",
-    provider: "openai-compatible",
-    modelName: "openrouter/auto",
-    contextWindow: 128_000,
-    maxOutputTokens: 16_384,
-    supportsReasoning: true,
-    supportsVision: true,
-    supportsPromptCaching: false,
-    supportsMaxEffort: false,
-    inputCostPer1M: 0,
-    outputCostPer1M: 0,
-    aliases: ["openrouter"],
+    aliases: ["inkling", "inkling-2-mini", "ollama"],
   },
 ];
 
@@ -383,9 +336,165 @@ export function isLoopbackUrl(rawUrl: string): boolean {
  * Wraps `fetch` to explicitly set `{ proxy: "" }` under Bun for loopback URLs so
  * requests to local endpoints never traverse `HTTP_PROXY` / `HTTPS_PROXY`.
  */
+async function loopbackNodeHttpFetch(
+  input: Parameters<typeof fetch>[0],
+  init?: Parameters<typeof fetch>[1],
+): Promise<Response> {
+  const reqObj = input instanceof Request ? input : null;
+  const rawUrl =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  const parsed = new URL(rawUrl);
+  const method = init?.method ?? reqObj?.method ?? "GET";
+  const headers = new Headers(reqObj?.headers);
+  if (init?.headers) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers.set(key, value);
+    });
+  }
+  const signal = init?.signal ?? reqObj?.signal;
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException("The operation was aborted.", "AbortError");
+  }
+
+  let bodyBuf: Buffer | undefined;
+  const rawBody = init?.body;
+  if (rawBody !== undefined && rawBody !== null) {
+    if (typeof rawBody === "string") {
+      bodyBuf = Buffer.from(rawBody, "utf8");
+    } else if (rawBody instanceof Uint8Array) {
+      bodyBuf = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+    } else if (rawBody instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(rawBody);
+    } else {
+      bodyBuf = Buffer.from(await new Response(rawBody).arrayBuffer());
+    }
+  } else if (reqObj && reqObj.body && method !== "GET" && method !== "HEAD") {
+    bodyBuf = Buffer.from(await reqObj.arrayBuffer());
+  }
+
+  const outHeaders: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    outHeaders[key] = value;
+  });
+  if (bodyBuf && !headers.has("content-length")) {
+    outHeaders["content-length"] = String(bodyBuf.byteLength);
+  }
+
+  return await new Promise<Response>((resolveResponse, rejectResponse) => {
+    let settled = false;
+    const req = httpRequest(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || 80,
+        path: `${parsed.pathname}${parsed.search}`,
+        method,
+        headers: outHeaders,
+        timeout: 0,
+      },
+      (res) => {
+        res.setTimeout(0);
+        const resHeaders = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) {
+            for (const item of v) resHeaders.append(k, item);
+          } else if (v !== undefined) {
+            resHeaders.set(k, v);
+          }
+        }
+        const status = res.statusCode ?? 200;
+        const noBody =
+          method.toUpperCase() === "HEAD" ||
+          status === 204 ||
+          status === 304 ||
+          status < 200;
+
+        const stream = noBody
+          ? null
+          : new ReadableStream<Uint8Array>({
+              start(controller) {
+                res.on("data", (chunk: Buffer) => {
+                  controller.enqueue(
+                    new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+                  );
+                });
+                res.on("end", () => {
+                  signal?.removeEventListener("abort", onAbort);
+                  try {
+                    controller.close();
+                  } catch {
+                    // already closed
+                  }
+                });
+                res.on("error", (err) => {
+                  signal?.removeEventListener("abort", onAbort);
+                  try {
+                    controller.error(err);
+                  } catch {
+                    // already closed
+                  }
+                });
+              },
+              cancel() {
+                signal?.removeEventListener("abort", onAbort);
+                req.destroy();
+              },
+            });
+
+        settled = true;
+        resolveResponse(
+          new Response(stream, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: resHeaders,
+          }),
+        );
+      },
+    );
+
+    req.setTimeout(0);
+
+    const onAbort = () => {
+      const reason =
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new DOMException("The operation was aborted.", "AbortError");
+      req.destroy(reason);
+      if (!settled) {
+        settled = true;
+        rejectResponse(reason);
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    req.on("error", (err) => {
+      signal?.removeEventListener("abort", onAbort);
+      if (!settled) {
+        settled = true;
+        rejectResponse(err);
+      }
+    });
+
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
+}
+
 export function createLoopbackDirectFetch(
   baseFetch: typeof fetch = fetch,
 ): typeof fetch {
+  const useNodeHttpForLoopback = baseFetch === fetch;
   const wrapped = ((
     input: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1],
@@ -397,6 +506,9 @@ export function createLoopbackDirectFetch(
           ? input.toString()
           : input.url;
     if (isLoopbackUrl(rawUrl) && typeof Bun !== "undefined") {
+      if (useNodeHttpForLoopback && rawUrl.toLowerCase().startsWith("http://")) {
+        return loopbackNodeHttpFetch(input, init);
+      }
       const bunInit = { ...(init ?? {}), proxy: "" } as RequestInit;
       return baseFetch(input, bunInit);
     }
@@ -449,11 +561,199 @@ export interface DiscoverOllamaOptions {
   timeoutMs?: number;
   fetchFn?: typeof fetch;
   apiKey?: string;
+  cacheTtlMs?: number;
+  concurrency?: number;
+}
+
+export interface OllamaModelShowInfo {
+  modelName: string;
+  contextWindow: number;
+  supportsReasoning: boolean;
+  supportsVision: boolean;
+  numCtxParameter?: number;
+}
+
+const DEFAULT_OLLAMA_SHOW_CACHE_TTL_MS = 5 * 60_000;
+const MAX_OLLAMA_SHOW_CACHE_ENTRIES = 256;
+const DEFAULT_OLLAMA_SHOW_CONCURRENCY = 4;
+
+interface OllamaShowCacheEntry {
+  info: OllamaModelShowInfo;
+  expiresAt: number;
+}
+
+const ollamaShowCache = new Map<string, OllamaShowCacheEntry>();
+
+/** Clears the cached Ollama `/api/show` metadata (useful in tests). */
+export function clearOllamaShowCache(): void {
+  ollamaShowCache.clear();
+}
+
+function getCachedOllamaShow(
+  cacheKey: string,
+  now: number,
+): OllamaModelShowInfo | undefined {
+  const entry = ollamaShowCache.get(cacheKey);
+  if (!entry) {
+    return undefined;
+  }
+  if (now >= entry.expiresAt) {
+    ollamaShowCache.delete(cacheKey);
+    return undefined;
+  }
+  // Refresh LRU order
+  ollamaShowCache.delete(cacheKey);
+  ollamaShowCache.set(cacheKey, entry);
+  return entry.info;
+}
+
+function setCachedOllamaShow(
+  cacheKey: string,
+  info: OllamaModelShowInfo,
+  ttlMs: number,
+  now: number,
+): void {
+  if (ttlMs <= 0) {
+    ollamaShowCache.delete(cacheKey);
+    return;
+  }
+  if (ollamaShowCache.has(cacheKey)) {
+    ollamaShowCache.delete(cacheKey);
+  }
+  ollamaShowCache.set(cacheKey, { info, expiresAt: now + ttlMs });
+  while (ollamaShowCache.size > MAX_OLLAMA_SHOW_CACHE_ENTRIES) {
+    const oldest = ollamaShowCache.keys().next().value;
+    if (oldest === undefined) break;
+    ollamaShowCache.delete(oldest);
+  }
 }
 
 /**
- * Queries Ollama's `/api/tags` endpoint and returns discovered `ollama/<name>`
- * model capability descriptors. Fails silently to `[]` if Ollama is offline.
+ * Queries Ollama's `POST /api/show` (`NO_PROXY`-safe, cached per tag with TTL + LRU)
+ * to read the model's real `context_length` and capabilities rather than guessing `128_000`.
+ */
+export async function queryOllamaModelInfo(
+  modelName: string,
+  options: DiscoverOllamaOptions & { forceRefresh?: boolean } = {},
+): Promise<OllamaModelShowInfo | null> {
+  const cleanName = modelName.replace(/^(?:ollama|openai-compatible)\//, "").trim();
+  if (!cleanName) {
+    return null;
+  }
+  ensureLoopbackNoProxy();
+  const baseUrl = (options.baseUrl ?? resolveOllamaBaseUrl()).replace(/\/+$/, "");
+  const origin = baseUrl.endsWith("/v1") ? baseUrl.slice(0, -3) : baseUrl;
+  const cacheKey = `${origin}::${cleanName}`;
+  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_OLLAMA_SHOW_CACHE_TTL_MS;
+  if (!options.forceRefresh) {
+    const cached = getCachedOllamaShow(cacheKey, Date.now());
+    if (cached) {
+      return cached;
+    }
+  }
+
+  const timeoutMs = options.timeoutMs ?? 800;
+  const fetchImpl = options.fetchFn ?? createLoopbackDirectFetch(fetch);
+  const apiKey = options.apiKey?.trim() ?? process.env.OLLAMA_API_KEY?.trim();
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(`${origin}/api/show`, {
+      method: "POST",
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify({ name: cleanName }),
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const payload = (await res.json()) as {
+      model_info?: Record<string, unknown>;
+      parameters?: unknown;
+      capabilities?: unknown;
+    };
+
+    let contextWindow: number | undefined;
+    if (payload.model_info && typeof payload.model_info === "object") {
+      for (const [k, v] of Object.entries(payload.model_info)) {
+        if (
+          k.endsWith(".context_length") &&
+          typeof v === "number" &&
+          Number.isFinite(v) &&
+          v > 0
+        ) {
+          contextWindow = Math.floor(v);
+          break;
+        }
+      }
+    }
+
+    let numCtxParameter: number | undefined;
+    if (typeof payload.parameters === "string") {
+      const m = payload.parameters.match(/\bnum_ctx\s+(\d+)/i);
+      if (m?.[1]) {
+        const parsed = Number.parseInt(m[1], 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          numCtxParameter = parsed;
+        }
+      }
+    }
+
+    const rawEnvCtx = process.env.OLLAMA_CONTEXT_LENGTH;
+    const envOllamaCtx =
+      rawEnvCtx && /^\d+$/.test(rawEnvCtx.trim())
+        ? Number.parseInt(rawEnvCtx.trim(), 10)
+        : undefined;
+
+    let effectiveCtx =
+      numCtxParameter && contextWindow
+        ? Math.min(numCtxParameter, contextWindow)
+        : (numCtxParameter ?? contextWindow);
+    if (effectiveCtx && envOllamaCtx && envOllamaCtx > 0) {
+      effectiveCtx = Math.min(effectiveCtx, envOllamaCtx);
+    }
+    if (!effectiveCtx) {
+      return null;
+    }
+
+    const capsList = Array.isArray(payload.capabilities)
+      ? payload.capabilities.map((c) => String(c).toLowerCase())
+      : [];
+    const lowerName = cleanName.toLowerCase();
+    const supportsReasoning =
+      capsList.includes("thinking") ||
+      capsList.includes("reasoning") ||
+      /(?:deepseek-r1|qwq|qwen3|thinking|inkling|reasoning)/.test(lowerName);
+    const supportsVision =
+      capsList.includes("vision") || /(?:vision|llava|vl|gemma3|gemma4)/.test(lowerName);
+
+    const info: OllamaModelShowInfo = {
+      modelName: cleanName,
+      contextWindow: effectiveCtx,
+      supportsReasoning,
+      supportsVision,
+      ...(numCtxParameter !== undefined ? { numCtxParameter } : {}),
+    };
+    setCachedOllamaShow(cacheKey, info, cacheTtlMs, Date.now());
+    return info;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Queries Ollama's `/api/tags` endpoint and enriches each tag via `POST /api/show`
+ * for real `context_length` and capabilities. Fails silently to `[]` if offline.
  */
 export async function discoverOllamaModels(
   options: DiscoverOllamaOptions = {},
@@ -486,7 +786,7 @@ export async function discoverOllamaModels(
       models?: Array<{ name?: unknown; model?: unknown }>;
     };
     const entries = Array.isArray(payload?.models) ? payload.models : [];
-    const results: ModelCapabilities[] = [];
+    const rawNames: string[] = [];
     for (const item of entries) {
       const rawName =
         typeof item?.name === "string"
@@ -494,22 +794,63 @@ export async function discoverOllamaModels(
           : typeof item?.model === "string"
             ? item.model.trim()
             : "";
-      if (!rawName) continue;
-      results.push({
-        id: `ollama/${rawName}`,
-        provider: "openai-compatible",
-        modelName: rawName,
-        contextWindow: 128_000,
-        maxOutputTokens: 8_192,
-        supportsReasoning: false,
-        supportsVision: false,
-        supportsPromptCaching: false,
-        supportsMaxEffort: false,
-        inputCostPer1M: 0,
-        outputCostPer1M: 0,
-        aliases: [`openai-compatible/${rawName}`],
-      });
+      if (rawName) {
+        rawNames.push(rawName);
+      }
     }
+
+    const results: ModelCapabilities[] = new Array(rawNames.length);
+    const concurrency = Math.max(
+      1,
+      Math.min(
+        rawNames.length || 1,
+        Math.floor(options.concurrency ?? DEFAULT_OLLAMA_SHOW_CONCURRENCY),
+      ),
+    );
+    let nextIdx = 0;
+
+    const worker = async () => {
+      while (true) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= rawNames.length) {
+          return;
+        }
+        const rawName = rawNames[idx]!;
+        const showInfo = await queryOllamaModelInfo(rawName, {
+          baseUrl,
+          timeoutMs,
+          fetchFn: fetchImpl,
+          apiKey,
+          cacheTtlMs: options.cacheTtlMs,
+        });
+        const fallbackCtx = rawName.endsWith("-cloud") ? 65_536 : 8_192;
+        const contextWindow = showInfo?.contextWindow ?? fallbackCtx;
+        results[idx] = {
+          id: `ollama/${rawName}`,
+          provider: "openai-compatible",
+          modelName: rawName,
+          contextWindow,
+          maxOutputTokens: Math.min(
+            8_192,
+            Math.max(1024, Math.floor(contextWindow / 4)),
+          ),
+          supportsReasoning:
+            showInfo?.supportsReasoning ??
+            /(?:deepseek-r1|qwq|qwen3|thinking|inkling)/.test(
+              rawName.toLowerCase(),
+            ),
+          supportsVision: showInfo?.supportsVision ?? false,
+          supportsPromptCaching: false,
+          supportsMaxEffort: false,
+          inputCostPer1M: 0,
+          outputCostPer1M: 0,
+          aliases: [`openai-compatible/${rawName}`],
+        };
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
     return results;
   } catch {
     return [];
@@ -890,6 +1231,23 @@ export class ModelRegistry {
     try {
       const canonical = this.canonicalize(modelId, mode);
       return this.resolveCapabilities(canonical);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Returns capabilities ONLY if `modelId` is explicitly registered in the
+   * catalog (built-in, custom, or discovered via Ollama `/api/show`), without
+   * falling back to a synthetic default descriptor.
+   */
+  getRegisteredCapabilities(
+    modelId: string,
+    mode?: "plan" | "execute" | (string & {}),
+  ): ModelCapabilities | undefined {
+    try {
+      const canonical = this.canonicalize(modelId, mode);
+      return this.modelsById.get(canonical);
     } catch {
       return undefined;
     }

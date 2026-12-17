@@ -39,6 +39,8 @@ import {
   validateOfficialNameSource,
 } from "./trust-policy";
 import type { TokenVault } from "./token-vault";
+import { loadInstalledPlugins, type PluginHost } from "./plugin-host";
+import type { McpbLoader } from "./mcpb-loader";
 
 /** Settings JSON subset used for intent-based marketplace and plugin configuration. */
 export interface MarketplaceSettingsFile {
@@ -132,27 +134,37 @@ export interface MarketplaceManagerOptions {
   env?: Record<string, string | undefined>;
   trustedOfficialOrigins?: Record<string, string[]>;
   tokenVault?: TokenVault;
+  /** Optional live PluginHost auto-synced after `installPlugin()` / `removePlugin()`. */
+  pluginHost?: PluginHost;
+  /** Optional McpbLoader used when loading `.mcpb` bundles inside installed plugins. */
+  mcpbLoader?: McpbLoader;
+  /** Optional callback invoked after plugins are installed or removed. */
+  onPluginsChanged?: () => Promise<void> | void;
 }
 
-/** Zod schema validating parsed `harness://install?...` deep links. */
-export const InstallDeepLinkSchema = z
+export const INSTALL_DEEP_LINK_CATEGORIES = [
+  "plugin",
+  "skill",
+  "mcp",
+  "mcpb",
+  "agent",
+  "command",
+  "bundle",
+  "marketplace",
+] as const;
+
+export const InstallDeepLinkCategorySchema = z.enum(INSTALL_DEEP_LINK_CATEGORIES);
+export type InstallDeepLinkCategory = z.infer<typeof InstallDeepLinkCategorySchema>;
+
+const BaseInstallDeepLinkSchema = z
   .object({
-    type: z.enum(["plugin", "marketplace"]),
+    type: InstallDeepLinkCategorySchema,
     id: z.string().min(1),
     source: MarketplaceSourceSchema.optional(),
     scope: PluginScopeSchema.default("user"),
   })
   .superRefine((val, ctx) => {
-    if (val.type === "plugin") {
-      const res = PluginIdSchema.safeParse(val.id);
-      if (!res.success) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["id"],
-          message: res.error.issues[0]?.message ?? "Invalid plugin ID",
-        });
-      }
-    } else {
+    if (val.type === "marketplace") {
       const res = MarketplaceNameSchema.safeParse(val.id);
       if (!res.success) {
         ctx.addIssue({
@@ -168,9 +180,37 @@ export const InstallDeepLinkSchema = z
           message: "Marketplace install deep link requires a 'source' parameter",
         });
       }
+    } else {
+      const res = PluginIdSchema.safeParse(val.id);
+      if (!res.success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["id"],
+          message: res.error.issues[0]?.message ?? `Invalid ${val.type} ID`,
+        });
+      }
     }
   });
-export type InstallDeepLink = z.infer<typeof InstallDeepLinkSchema>;
+
+/** Zod schema validating parsed `harness://install?...` deep links across all 6 categories (`kind` or `type`). */
+export const InstallDeepLinkSchema = z.preprocess((raw) => {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (obj.type !== undefined && obj.kind !== undefined && obj.type !== obj.kind) {
+      return { ...obj, type: "__conflicting__" };
+    }
+    if (obj.type === undefined && obj.kind !== undefined) {
+      const { kind, ...rest } = obj;
+      return { ...rest, type: kind };
+    }
+    if (obj.kind !== undefined) {
+      const { kind: _kind, ...rest } = obj;
+      return rest;
+    }
+  }
+  return raw;
+}, BaseInstallDeepLinkSchema);
+export type InstallDeepLink = z.infer<typeof BaseInstallDeepLinkSchema>;
 
 function parseSourceParam(rawSource: string): MarketplaceSource {
   const trimmed = rawSource.trim();
@@ -208,9 +248,21 @@ function parseSourceParam(rawSource: string): MarketplaceSource {
 }
 
 /**
- * Parses and Zod-validates a `harness://install?type=...&id=...&source=...&scope=...` deep link URI.
+ * Parses and Zod-validates a `harness://install?(kind|type)=...&id=...&source=...&scope=...` deep link URI.
  */
 export function parseInstallDeepLink(uri: string): InstallDeepLink {
+  if (!uri || typeof uri !== "string") {
+    throw new Error("Invalid install deep link URI");
+  }
+  for (let i = 0; i < uri.length; i += 1) {
+    if (uri.charCodeAt(i) < 32) {
+      throw new Error("Install deep link URI must not contain control characters");
+    }
+  }
+  if (uri.includes("..")) {
+    throw new Error("Install deep link URI must not contain '..'");
+  }
+
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(uri);
@@ -232,12 +284,19 @@ export function parseInstallDeepLink(uri: string): InstallDeepLink {
   }
 
   const rawType = parsedUrl.searchParams.get("type");
+  const rawKind = parsedUrl.searchParams.get("kind");
+  if (rawType !== null && rawKind !== null && rawType !== rawKind) {
+    throw new Error(
+      `Conflicting deep link parameters: type='${rawType}' and kind='${rawKind}'`,
+    );
+  }
+  const effectiveKind = rawType ?? rawKind;
   const rawId = parsedUrl.searchParams.get("id");
   const rawSource = parsedUrl.searchParams.get("source");
   const rawScope = parsedUrl.searchParams.get("scope") ?? undefined;
 
   return InstallDeepLinkSchema.parse({
-    type: rawType,
+    type: effectiveKind,
     id: rawId,
     source: rawSource ? parseSourceParam(rawSource) : undefined,
     scope: rawScope,
@@ -268,6 +327,9 @@ export class MarketplaceManager {
   private readonly env: Record<string, string | undefined>;
   private readonly trustedOfficialOrigins?: Record<string, string[]>;
   private readonly defaultTokenVault?: TokenVault;
+  private readonly pluginHost?: PluginHost;
+  private readonly mcpbLoader?: McpbLoader;
+  private readonly onPluginsChanged?: () => Promise<void> | void;
 
   constructor(options: MarketplaceManagerOptions = {}) {
     const home = options.homeDir ?? homedir();
@@ -281,6 +343,9 @@ export class MarketplaceManager {
     this.env = options.env ?? process.env;
     this.trustedOfficialOrigins = options.trustedOfficialOrigins;
     this.defaultTokenVault = options.tokenVault;
+    this.pluginHost = options.pluginHost;
+    this.mcpbLoader = options.mcpbLoader;
+    this.onPluginsChanged = options.onPluginsChanged;
     this.reconciler =
       options.reconciler ??
       new MarketplaceReconciler({
@@ -302,6 +367,39 @@ export class MarketplaceManager {
   /** Returns custom trusted official marketplace origin overrides, if configured. */
   getTrustedOfficialOrigins(): Record<string, string[]> | undefined {
     return this.trustedOfficialOrigins;
+  }
+
+  /** Returns the configured TokenVault instance, if any. */
+  getTokenVault(): TokenVault | undefined {
+    return this.defaultTokenVault;
+  }
+
+  /** Reads persisted non-sensitive `pluginUserConfig` values for a plugin across scopes. */
+  getPluginUserConfig(
+    pluginId: string,
+    scope?: PluginScope,
+    projectPath?: string,
+  ): Record<string, string | number | boolean> | undefined {
+    const merged: Record<string, string | number | boolean> = {};
+    const targetProject = findCanonicalGitRoot(projectPath ?? this.workspaceDir);
+    const paths: string[] = [];
+    if (!scope || scope === "user") {
+      paths.push(this.getSettingsPath("user"));
+    }
+    if (!scope || scope === "project") {
+      paths.push(this.getSettingsPath("project", targetProject));
+    }
+    if (!scope || scope === "local") {
+      paths.push(this.getSettingsPath("local", targetProject));
+    }
+    for (const filePath of paths) {
+      const settings = this.readSettingsFile(filePath);
+      const entry = settings.pluginUserConfig?.[pluginId];
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        Object.assign(merged, entry);
+      }
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined;
   }
 
   private getEffectivePolicy(): OrgMarketplacePolicy | undefined {
@@ -819,6 +917,20 @@ export class MarketplaceManager {
       }
     }
 
+    if (this.pluginHost) {
+      await loadInstalledPlugins({
+        pluginHost: this.pluginHost,
+        marketplaceManager: this,
+        mcpbLoader: this.mcpbLoader,
+        trustPolicy: this.getEffectivePolicy(),
+        scope,
+        ...(scope !== "user" ? { projectPath } : {}),
+      });
+    }
+    if (this.onPluginsChanged) {
+      await this.onPluginsChanged();
+    }
+
     return report;
   }
 
@@ -851,10 +963,17 @@ export class MarketplaceManager {
     });
 
     const intent = this.collectIntent({ scope, projectPath });
-    return this.reconciler.reconcile({
+    const report = await this.reconciler.reconcile({
       ...intent,
       trustedOfficialOrigins: this.trustedOfficialOrigins,
     });
+    if (this.pluginHost) {
+      this.pluginHost.prunePluginBundle(validId);
+    }
+    if (this.onPluginsChanged) {
+      await this.onPluginsChanged();
+    }
+    return report;
   }
 
   /** Lists installed plugins from `installed_plugins.json` V2 with optional scope/project filter. */

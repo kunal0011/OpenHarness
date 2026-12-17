@@ -28,7 +28,7 @@ resource "google_artifact_registry_repository" "harness" {
 resource "google_cloud_run_v2_service" "gateway" {
   name     = "harness-gateway"
   location = var.region
-  ingress  = "INGRESS_TRAFFIC_ALL"
+  ingress  = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
 
   template {
     service_account                  = google_service_account.gateway.email
@@ -38,6 +38,14 @@ resource "google_cloud_run_v2_service" "gateway" {
     scaling {
       min_instance_count = 0
       max_instance_count = 3
+    }
+
+    vpc_access {
+      network_interfaces {
+        network    = "default"
+        subnetwork = "default"
+      }
+      egress = "PRIVATE_RANGES_ONLY"
     }
 
     containers {
@@ -79,8 +87,35 @@ resource "google_cloud_run_v2_service" "gateway" {
           }
         }
       }
+
+      env {
+        name = "HARNESS_ENVD_TOKEN"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.envd_token.secret_id
+            version = "latest"
+          }
+        }
+      }
     }
   }
+}
+
+# Explicit Cloud Run invoker IAM (never allUsers / public unauthenticated invocation)
+resource "google_cloud_run_v2_service_iam_member" "gateway_invoker_self" {
+  project  = var.project_id
+  location = google_cloud_run_v2_service.gateway.location
+  name     = google_cloud_run_v2_service.gateway.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.gateway.email}"
+}
+
+resource "google_cloud_run_v2_service_iam_member" "gateway_invoker_budget_guard" {
+  project  = var.project_id
+  location = google_cloud_run_v2_service.gateway.location
+  name     = google_cloud_run_v2_service.gateway.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.budget_guard.email}"
 }
 
 resource "google_cloud_run_v2_job" "headless_batch" {
@@ -92,6 +127,14 @@ resource "google_cloud_run_v2_job" "headless_batch" {
       service_account = google_service_account.gateway.email
       # Cloud Run Jobs task_timeout (600s max per batch task)
       timeout = "600s"
+
+      vpc_access {
+        network_interfaces {
+          network    = "default"
+          subnetwork = "default"
+        }
+        egress = "PRIVATE_RANGES_ONLY"
+      }
 
       containers {
         image = var.gateway_image
@@ -116,6 +159,16 @@ resource "google_cloud_run_v2_job" "headless_batch" {
         env {
           name  = "HARNESS_GCS_BUCKET"
           value = google_storage_bucket.state.name
+        }
+
+        env {
+          name = "HARNESS_APP_CONFIG_JSON"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.app_config.secret_id
+              version = "latest"
+            }
+          }
         }
       }
     }

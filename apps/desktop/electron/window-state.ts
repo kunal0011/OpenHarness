@@ -18,6 +18,7 @@ export interface PersistedWindowBounds {
 
 export interface DesktopPersistedState {
   bounds: PersistedWindowBounds;
+  windows?: Record<string, PersistedWindowBounds>;
   recentWorkspaces: string[];
   globalShortcut: string;
 }
@@ -131,10 +132,31 @@ export class WindowStateStore {
           ? parsed.globalShortcut
           : DEFAULT_GLOBAL_SHORTCUT;
 
-      return { bounds, recentWorkspaces, globalShortcut };
+      const windows: Record<string, PersistedWindowBounds> = {};
+      if (parsed.windows && typeof parsed.windows === "object" && !Array.isArray(parsed.windows)) {
+        for (const [key, entry] of Object.entries(parsed.windows)) {
+          if (!entry || typeof entry !== "object") continue;
+          windows[key] = {
+            ...(typeof entry.x === "number" ? { x: entry.x } : {}),
+            ...(typeof entry.y === "number" ? { y: entry.y } : {}),
+            width:
+              typeof entry.width === "number" && entry.width >= 800
+                ? entry.width
+                : 1500,
+            height:
+              typeof entry.height === "number" && entry.height >= 500
+                ? entry.height
+                : 940,
+            isMaximized: Boolean(entry.isMaximized),
+          };
+        }
+      }
+
+      return { bounds, windows, recentWorkspaces, globalShortcut };
     } catch {
       return {
         bounds: { ...DEFAULT_STATE.bounds },
+        windows: {},
         recentWorkspaces: [],
         globalShortcut: DEFAULT_STATE.globalShortcut,
       };
@@ -151,19 +173,41 @@ export class WindowStateStore {
   }
 
   load(): DesktopPersistedState {
+    const windowsCopy: Record<string, PersistedWindowBounds> = {};
+    for (const [key, val] of Object.entries(this.state.windows ?? {})) {
+      windowsCopy[key] = { ...val };
+    }
     return {
       bounds: { ...this.state.bounds },
+      windows: windowsCopy,
       recentWorkspaces: [...this.state.recentWorkspaces],
       globalShortcut: this.state.globalShortcut,
     };
   }
 
-  saveBounds(bounds: PersistedWindowBounds): void {
+  getWindowBounds(windowKey = "primary"): PersistedWindowBounds {
+    const found = this.state.windows?.[windowKey];
+    if (found) {
+      return { ...found };
+    }
+    return { ...this.state.bounds };
+  }
+
+  saveBounds(bounds: PersistedWindowBounds, windowKey?: string): void {
+    const nextWindows = { ...(this.state.windows ?? {}) };
+    if (windowKey) {
+      nextWindows[windowKey] = { ...bounds };
+    }
     this.state = {
       ...this.state,
-      bounds: { ...bounds },
+      ...(windowKey && windowKey !== "primary" ? {} : { bounds: { ...bounds } }),
+      windows: nextWindows,
     };
     this.persist();
+  }
+
+  saveWindowBounds(windowKey: string, bounds: PersistedWindowBounds): void {
+    this.saveBounds(bounds, windowKey);
   }
 
   addRecentWorkspace(workspaceDir: string): string[] {

@@ -52,14 +52,19 @@ export class CyclicDependencyError extends Error {
   }
 }
 
-/** Error thrown when claiming a task whose upstream dependencies are not completed. */
+/** Error thrown when claiming a task whose upstream dependencies are not completed or when adding a task with missing dependencies. */
 export class TaskDependencyError extends Error {
   readonly taskId: string;
   readonly unmetDependencies: string[];
 
-  constructor(taskId: string, unmetDependencies: string[]) {
+  constructor(
+    taskId: string,
+    unmetDependencies: string[],
+    message?: string,
+  ) {
     super(
-      `Task '${taskId}' has unmet dependencies: ${unmetDependencies.join(", ")}`,
+      message ??
+        `Task '${taskId}' has unmet dependencies: ${unmetDependencies.join(", ")}`,
     );
     this.name = "TaskDependencyError";
     this.taskId = taskId;
@@ -157,55 +162,103 @@ export class SharedTaskGraph {
     };
   }
 
-  /** Adds a new task node after rejecting duplicates and cyclic `dependsOn` edges. */
+  /** Adds a new task node after validating dependency existence and rejecting duplicates and cycles. */
   async addTask(input: AddTaskInput): Promise<TaskNode> {
-    const id = input.id.trim();
-    const title = input.title.trim();
-    if (!id || !title) {
-      throw new Error("Task requires non-empty 'id' and 'title'");
+    const [added] = await this.addTasks([input]);
+    return added!;
+  }
+
+  /** Atomically adds a batch of task nodes after validating existence, duplicates, and DAG acyclicity. */
+  async addTasks(inputs: readonly AddTaskInput[]): Promise<TaskNode[]> {
+    if (inputs.length === 0) {
+      return [];
     }
-    const dependsOn = Array.from(
-      new Set((input.dependsOn ?? []).map((d) => d.trim()).filter(Boolean)),
-    );
+
+    const normalized = inputs.map((input) => {
+      const id = input.id.trim();
+      const title = input.title.trim();
+      if (!id || !title) {
+        throw new Error("Task requires non-empty 'id' and 'title'");
+      }
+      const dependsOn = Array.from(
+        new Set((input.dependsOn ?? []).map((d) => d.trim()).filter(Boolean)),
+      );
+      return { id, title, dependsOn };
+    });
+
+    const batchIds = new Set<string>();
+    for (const item of normalized) {
+      if (batchIds.has(item.id)) {
+        throw new Error(`Duplicate task '${item.id}' in batch`);
+      }
+      batchIds.add(item.id);
+    }
 
     return this.mutex.runExclusive(this.filePath, async () => {
       const graph = await this.readGraph();
-      if (graph.tasks[id]) {
-        throw new Error(`Task '${id}' already exists`);
+
+      for (const item of normalized) {
+        if (graph.tasks[item.id]) {
+          throw new Error(`Task '${item.id}' already exists`);
+        }
+        if (item.dependsOn.includes(item.id)) {
+          throw new CyclicDependencyError(item.id, [item.id, item.id]);
+        }
       }
 
-      if (dependsOn.includes(id)) {
-        throw new CyclicDependencyError(id, [id, id]);
+      for (const item of normalized) {
+        const missing = item.dependsOn.filter(
+          (depId) => !graph.tasks[depId] && !batchIds.has(depId),
+        );
+        if (missing.length > 0) {
+          throw new TaskDependencyError(
+            item.id,
+            missing,
+            `Task '${item.id}' references missing dependencies: ${missing.join(", ")}`,
+          );
+        }
       }
 
       const adjacency = new Map<string, readonly string[]>();
       for (const [taskId, node] of Object.entries(graph.tasks)) {
         adjacency.set(taskId, node.dependsOn);
       }
-      adjacency.set(id, dependsOn);
+      for (const item of normalized) {
+        adjacency.set(item.id, item.dependsOn);
+      }
 
       const cycle = findCycleDfs(adjacency);
       if (cycle) {
-        throw new CyclicDependencyError(id, cycle);
+        const culprit = normalized.find((n) => cycle.includes(n.id))?.id ?? normalized[0]!.id;
+        throw new CyclicDependencyError(culprit, cycle);
       }
 
       const now = Date.now();
-      const node: TaskNode = {
-        id,
-        title,
-        dependsOn,
-        status: "pending",
-        createdAt: now,
-        updatedAt: now,
-      };
-      graph.tasks[id] = node;
+      const created: TaskNode[] = [];
+      for (const item of normalized) {
+        const node: TaskNode = {
+          id: item.id,
+          title: item.title,
+          dependsOn: item.dependsOn,
+          status: "pending",
+          createdAt: now,
+          updatedAt: now,
+        };
+        graph.tasks[item.id] = node;
+        created.push(cloneTask(node));
+      }
+
       await writeJsonAtomic(this.filePath, graph);
-      return cloneTask(node);
+      return created;
     });
   }
 
   /** Claims a `pending` task for `workerId` once all dependencies are `"completed"`. */
   async claimTask(taskId: string, workerId: string): Promise<TaskNode> {
+    const normalizedWorkerId = workerId.trim();
+    if (!normalizedWorkerId) {
+      throw new Error("claimTask requires a non-empty workerId");
+    }
     return this.mutex.runExclusive(this.filePath, async () => {
       const graph = await this.readGraph();
       const task = graph.tasks[taskId];
@@ -224,20 +277,27 @@ export class SharedTaskGraph {
       }
 
       task.status = "in_progress";
-      task.assigneeWorkerId = workerId;
+      task.assigneeWorkerId = normalizedWorkerId;
       task.updatedAt = Date.now();
       await writeJsonAtomic(this.filePath, graph);
       return cloneTask(task);
     });
   }
 
-  /** Marks a task as `"completed"` with optional structured result. */
+  /** Transitions an `"in_progress"` task to `"completed"` with optional structured result. */
   async completeTask(taskId: string, result?: unknown): Promise<TaskNode> {
     return this.mutex.runExclusive(this.filePath, async () => {
       const graph = await this.readGraph();
       const task = graph.tasks[taskId];
       if (!task) {
         throw new TaskNotFoundError(taskId);
+      }
+      if (task.status !== "in_progress") {
+        throw new TaskConflictError(
+          taskId,
+          task.status,
+          `Cannot complete task '${taskId}' from status '${task.status}' (must be 'in_progress')`,
+        );
       }
       const now = Date.now();
       task.status = "completed";
@@ -249,13 +309,20 @@ export class SharedTaskGraph {
     });
   }
 
-  /** Marks a task as `"failed"` with an error message. */
+  /** Transitions an `"in_progress"` task to `"failed"` with an error message. */
   async failTask(taskId: string, error: string): Promise<TaskNode> {
     return this.mutex.runExclusive(this.filePath, async () => {
       const graph = await this.readGraph();
       const task = graph.tasks[taskId];
       if (!task) {
         throw new TaskNotFoundError(taskId);
+      }
+      if (task.status !== "in_progress") {
+        throw new TaskConflictError(
+          taskId,
+          task.status,
+          `Cannot fail task '${taskId}' from status '${task.status}' (must be 'in_progress')`,
+        );
       }
       task.status = "failed";
       task.error = error;

@@ -1,9 +1,25 @@
+import { randomUUID } from "node:crypto";
 import type {
   AgentEngine,
   EventBus,
   LaneScheduler,
+  MaybePromise,
   SessionId,
+  TaskRegistry,
 } from "@harness/core";
+import type { CronJobRecord, StorageAdapter, UpsertCronJobInput } from "@harness/storage";
+
+/** Structural persistence contract matching `SqliteStore` / `StorageAdapter` cron job methods. */
+export interface CronJobStoreLike {
+  upsertCronJob(input: UpsertCronJobInput): MaybePromise<CronJobRecord>;
+  listCronJobs(enabledOnly?: boolean): MaybePromise<CronJobRecord[]>;
+  deleteCronJob(id: string): MaybePromise<boolean>;
+  tryAcquireCronLock?(
+    jobId: string,
+    ownerId: string,
+    ttlMs: number,
+  ): MaybePromise<boolean>;
+}
 
 /** Definition of a scheduled job managed by {@link CronScheduler}. */
 export interface CronJobDefinition {
@@ -45,7 +61,7 @@ export interface CronRunResult {
   jobId: string;
   triggeredAt: number;
   skipped: boolean;
-  reason?: "disabled" | "precheck_false" | "no_agent" | "error";
+  reason?: "disabled" | "precheck_false" | "no_agent" | "locked" | "error";
   result?: unknown;
   error?: string;
 }
@@ -55,8 +71,16 @@ export interface CronSchedulerOptions {
   agentEngine?: Pick<AgentEngine, "runTurn">;
   onWakeup?: (context: CronWakeupContext) => unknown | Promise<unknown>;
   eventBus?: EventBus;
+  /** Optional SQLite store or `StorageAdapter` for persisting cron jobs and locks across restarts. */
+  store?: CronJobStoreLike | StorageAdapter;
+  /** Optional TaskRegistry for recording cron execution runs (`kind: "cron"`). */
+  taskRegistry?: TaskRegistry;
   /** Polling cadence for 5-field cron schedules in milliseconds. Defaults to 30000ms. */
   tickMs?: number;
+  /** Replica owner ID used for `tryAcquireCronLock` distributed locking. */
+  lockOwnerId?: string;
+  /** Lock TTL in milliseconds for `tryAcquireCronLock`. Defaults to 60000ms. */
+  lockTtlMs?: number;
   /** Clock provider (defaults to `() => new Date()`). */
   now?: () => Date;
 }
@@ -164,7 +188,11 @@ export class CronScheduler {
     context: CronWakeupContext,
   ) => unknown | Promise<unknown>;
   private readonly eventBus?: EventBus;
+  private readonly store?: CronJobStoreLike;
+  private readonly taskRegistry?: TaskRegistry;
   private readonly tickMs: number;
+  private readonly lockOwnerId: string;
+  private readonly lockTtlMs: number;
   private readonly now: () => Date;
 
   private readonly jobs = new Map<string, CronJobDefinition>();
@@ -173,6 +201,7 @@ export class CronScheduler {
     ReturnType<typeof setInterval>
   >();
   private readonly lastFiredMinute = new Map<string, number>();
+  private readonly runningJobs = new Set<string>();
   private cronTickTimer: ReturnType<typeof setInterval> | null = null;
   private running = false;
 
@@ -181,8 +210,78 @@ export class CronScheduler {
     this.agentEngine = options.agentEngine;
     this.onWakeup = options.onWakeup;
     this.eventBus = options.eventBus;
+    this.store = options.store;
+    this.taskRegistry = options.taskRegistry;
     this.tickMs = options.tickMs ?? 30_000;
+    this.lockOwnerId = options.lockOwnerId ?? `cron-${randomUUID()}`;
+    this.lockTtlMs = options.lockTtlMs ?? 60_000;
     this.now = options.now ?? (() => new Date());
+    if (this.store) {
+      this.hydrateFromStore();
+    }
+  }
+
+  private applyHydratedRecords(records: CronJobRecord[]): number {
+    let loaded = 0;
+    for (const rec of records) {
+      if (this.jobs.has(rec.id)) continue;
+      const meta = (rec.metadata ?? {}) as Record<string, unknown>;
+      const intervalMs =
+        typeof meta.intervalMs === "number" && meta.intervalMs > 0
+          ? meta.intervalMs
+          : undefined;
+      const schedule =
+        rec.schedule && rec.schedule.startsWith("interval:")
+          ? undefined
+          : rec.schedule || undefined;
+      if (!schedule && !intervalMs) continue;
+      // Preserve noAgent across restarts (also fail-closed if job had an unserializable preCheck)
+      const persistedNoAgent =
+        meta.noAgent === true || meta.hasPreCheck === true;
+      this.jobs.set(rec.id, {
+        id: rec.id,
+        name: rec.name,
+        schedule,
+        intervalMs,
+        sessionId: rec.sessionId ?? undefined,
+        prompt: rec.prompt,
+        ...(persistedNoAgent ? { noAgent: true } : {}),
+        enabled: rec.enabled,
+        metadata: rec.metadata ?? undefined,
+      });
+      loaded += 1;
+    }
+    return loaded;
+  }
+
+  /** Synchronously hydrates persisted cron jobs when backed by a synchronous store (e.g. `SqliteStore`). */
+  hydrateFromStore(): number {
+    if (!this.store) return 0;
+    const maybeRecords = this.store.listCronJobs(false);
+    if (
+      maybeRecords &&
+      typeof (maybeRecords as Promise<unknown>).then === "function"
+    ) {
+      return 0;
+    }
+    return this.applyHydratedRecords(maybeRecords as CronJobRecord[]);
+  }
+
+  /** Asynchronously hydrates persisted cron jobs from `SqliteStore` or `StorageAdapter`. */
+  async hydrateFromStoreAsync(): Promise<number> {
+    if (!this.store) return 0;
+    const records = await this.store.listCronJobs(false);
+    return this.applyHydratedRecords(records);
+  }
+
+  private buildPersistedMetadata(job: CronJobDefinition): Record<string, unknown> {
+    return {
+      ...(job.metadata ?? {}),
+      ...(job.intervalMs !== undefined ? { intervalMs: job.intervalMs } : {}),
+      ...(job.noAgent !== undefined ? { noAgent: job.noAgent } : {}),
+      ...(job.preCheck ? { hasPreCheck: true } : {}),
+      ...(job.onTrigger ? { hasOnTrigger: true } : {}),
+    };
   }
 
   /** Registers or replaces a cron/interval job definition. */
@@ -202,7 +301,23 @@ export class CronScheduler {
 
     // Clear existing interval timer if replacing a job
     this.clearIntervalTimer(job.id);
-    this.jobs.set(job.id, { ...job, enabled: job.enabled ?? true });
+    const normalized: CronJobDefinition = { ...job, enabled: job.enabled ?? true };
+    this.jobs.set(job.id, normalized);
+
+    if (this.store) {
+      void Promise.resolve(
+        this.store.upsertCronJob({
+          id: normalized.id,
+          name: normalized.name ?? normalized.id,
+          schedule:
+            normalized.schedule ?? `interval:${normalized.intervalMs ?? 60000}`,
+          prompt: normalized.prompt,
+          sessionId: normalized.sessionId ?? null,
+          enabled: normalized.enabled,
+          metadata: this.buildPersistedMetadata(normalized),
+        }),
+      ).catch(() => {});
+    }
 
     if (this.running && job.intervalMs !== undefined && job.intervalMs > 0) {
       this.startIntervalJob(job.id, job.intervalMs);
@@ -213,6 +328,9 @@ export class CronScheduler {
   unregister(jobId: string): boolean {
     this.clearIntervalTimer(jobId);
     this.lastFiredMinute.delete(jobId);
+    if (this.store) {
+      void Promise.resolve(this.store.deleteCronJob(jobId)).catch(() => {});
+    }
     return this.jobs.delete(jobId);
   }
 
@@ -306,6 +424,21 @@ export class CronScheduler {
       return { jobId, triggeredAt, skipped: true, reason: "disabled" };
     }
 
+    if (this.runningJobs.has(jobId)) {
+      return { jobId, triggeredAt, skipped: true, reason: "locked" };
+    }
+    if (this.store?.tryAcquireCronLock) {
+      const acquired = await this.store.tryAcquireCronLock(
+        jobId,
+        this.lockOwnerId,
+        this.lockTtlMs,
+      );
+      if (!acquired) {
+        return { jobId, triggeredAt, skipped: true, reason: "locked" };
+      }
+    }
+
+    this.runningJobs.add(jobId);
     try {
       if (job.preCheck) {
         const shouldWake = await job.preCheck();
@@ -335,6 +468,15 @@ export class CronScheduler {
         metadata: job.metadata,
       };
 
+      const taskRecord = await this.taskRegistry?.register({
+        kind: "cron",
+        sessionId,
+        title: job.name ?? `cron:${job.id}`,
+        command: job.schedule ?? `interval:${job.intervalMs ?? 0}`,
+        tty: false,
+        outputPath: `cron:${job.id}`,
+      });
+
       const executeWakeup = async (): Promise<unknown> => {
         if (job.onTrigger) {
           return job.onTrigger(context);
@@ -351,16 +493,39 @@ export class CronScheduler {
         return undefined;
       };
 
-      const result = this.laneScheduler
-        ? await this.laneScheduler.enqueue(sessionId, executeWakeup, "followUp")
-        : await executeWakeup();
+      try {
+        const result = this.laneScheduler
+          ? await this.laneScheduler.enqueue(sessionId, executeWakeup, "followUp")
+          : await executeWakeup();
 
-      return {
-        jobId,
-        triggeredAt,
-        skipped: false,
-        result,
-      };
+        if (taskRecord) {
+          await this.taskRegistry?.finish(taskRecord.id, "completed", { exitCode: 0 });
+        }
+        if (this.store) {
+          await this.store.upsertCronJob({
+            id: job.id,
+            name: job.name ?? job.id,
+            schedule: job.schedule ?? `interval:${job.intervalMs ?? 60000}`,
+            prompt: job.prompt,
+            sessionId: job.sessionId ?? null,
+            enabled: job.enabled,
+            lastRunAt: triggeredAt,
+            metadata: this.buildPersistedMetadata(job),
+          });
+        }
+
+        return {
+          jobId,
+          triggeredAt,
+          skipped: false,
+          result,
+        };
+      } catch (innerErr) {
+        if (taskRecord) {
+          await this.taskRegistry?.finish(taskRecord.id, "failed", { exitCode: 1 });
+        }
+        throw innerErr;
+      }
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       this.eventBus?.emit({
@@ -378,6 +543,8 @@ export class CronScheduler {
         reason: "error",
         error: errorMessage,
       };
+    } finally {
+      this.runningJobs.delete(jobId);
     }
   }
 

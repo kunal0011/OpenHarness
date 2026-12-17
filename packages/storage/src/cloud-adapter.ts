@@ -3,27 +3,47 @@ import {
   createDefaultSpaceEgressPolicy,
   type ChannelSource,
   type CreateSpaceInput,
+  type PermissionDecision,
   type SessionId,
   type SpaceBlueprint,
   type SpaceEgressPolicy,
   type SpaceMember,
   type SpaceRole,
+  type TaskKind,
+  type TaskRecord,
+  type TaskStatus,
   type UpdateSpaceInput,
 } from "@harness/core";
 import {
   EtagConflictError,
   type AppendAuditLogInput,
   type AuditLogRecord,
+  type AuthPairingRecord,
   type CheckpointRecord,
+  type CheckpointRedoRecord,
   type CreateCheckpointRecordInput,
+  type CreatePairingInput,
   type CreateSessionInput,
+  type CronJobRecord,
   type CustomRegistryRecord,
+  type IndexMessageInput,
   type ListAuditLogsInput,
+  type PairingStatus,
+  type PermissionGrantFilter,
+  type PermissionGrantRecord,
+  type PermissionGrantScope,
   type QuerySharedArtifactsInput,
   type SessionRecord,
+  type SessionSearchOptions,
+  type SessionSearchResult,
+  type SessionWorktreeRecord,
   type SharedArtifactRecord,
+  type TaskFilter,
   type UpdateSessionInput,
+  type UpsertCronJobInput,
   type UpsertCustomRegistryInput,
+  type UpsertPermissionGrantInput,
+  type UpsertSessionWorktreeInput,
   type UpsertSharedArtifactInput,
 } from "./sqlite-store";
 import type { EventLogEntry, StorageAdapter } from "./storage-adapter";
@@ -120,9 +140,18 @@ export interface CloudStorageAdapterOptions {
   gcsPrefix?: string;
   /** Shared artifact bodies larger than this byte size are offloaded to GCS. Defaults to 32768 bytes. */
   inlineArtifactThresholdBytes?: number;
+  /** Maximum results returned by `querySharedArtifacts`. Defaults to 100. */
+  maxQueryArtifactLimit?: number;
+  /** Maximum candidate docs scanned during filtered `querySharedArtifacts` search. Defaults to 200. */
+  maxQueryArtifactScan?: number;
+  /** Maximum concurrent GCS downloads during `querySharedArtifacts` hydration. Defaults to 4. */
+  queryHydrationConcurrency?: number;
 }
 
 const DEFAULT_INLINE_ARTIFACT_THRESHOLD_BYTES = 32_768;
+const DEFAULT_MAX_QUERY_ARTIFACT_LIMIT = 100;
+const DEFAULT_MAX_QUERY_ARTIFACT_SCAN = 200;
+const DEFAULT_QUERY_HYDRATION_CONCURRENCY = 4;
 const FIRESTORE_IN_FILTER_MAX = 30;
 
 interface FirestoreSharedArtifactDoc extends Record<string, unknown> {
@@ -228,6 +257,9 @@ export class CloudStorageAdapter implements StorageAdapter {
   private readonly collectionPrefix: string;
   private readonly gcsPrefix: string;
   private readonly inlineArtifactThresholdBytes: number;
+  private readonly maxQueryArtifactLimit: number;
+  private readonly maxQueryArtifactScan: number;
+  private readonly queryHydrationConcurrency: number;
   private readonly textDecoder = new TextDecoder();
 
   constructor(options: CloudStorageAdapterOptions) {
@@ -238,6 +270,24 @@ export class CloudStorageAdapter implements StorageAdapter {
     this.inlineArtifactThresholdBytes =
       options.inlineArtifactThresholdBytes ??
       DEFAULT_INLINE_ARTIFACT_THRESHOLD_BYTES;
+    this.maxQueryArtifactLimit = Math.max(
+      1,
+      Math.floor(
+        options.maxQueryArtifactLimit ?? DEFAULT_MAX_QUERY_ARTIFACT_LIMIT,
+      ),
+    );
+    this.maxQueryArtifactScan = Math.max(
+      this.maxQueryArtifactLimit,
+      Math.floor(
+        options.maxQueryArtifactScan ?? DEFAULT_MAX_QUERY_ARTIFACT_SCAN,
+      ),
+    );
+    this.queryHydrationConcurrency = Math.max(
+      1,
+      Math.floor(
+        options.queryHydrationConcurrency ?? DEFAULT_QUERY_HYDRATION_CONCURRENCY,
+      ),
+    );
   }
 
   private col(name: string): string {
@@ -364,7 +414,48 @@ export class CloudStorageAdapter implements StorageAdapter {
     if (!existing) {
       return false;
     }
+
+    await this.removeSessionMessages(id);
+
+    const checkpoints = await this.firestore.queryCollection(
+      this.col("checkpoints"),
+      { filters: [{ field: "sessionId", op: "==", value: id }] },
+    );
+    for (const cp of checkpoints) {
+      await this.firestore.deleteDoc(this.col("checkpoints"), String(cp.id));
+    }
+
+    await this.clearCheckpointRedo(id);
+    await this.clearSessionGrants(id);
+
+    const tasks = await this.firestore.queryCollection(this.col("tasks"), {
+      filters: [{ field: "sessionId", op: "==", value: id }],
+    });
+    for (const task of tasks) {
+      await this.firestore.deleteDoc(
+        this.col("tasks"),
+        encodeURIComponent(String(task.id)),
+      );
+    }
+
+    const events = await this.firestore.queryCollection(
+      this.col("event_replay_log"),
+      { filters: [{ field: "sessionId", op: "==", value: id }] },
+    );
+    for (const ev of events) {
+      await this.firestore.deleteDoc(
+        this.col("event_replay_log"),
+        this.resolveEventDocId(ev),
+      );
+    }
+
+    await this.deleteSessionWorktree(id);
     await this.firestore.deleteDoc(this.col("sessions"), id);
+    await this.gcs
+      .deleteObject(
+        this.objectKey(`transcripts/${encodeURIComponent(id)}.jsonl`),
+      )
+      .catch(() => undefined);
     return true;
   }
 
@@ -491,6 +582,21 @@ export class CloudStorageAdapter implements StorageAdapter {
         this.col("space_members"),
         encodeCompositeId(spaceId, member.userId),
       );
+    }
+    const artifacts =
+      await this.firestore.queryCollection<FirestoreSharedArtifactDoc>(
+        this.col("shared_artifacts"),
+        { filters: [{ field: "spaceId", op: "==", value: spaceId }] },
+      );
+    for (const artifact of artifacts) {
+      const artifactDocId = encodeCompositeId(spaceId, String(artifact.path));
+      await this.firestore.deleteDoc(this.col("shared_artifacts"), artifactDocId);
+      if (
+        typeof artifact.gcsBodyKey === "string" &&
+        artifact.gcsBodyKey.length > 0
+      ) {
+        await this.gcs.deleteObject(artifact.gcsBodyKey).catch(() => undefined);
+      }
     }
     await this.firestore.deleteDoc(this.col("spaces"), spaceId);
     return true;
@@ -740,8 +846,10 @@ export class CloudStorageAdapter implements StorageAdapter {
       });
     }
 
+    let previousGcsBodyKey: string | null = null;
     try {
-      return await this.firestore.runTransaction(async (tx) => {
+      const record = await this.firestore.runTransaction(async (tx) => {
+        previousGcsBodyKey = null;
         const existing = await tx.get<FirestoreSharedArtifactDoc>(
           this.col("shared_artifacts"),
           docId,
@@ -765,6 +873,14 @@ export class CloudStorageAdapter implements StorageAdapter {
               existing ? existing.etag : null,
             );
           }
+        }
+
+        if (
+          typeof existing?.gcsBodyKey === "string" &&
+          existing.gcsBodyKey.length > 0 &&
+          existing.gcsBodyKey !== gcsBodyKey
+        ) {
+          previousGcsBodyKey = existing.gcsBodyKey;
         }
 
         const now = input.now ?? Date.now();
@@ -806,12 +922,49 @@ export class CloudStorageAdapter implements StorageAdapter {
           updatedAt: now,
         };
       });
+
+      if (previousGcsBodyKey) {
+        await this.gcs.deleteObject(previousGcsBodyKey).catch(() => undefined);
+      }
+      return record;
     } catch (err) {
       if (gcsBodyKey) {
         await this.gcs.deleteObject(gcsBodyKey).catch(() => undefined);
       }
       throw err;
     }
+  }
+
+  /**
+   * Deletes a shared artifact from Firestore and best-effort deletes any
+   * associated offloaded GCS body object.
+   */
+  async deleteSharedArtifact(
+    spaceId: string,
+    path: string,
+  ): Promise<boolean> {
+    const docId = encodeCompositeId(spaceId, path);
+    const deletedGcsKey = await this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get<FirestoreSharedArtifactDoc>(
+        this.col("shared_artifacts"),
+        docId,
+      );
+      if (!existing) {
+        return undefined;
+      }
+      await tx.delete(this.col("shared_artifacts"), docId);
+      return typeof existing.gcsBodyKey === "string" &&
+        existing.gcsBodyKey.length > 0
+        ? existing.gcsBodyKey
+        : null;
+    });
+    if (deletedGcsKey === undefined) {
+      return false;
+    }
+    if (deletedGcsKey) {
+      await this.gcs.deleteObject(deletedGcsKey).catch(() => undefined);
+    }
+    return true;
   }
 
   private async hydrateSharedArtifact(
@@ -883,10 +1036,20 @@ export class CloudStorageAdapter implements StorageAdapter {
     if (input.allowedAclTags.length === 0) {
       return [];
     }
-    const limit = input.limit ?? 50;
+    const requestedLimit = input.limit ?? 50;
+    if (!Number.isFinite(requestedLimit) || requestedLimit <= 0) {
+      return [];
+    }
+    const safeLimit = Math.min(
+      Math.floor(requestedLimit),
+      this.maxQueryArtifactLimit,
+    );
     const trimmedQuery = input.query?.trim().toLowerCase() ?? "";
+    const perChunkLimit = trimmedQuery
+      ? this.maxQueryArtifactScan
+      : safeLimit;
 
-    const matchedDocs: FirestoreSharedArtifactDoc[] = [];
+    const matchedDocsById = new Map<string, FirestoreSharedArtifactDoc>();
     for (const tagChunk of chunkArray(
       input.allowedAclTags,
       FIRESTORE_IN_FILTER_MAX,
@@ -900,31 +1063,74 @@ export class CloudStorageAdapter implements StorageAdapter {
               { field: "aclTag", op: "in", value: tagChunk },
             ],
             orderBy: [{ field: "updatedAt", direction: "desc" }],
-            ...(trimmedQuery ? {} : { limit }),
+            limit: perChunkLimit,
           },
         );
-      matchedDocs.push(...docs);
+      for (const doc of docs) {
+        matchedDocsById.set(String(doc.id), doc);
+      }
     }
 
-    matchedDocs.sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
-
-    const hydrated = await Promise.all(
-      (trimmedQuery ? matchedDocs : matchedDocs.slice(0, limit)).map((doc) =>
-        this.hydrateSharedArtifact(doc),
-      ),
+    const sortedDocs = Array.from(matchedDocsById.values()).sort(
+      (a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0),
     );
 
     if (!trimmedQuery) {
-      return hydrated;
+      const targetDocs = sortedDocs.slice(0, safeLimit);
+      const out: SharedArtifactRecord[] = [];
+      for (let i = 0; i < targetDocs.length; i += this.queryHydrationConcurrency) {
+        const batch = targetDocs.slice(i, i + this.queryHydrationConcurrency);
+        const hydratedBatch = await Promise.all(
+          batch.map((doc) => this.hydrateSharedArtifact(doc)),
+        );
+        out.push(...hydratedBatch);
+      }
+      return out;
     }
 
-    return hydrated
-      .filter(
-        (artifact) =>
-          artifact.path.toLowerCase().includes(trimmedQuery) ||
-          artifact.content.toLowerCase().includes(trimmedQuery),
-      )
-      .slice(0, limit);
+    const candidates = sortedDocs.slice(0, this.maxQueryArtifactScan);
+    const matchedResults: SharedArtifactRecord[] = [];
+
+    for (let i = 0; i < candidates.length; i += this.queryHydrationConcurrency) {
+      if (matchedResults.length >= safeLimit) {
+        break;
+      }
+      const batch = candidates.slice(i, i + this.queryHydrationConcurrency);
+      const batchHydrated = await Promise.all(
+        batch.map(async (doc) => {
+          const pathMatches = String(doc.path ?? "")
+            .toLowerCase()
+            .includes(trimmedQuery);
+          const inlineContent =
+            typeof doc.content === "string" ? doc.content : "";
+          const hasGcsBody =
+            typeof doc.gcsBodyKey === "string" && doc.gcsBodyKey.length > 0;
+          if (!pathMatches && !hasGcsBody) {
+            return inlineContent.toLowerCase().includes(trimmedQuery)
+              ? this.hydrateSharedArtifact(doc)
+              : null;
+          }
+          const hydrated = await this.hydrateSharedArtifact(doc);
+          if (
+            pathMatches ||
+            hydrated.content.toLowerCase().includes(trimmedQuery)
+          ) {
+            return hydrated;
+          }
+          return null;
+        }),
+      );
+      for (const item of batchHydrated) {
+        if (item) {
+          matchedResults.push(item);
+          if (matchedResults.length >= safeLimit) {
+            break;
+          }
+        }
+      }
+    }
+
+    return matchedResults.slice(0, safeLimit);
   }
 
   // ---------------------------------------------------------------------------
@@ -983,8 +1189,52 @@ export class CloudStorageAdapter implements StorageAdapter {
   }
 
   // ---------------------------------------------------------------------------
-  // Event Replay Log (Firestore)
+  // Event Replay Log (Firestore v1 + v2)
   // ---------------------------------------------------------------------------
+
+  private eventDocIdV1(sessionId: SessionId, eventId: number): string {
+    return `${encodeURIComponent(sessionId)}__${String(eventId).padStart(16, "0")}`;
+  }
+
+  private eventDocIdV2(sessionId: SessionId, seq: number): string {
+    return `${encodeURIComponent(sessionId)}__v2__${String(seq).padStart(16, "0")}`;
+  }
+
+  private resolveEventDocId(doc: Record<string, unknown>): string {
+    if (typeof doc._docId === "string" && doc._docId.length > 0) {
+      return doc._docId;
+    }
+    const sid = String(doc.sessionId ?? "");
+    const ev =
+      doc.event && typeof doc.event === "object" && !Array.isArray(doc.event)
+        ? (doc.event as Record<string, unknown>)
+        : {};
+    if (ev.v === 2 && typeof doc.seq === "number") {
+      return this.eventDocIdV2(sid, doc.seq);
+    }
+    return this.eventDocIdV1(sid, Number(doc.eventId ?? 0));
+  }
+
+  private toEventLogEntry(doc: Record<string, unknown>): EventLogEntry {
+    const event =
+      doc.event && typeof doc.event === "object" && !Array.isArray(doc.event)
+        ? (doc.event as Record<string, unknown>)
+        : {};
+    const eventId = Number(doc.eventId ?? 0);
+    const seq =
+      typeof doc.seq === "number" && Number.isFinite(doc.seq)
+        ? doc.seq
+        : typeof event.seq === "number" && Number.isFinite(event.seq)
+          ? event.seq
+          : undefined;
+    return {
+      eventId,
+      ...(seq !== undefined ? { seq } : {}),
+      sessionId: String(doc.sessionId ?? ""),
+      event,
+      timestamp: Number(doc.timestamp ?? 0),
+    };
+  }
 
   async appendEventLog(
     sessionId: SessionId,
@@ -992,18 +1242,23 @@ export class CloudStorageAdapter implements StorageAdapter {
     event: Record<string, unknown>,
     timestamp = Date.now(),
   ): Promise<EventLogEntry> {
+    const clonedEvent = { ...event };
+    const seq =
+      typeof clonedEvent.seq === "number" && Number.isFinite(clonedEvent.seq)
+        ? Math.floor(clonedEvent.seq)
+        : eventId;
+    const docId = this.eventDocIdV1(sessionId, eventId);
     const entry: EventLogEntry = {
       eventId,
+      seq,
       sessionId,
-      event: { ...event },
+      event: clonedEvent,
       timestamp,
     };
-    const docId = String(eventId).padStart(16, "0");
-    await this.firestore.setDoc(
-      this.col("event_replay_log"),
-      docId,
-      entry as unknown as Record<string, unknown>,
-    );
+    await this.firestore.setDoc(this.col("event_replay_log"), docId, {
+      ...(entry as unknown as Record<string, unknown>),
+      _docId: docId,
+    });
     return entry;
   }
 
@@ -1028,14 +1283,997 @@ export class CloudStorageAdapter implements StorageAdapter {
         limit: safeLimit,
       },
     );
-    return docs.map((doc) => ({
-      eventId: Number(doc.eventId ?? 0),
-      sessionId: String(doc.sessionId ?? ""),
-      event:
-        doc.event && typeof doc.event === "object" && !Array.isArray(doc.event)
-          ? (doc.event as Record<string, unknown>)
+    return docs.map((doc) => this.toEventLogEntry(doc));
+  }
+
+  async appendEventLogV2(
+    sessionId: SessionId,
+    seq: number,
+    event: Record<string, unknown>,
+    timestamp = Date.now(),
+  ): Promise<EventLogEntry> {
+    const clonedEvent = { ...event, v: 2, seq };
+    const docId = this.eventDocIdV2(sessionId, seq);
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get(this.col("event_replay_log"), docId);
+      if (existing) {
+        throw new Error(
+          `UNIQUE constraint failed: event_replay_log (${sessionId}, ${seq})`,
+        );
+      }
+      const entry: EventLogEntry = {
+        eventId: seq,
+        seq,
+        sessionId,
+        event: clonedEvent,
+        timestamp,
+      };
+      await tx.set(this.col("event_replay_log"), docId, {
+        ...(entry as unknown as Record<string, unknown>),
+        _docId: docId,
+      });
+      return entry;
+    });
+  }
+
+  async listEventsSinceSeq(
+    sessionId: SessionId,
+    sinceSeq: number,
+    limit = 500,
+  ): Promise<EventLogEntry[]> {
+    const safeLimit =
+      Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 500;
+    const docs = await this.firestore.queryCollection(
+      this.col("event_replay_log"),
+      {
+        filters: [
+          { field: "sessionId", op: "==", value: sessionId },
+          { field: "seq", op: ">", value: sinceSeq },
+        ],
+        orderBy: [{ field: "seq", direction: "asc" }],
+        limit: safeLimit,
+      },
+    );
+    return docs.map((doc) => {
+      const entry = this.toEventLogEntry(doc);
+      return {
+        ...entry,
+        seq: entry.seq ?? entry.eventId,
+      };
+    });
+  }
+
+  async getMaxEventSeq(sessionId: SessionId): Promise<number> {
+    const docs = await this.firestore.queryCollection(
+      this.col("event_replay_log"),
+      {
+        filters: [{ field: "sessionId", op: "==", value: sessionId }],
+        orderBy: [{ field: "seq", direction: "desc" }],
+        limit: 1,
+      },
+    );
+    if (docs.length === 0 || !docs[0]) {
+      return 0;
+    }
+    return Number(docs[0].seq ?? docs[0].eventId ?? 0);
+  }
+
+  async getMinEventSeq(sessionId: SessionId): Promise<number | null> {
+    const docs = await this.firestore.queryCollection(
+      this.col("event_replay_log"),
+      {
+        filters: [{ field: "sessionId", op: "==", value: sessionId }],
+        orderBy: [{ field: "seq", direction: "asc" }],
+        limit: 1,
+      },
+    );
+    if (docs.length === 0 || !docs[0]) {
+      return null;
+    }
+    return Number(docs[0].seq ?? docs[0].eventId ?? 0);
+  }
+
+  async pruneEventLog(options: {
+    sessionId?: SessionId;
+    maxPerSession?: number;
+    maxAgeMs?: number;
+    now?: number;
+  }): Promise<number> {
+    const now = options.now ?? Date.now();
+    const deletedDocIds = new Set<string>();
+
+    if (options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
+      const cutoff = now - options.maxAgeMs;
+      const filters: FirestoreQueryFilter[] = [
+        { field: "timestamp", op: "<", value: cutoff },
+      ];
+      if (options.sessionId) {
+        filters.unshift({
+          field: "sessionId",
+          op: "==",
+          value: options.sessionId,
+        });
+      }
+      const expired = await this.firestore.queryCollection(
+        this.col("event_replay_log"),
+        { filters },
+      );
+      for (const doc of expired) {
+        const docId = this.resolveEventDocId(doc);
+        if (!deletedDocIds.has(docId)) {
+          await this.firestore.deleteDoc(this.col("event_replay_log"), docId);
+          deletedDocIds.add(docId);
+        }
+      }
+    }
+
+    if (options.maxPerSession !== undefined && options.maxPerSession >= 0) {
+      const keep = Math.floor(options.maxPerSession);
+      const docs = await this.firestore.queryCollection(
+        this.col("event_replay_log"),
+        options.sessionId
+          ? {
+              filters: [
+                { field: "sessionId", op: "==", value: options.sessionId },
+              ],
+              orderBy: [{ field: "seq", direction: "desc" }],
+            }
           : {},
-      timestamp: Number(doc.timestamp ?? 0),
-    }));
+      );
+      const bySession = new Map<string, Record<string, unknown>[]>();
+      for (const doc of docs) {
+        const docId = this.resolveEventDocId(doc);
+        if (deletedDocIds.has(docId)) continue;
+        const sid = String(doc.sessionId ?? "");
+        const group = bySession.get(sid);
+        if (group) {
+          group.push(doc);
+        } else {
+          bySession.set(sid, [doc]);
+        }
+      }
+
+      for (const group of bySession.values()) {
+        group.sort((a, b) => {
+          const seqDiff =
+            Number(b.seq ?? b.eventId ?? 0) - Number(a.seq ?? a.eventId ?? 0);
+          if (seqDiff !== 0) return seqDiff;
+          return Number(b.eventId ?? 0) - Number(a.eventId ?? 0);
+        });
+        for (const toDelete of group.slice(keep)) {
+          const docId = this.resolveEventDocId(toDelete);
+          if (!deletedDocIds.has(docId)) {
+            await this.firestore.deleteDoc(this.col("event_replay_log"), docId);
+            deletedDocIds.add(docId);
+          }
+        }
+      }
+    }
+
+    return deletedDocIds.size;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tasks (Firestore `tasks`)
+  // ---------------------------------------------------------------------------
+
+  private toTaskRecord(doc: Record<string, unknown>): TaskRecord {
+    return {
+      id: String(doc.id),
+      kind: doc.kind as TaskKind,
+      sessionId: String(doc.sessionId),
+      title: String(doc.title ?? ""),
+      ...(typeof doc.command === "string" ? { command: doc.command } : {}),
+      ...(typeof doc.cwd === "string" ? { cwd: doc.cwd } : {}),
+      status: doc.status as TaskStatus,
+      ...(typeof doc.pid === "number" ? { pid: doc.pid } : {}),
+      ...(typeof doc.pgid === "number" ? { pgid: doc.pgid } : {}),
+      tty: Boolean(doc.tty),
+      outputPath: String(doc.outputPath ?? ""),
+      bytesWritten: Number(doc.bytesWritten ?? 0),
+      ...(doc.exitCode === null || typeof doc.exitCode === "number"
+        ? { exitCode: doc.exitCode as number | null }
+        : {}),
+      ...(typeof doc.stalledReason === "string"
+        ? { stalledReason: doc.stalledReason }
+        : {}),
+      startedAt: Number(doc.startedAt ?? 0),
+      ...(typeof doc.endedAt === "number" ? { endedAt: doc.endedAt } : {}),
+    };
+  }
+
+  async upsertTask(task: TaskRecord): Promise<TaskRecord> {
+    const cloned = { ...task };
+    await this.firestore.setDoc(
+      this.col("tasks"),
+      encodeURIComponent(task.id),
+      cloned as unknown as Record<string, unknown>,
+    );
+    return cloned;
+  }
+
+  async getTask(id: string): Promise<TaskRecord | null> {
+    const doc = await this.firestore.getDoc(
+      this.col("tasks"),
+      encodeURIComponent(id),
+    );
+    return doc ? this.toTaskRecord(doc) : null;
+  }
+
+  async listTasks(filter: TaskFilter = {}): Promise<TaskRecord[]> {
+    const filters: FirestoreQueryFilter[] = [];
+    if (filter.sessionId !== undefined) {
+      filters.push({ field: "sessionId", op: "==", value: filter.sessionId });
+    }
+    if (filter.kind !== undefined) {
+      filters.push({ field: "kind", op: "==", value: filter.kind });
+    }
+    if (filter.status !== undefined) {
+      filters.push({ field: "status", op: "==", value: filter.status });
+    }
+    const docs = await this.firestore.queryCollection(this.col("tasks"), {
+      ...(filters.length > 0 ? { filters } : {}),
+      orderBy: [{ field: "startedAt", direction: "desc" }],
+      ...(filter.limit !== undefined && filter.limit > 0
+        ? { limit: Math.floor(filter.limit) }
+        : {}),
+    });
+    return docs.map((d) => this.toTaskRecord(d));
+  }
+
+  async deleteTask(id: string): Promise<boolean> {
+    const docId = encodeURIComponent(id);
+    const existing = await this.firestore.getDoc(this.col("tasks"), docId);
+    if (!existing) {
+      return false;
+    }
+    await this.firestore.deleteDoc(this.col("tasks"), docId);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Message FTS & Session Search (Firestore `messages_fts`)
+  // ---------------------------------------------------------------------------
+
+  async indexMessage(input: IndexMessageInput): Promise<void> {
+    const createdAt = input.createdAt ?? Date.now();
+    await this.firestore.setDoc(
+      this.col("messages_fts"),
+      encodeURIComponent(input.entryId),
+      {
+        sessionId: input.sessionId,
+        entryId: input.entryId,
+        role: input.role,
+        content: input.content,
+        createdAt,
+      },
+    );
+  }
+
+  async removeSessionMessages(sessionId: SessionId): Promise<number> {
+    const docs = await this.firestore.queryCollection(
+      this.col("messages_fts"),
+      {
+        filters: [{ field: "sessionId", op: "==", value: sessionId }],
+      },
+    );
+    for (const doc of docs) {
+      await this.firestore.deleteDoc(
+        this.col("messages_fts"),
+        encodeURIComponent(String(doc.entryId)),
+      );
+    }
+    return docs.length;
+  }
+
+  async rebuildSessionFts(
+    sessionId: SessionId,
+    entries: Array<{
+      entryId: string;
+      role: string;
+      content: string;
+      createdAt?: number;
+    }>,
+  ): Promise<void> {
+    await this.removeSessionMessages(sessionId);
+    const fallbackNow = Date.now();
+    for (const entry of entries) {
+      await this.indexMessage({
+        sessionId,
+        entryId: entry.entryId,
+        role: entry.role,
+        content: entry.content,
+        createdAt: entry.createdAt ?? fallbackNow,
+      });
+    }
+  }
+
+  async sessionSearch(
+    query: string,
+    options: SessionSearchOptions = {},
+  ): Promise<SessionSearchResult[]> {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return [];
+    }
+    const terms = trimmed
+      .replace(/["']/g, " ")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length > 0 && t !== "and" && t !== "or");
+    if (terms.length === 0) {
+      return [];
+    }
+
+    const limit = options.limit ?? 20;
+    const docs = await this.firestore.queryCollection(
+      this.col("messages_fts"),
+      options.sessionId
+        ? {
+            filters: [
+              { field: "sessionId", op: "==", value: options.sessionId },
+            ],
+          }
+        : undefined,
+    );
+
+    const results: SessionSearchResult[] = [];
+    for (const doc of docs) {
+      const content = String(doc.content ?? "");
+      const lower = content.toLowerCase();
+      let matches = 0;
+      let firstIdx = -1;
+      let firstLen = 0;
+      let allMatched = true;
+      for (const term of terms) {
+        const idx = lower.indexOf(term);
+        if (idx === -1) {
+          allMatched = false;
+          break;
+        }
+        if (firstIdx === -1 || idx < firstIdx) {
+          firstIdx = idx;
+          firstLen = term.length;
+        }
+        let scan = idx;
+        while (scan !== -1) {
+          matches += 1;
+          scan = lower.indexOf(term, scan + term.length);
+        }
+      }
+      if (!allMatched) {
+        continue;
+      }
+      const start = Math.max(0, firstIdx - 24);
+      const end = Math.min(content.length, firstIdx + firstLen + 48);
+      const prefix = start > 0 ? "..." : "";
+      const suffix = end < content.length ? "..." : "";
+      const snippet = `${prefix}${content.slice(start, firstIdx)}[${content.slice(firstIdx, firstIdx + firstLen)}]${content.slice(firstIdx + firstLen, end)}${suffix}`;
+
+      results.push({
+        sessionId: String(doc.sessionId),
+        entryId: String(doc.entryId),
+        role: String(doc.role ?? "user"),
+        content,
+        snippet,
+        rank: -matches,
+        createdAt: Number(doc.createdAt ?? 0),
+      });
+    }
+
+    results.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return b.createdAt - a.createdAt;
+    });
+
+    return results.slice(0, Math.max(0, limit));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Permission Grants (Firestore `permission_grants`)
+  // ---------------------------------------------------------------------------
+
+  private toPermissionGrantRecord(
+    doc: Record<string, unknown>,
+  ): PermissionGrantRecord {
+    return {
+      id: String(doc.id),
+      sessionId: typeof doc.sessionId === "string" ? doc.sessionId : null,
+      agentId: typeof doc.agentId === "string" ? doc.agentId : null,
+      toolPattern: String(doc.toolPattern ?? ""),
+      scope: doc.scope as PermissionGrantScope,
+      decision: doc.decision as PermissionDecision,
+      createdAt: Number(doc.createdAt ?? 0),
+      expiresAt: typeof doc.expiresAt === "number" ? doc.expiresAt : null,
+    };
+  }
+
+  async upsertPermissionGrant(
+    input: UpsertPermissionGrantInput,
+  ): Promise<PermissionGrantRecord> {
+    const id = input.id ?? crypto.randomUUID();
+    const record: PermissionGrantRecord = {
+      id,
+      sessionId: input.sessionId ?? null,
+      agentId: input.agentId ?? null,
+      toolPattern: input.toolPattern,
+      scope: input.scope,
+      decision: input.decision,
+      createdAt: input.createdAt ?? Date.now(),
+      expiresAt: input.expiresAt ?? null,
+    };
+    await this.firestore.setDoc(
+      this.col("permission_grants"),
+      encodeURIComponent(id),
+      record as unknown as Record<string, unknown>,
+    );
+    return record;
+  }
+
+  async listPermissionGrants(
+    filter: PermissionGrantFilter = {},
+  ): Promise<PermissionGrantRecord[]> {
+    const filters: FirestoreQueryFilter[] = [];
+    if (filter.sessionId !== undefined) {
+      filters.push({ field: "sessionId", op: "==", value: filter.sessionId });
+    }
+    if (filter.agentId !== undefined) {
+      filters.push({ field: "agentId", op: "==", value: filter.agentId });
+    }
+    const docs = await this.firestore.queryCollection(
+      this.col("permission_grants"),
+      {
+        ...(filters.length > 0 ? { filters } : {}),
+        orderBy: [{ field: "createdAt", direction: "asc" }],
+      },
+    );
+    return docs.map((d) => this.toPermissionGrantRecord(d));
+  }
+
+  async revokePermissionGrant(id: string): Promise<boolean> {
+    const docId = encodeURIComponent(id);
+    const existing = await this.firestore.getDoc(
+      this.col("permission_grants"),
+      docId,
+    );
+    if (!existing) {
+      return false;
+    }
+    await this.firestore.deleteDoc(this.col("permission_grants"), docId);
+    return true;
+  }
+
+  async clearSessionGrants(sessionId: string): Promise<number> {
+    const docs = await this.firestore.queryCollection(
+      this.col("permission_grants"),
+      {
+        filters: [{ field: "sessionId", op: "==", value: sessionId }],
+      },
+    );
+    for (const doc of docs) {
+      await this.firestore.deleteDoc(
+        this.col("permission_grants"),
+        encodeURIComponent(String(doc.id)),
+      );
+    }
+    return docs.length;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Auth Pairing (Firestore `auth_pairing`)
+  // ---------------------------------------------------------------------------
+
+  private toAuthPairingRecord(doc: Record<string, unknown>): AuthPairingRecord {
+    return {
+      id: String(doc.id),
+      channel: String(doc.channel) as ChannelSource,
+      peerId: String(doc.peerId),
+      code: typeof doc.code === "string" ? doc.code : null,
+      status: doc.status as PairingStatus,
+      expiresAt: Number(doc.expiresAt ?? 0),
+      createdAt: Number(doc.createdAt ?? 0),
+      approvedAt: typeof doc.approvedAt === "number" ? doc.approvedAt : null,
+      metadata:
+        doc.metadata &&
+        typeof doc.metadata === "object" &&
+        !Array.isArray(doc.metadata)
+          ? (doc.metadata as Record<string, unknown>)
+          : null,
+    };
+  }
+
+  async createPairingRequest(
+    input: CreatePairingInput,
+  ): Promise<AuthPairingRecord> {
+    const docId = encodeCompositeId(input.channel, input.peerId);
+    const now = Date.now();
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get(this.col("auth_pairing"), docId);
+      const record: AuthPairingRecord = {
+        id:
+          typeof existing?.id === "string"
+            ? existing.id
+            : crypto.randomUUID(),
+        channel: input.channel,
+        peerId: input.peerId,
+        code: input.code,
+        status: "pending",
+        expiresAt: input.expiresAt,
+        createdAt: now,
+        approvedAt: null,
+        metadata: input.metadata ?? null,
+      };
+      await tx.set(
+        this.col("auth_pairing"),
+        docId,
+        record as unknown as Record<string, unknown>,
+      );
+      return record;
+    });
+  }
+
+  async approvePairingCode(
+    code: string,
+    now = Date.now(),
+  ): Promise<AuthPairingRecord | null> {
+    const matches = await this.firestore.queryCollection(
+      this.col("auth_pairing"),
+      {
+        filters: [
+          { field: "code", op: "==", value: code },
+          { field: "status", op: "==", value: "pending" },
+        ],
+        limit: 1,
+      },
+    );
+    if (matches.length === 0 || !matches[0]) {
+      return null;
+    }
+    const candidate = this.toAuthPairingRecord(matches[0]);
+    const docId = encodeCompositeId(candidate.channel, candidate.peerId);
+
+    return this.firestore.runTransaction(async (tx) => {
+      const freshDoc = await tx.get(this.col("auth_pairing"), docId);
+      if (!freshDoc) return null;
+      const fresh = this.toAuthPairingRecord(freshDoc);
+      if (fresh.status !== "pending" || fresh.code !== code) {
+        return null;
+      }
+      if (fresh.expiresAt <= now) {
+        const expired: AuthPairingRecord = {
+          ...fresh,
+          status: "expired",
+          code: null,
+        };
+        await tx.set(
+          this.col("auth_pairing"),
+          docId,
+          expired as unknown as Record<string, unknown>,
+        );
+        return null;
+      }
+      const approved: AuthPairingRecord = {
+        ...fresh,
+        status: "approved",
+        approvedAt: now,
+        code: null,
+      };
+      await tx.set(
+        this.col("auth_pairing"),
+        docId,
+        approved as unknown as Record<string, unknown>,
+      );
+      return approved;
+    });
+  }
+
+  async rejectPairing(
+    channel: ChannelSource,
+    peerId: string,
+  ): Promise<boolean> {
+    const docId = encodeCompositeId(channel, peerId);
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get(this.col("auth_pairing"), docId);
+      if (!existing) {
+        return false;
+      }
+      const current = this.toAuthPairingRecord(existing);
+      const updated: AuthPairingRecord = {
+        ...current,
+        status: "rejected",
+        code: null,
+      };
+      await tx.set(
+        this.col("auth_pairing"),
+        docId,
+        updated as unknown as Record<string, unknown>,
+      );
+      return true;
+    });
+  }
+
+  async getPairing(
+    channel: ChannelSource,
+    peerId: string,
+  ): Promise<AuthPairingRecord | null> {
+    const doc = await this.firestore.getDoc(
+      this.col("auth_pairing"),
+      encodeCompositeId(channel, peerId),
+    );
+    return doc ? this.toAuthPairingRecord(doc) : null;
+  }
+
+  async isPeerAllowed(
+    channel: ChannelSource,
+    peerId: string,
+  ): Promise<boolean> {
+    const pairing = await this.getPairing(channel, peerId);
+    return pairing?.status === "approved";
+  }
+
+  async listPairings(status?: PairingStatus): Promise<AuthPairingRecord[]> {
+    const docs = await this.firestore.queryCollection(
+      this.col("auth_pairing"),
+      {
+        ...(status !== undefined
+          ? { filters: [{ field: "status", op: "==", value: status }] }
+          : {}),
+        orderBy: [{ field: "createdAt", direction: "desc" }],
+      },
+    );
+    return docs.map((d) => this.toAuthPairingRecord(d));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Checkpoint Redo Stack (Firestore transactional stack)
+  // ---------------------------------------------------------------------------
+
+  private redoEntryDocId(sessionId: SessionId, id: number): string {
+    return `${encodeURIComponent(sessionId)}__${String(id).padStart(16, "0")}`;
+  }
+
+  async pushCheckpointRedo(
+    sessionId: SessionId,
+    entry: {
+      headEntryId: string | null;
+      workspaceCommitHash: string | null;
+      checkpointId: string | null;
+    },
+    createdAt = Date.now(),
+  ): Promise<CheckpointRedoRecord> {
+    const metaDocId = encodeURIComponent(sessionId);
+    return this.firestore.runTransaction(async (tx) => {
+      const meta = await tx.get(this.col("checkpoint_redo_meta"), metaDocId);
+      const lastId = typeof meta?.lastId === "number" ? meta.lastId : 0;
+      const nextId = lastId + 1;
+      const stackIds = Array.isArray(meta?.stackIds)
+        ? (meta.stackIds as number[]).filter((n) => typeof n === "number")
+        : [];
+      stackIds.push(nextId);
+
+      const record: CheckpointRedoRecord = {
+        id: nextId,
+        sessionId,
+        headEntryId: entry.headEntryId,
+        workspaceCommitHash: entry.workspaceCommitHash,
+        checkpointId: entry.checkpointId,
+        createdAt,
+      };
+      await tx.set(
+        this.col("checkpoint_redo_stack"),
+        this.redoEntryDocId(sessionId, nextId),
+        record as unknown as Record<string, unknown>,
+      );
+      await tx.set(this.col("checkpoint_redo_meta"), metaDocId, {
+        sessionId,
+        lastId: nextId,
+        stackIds,
+      });
+      return record;
+    });
+  }
+
+  async popCheckpointRedo(
+    sessionId: SessionId,
+  ): Promise<CheckpointRedoRecord | null> {
+    const metaDocId = encodeURIComponent(sessionId);
+    return this.firestore.runTransaction(async (tx) => {
+      const meta = await tx.get(this.col("checkpoint_redo_meta"), metaDocId);
+      const stackIds = Array.isArray(meta?.stackIds)
+        ? (meta.stackIds as number[]).filter((n) => typeof n === "number")
+        : [];
+      if (stackIds.length === 0) {
+        return null;
+      }
+      const topId = stackIds.pop()!;
+      const entryDocId = this.redoEntryDocId(sessionId, topId);
+      const doc = await tx.get(this.col("checkpoint_redo_stack"), entryDocId);
+      if (doc) {
+        await tx.delete(this.col("checkpoint_redo_stack"), entryDocId);
+      }
+      await tx.set(this.col("checkpoint_redo_meta"), metaDocId, {
+        sessionId,
+        lastId: typeof meta?.lastId === "number" ? meta.lastId : topId,
+        stackIds,
+      });
+      if (!doc) {
+        return null;
+      }
+      return {
+        id: Number(doc.id ?? topId),
+        sessionId: String(doc.sessionId ?? sessionId),
+        headEntryId:
+          typeof doc.headEntryId === "string" ? doc.headEntryId : null,
+        workspaceCommitHash:
+          typeof doc.workspaceCommitHash === "string"
+            ? doc.workspaceCommitHash
+            : null,
+        checkpointId:
+          typeof doc.checkpointId === "string" ? doc.checkpointId : null,
+        createdAt: Number(doc.createdAt ?? 0),
+      };
+    });
+  }
+
+  async getCheckpointRedoDepth(sessionId: SessionId): Promise<number> {
+    const meta = await this.firestore.getDoc(
+      this.col("checkpoint_redo_meta"),
+      encodeURIComponent(sessionId),
+    );
+    return Array.isArray(meta?.stackIds) ? meta.stackIds.length : 0;
+  }
+
+  async clearCheckpointRedo(sessionId: SessionId): Promise<void> {
+    const metaDocId = encodeURIComponent(sessionId);
+    await this.firestore.runTransaction(async (tx) => {
+      const meta = await tx.get(this.col("checkpoint_redo_meta"), metaDocId);
+      const stackIds = Array.isArray(meta?.stackIds)
+        ? (meta.stackIds as number[]).filter((n) => typeof n === "number")
+        : [];
+      for (const id of stackIds) {
+        await tx.delete(
+          this.col("checkpoint_redo_stack"),
+          this.redoEntryDocId(sessionId, id),
+        );
+      }
+      if (meta) {
+        await tx.delete(this.col("checkpoint_redo_meta"), metaDocId);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Session Worktrees (Firestore `session_worktrees`)
+  // ---------------------------------------------------------------------------
+
+  private toSessionWorktreeRecord(
+    doc: Record<string, unknown>,
+  ): SessionWorktreeRecord {
+    return {
+      sessionId: String(doc.sessionId),
+      worktreePath: String(doc.worktreePath),
+      branchName: String(doc.branchName),
+      baseBranch: typeof doc.baseBranch === "string" ? doc.baseBranch : null,
+      repoRoot: String(doc.repoRoot),
+      status: doc.status as "active" | "merged" | "removed",
+      createdAt: Number(doc.createdAt ?? 0),
+      updatedAt: Number(doc.updatedAt ?? 0),
+    };
+  }
+
+  async upsertSessionWorktree(
+    input: UpsertSessionWorktreeInput,
+  ): Promise<SessionWorktreeRecord> {
+    const docId = encodeURIComponent(input.sessionId);
+    const now = Date.now();
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get(this.col("session_worktrees"), docId);
+      const record: SessionWorktreeRecord = {
+        sessionId: input.sessionId,
+        worktreePath: input.worktreePath,
+        branchName: input.branchName,
+        baseBranch: input.baseBranch ?? null,
+        repoRoot: input.repoRoot,
+        status: input.status ?? "active",
+        createdAt:
+          typeof existing?.createdAt === "number"
+            ? existing.createdAt
+            : (input.createdAt ?? now),
+        updatedAt: input.updatedAt ?? now,
+      };
+      await tx.set(
+        this.col("session_worktrees"),
+        docId,
+        record as unknown as Record<string, unknown>,
+      );
+      return record;
+    });
+  }
+
+  async getSessionWorktree(
+    sessionId: SessionId,
+  ): Promise<SessionWorktreeRecord | null> {
+    const doc = await this.firestore.getDoc(
+      this.col("session_worktrees"),
+      encodeURIComponent(sessionId),
+    );
+    return doc ? this.toSessionWorktreeRecord(doc) : null;
+  }
+
+  async listSessionWorktrees(
+    status?: "active" | "merged" | "removed",
+  ): Promise<SessionWorktreeRecord[]> {
+    const docs = await this.firestore.queryCollection(
+      this.col("session_worktrees"),
+      {
+        ...(status !== undefined
+          ? { filters: [{ field: "status", op: "==", value: status }] }
+          : {}),
+        orderBy: [{ field: "updatedAt", direction: "desc" }],
+      },
+    );
+    return docs.map((d) => this.toSessionWorktreeRecord(d));
+  }
+
+  async deleteSessionWorktree(sessionId: SessionId): Promise<boolean> {
+    const docId = encodeURIComponent(sessionId);
+    const existing = await this.firestore.getDoc(
+      this.col("session_worktrees"),
+      docId,
+    );
+    if (!existing) {
+      return false;
+    }
+    await this.firestore.deleteDoc(this.col("session_worktrees"), docId);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cron Jobs (Firestore `cron_jobs`)
+  // ---------------------------------------------------------------------------
+
+  private toCronJobRecord(doc: Record<string, unknown>): CronJobRecord {
+    return {
+      id: String(doc.id),
+      name: String(doc.name),
+      schedule: String(doc.schedule),
+      prompt: String(doc.prompt),
+      sessionId: typeof doc.sessionId === "string" ? doc.sessionId : null,
+      workspaceDir:
+        typeof doc.workspaceDir === "string" ? doc.workspaceDir : null,
+      enabled: Boolean(doc.enabled),
+      lastRunAt: typeof doc.lastRunAt === "number" ? doc.lastRunAt : null,
+      nextRunAt: typeof doc.nextRunAt === "number" ? doc.nextRunAt : null,
+      metadata:
+        doc.metadata &&
+        typeof doc.metadata === "object" &&
+        !Array.isArray(doc.metadata)
+          ? (doc.metadata as Record<string, unknown>)
+          : null,
+      createdAt: Number(doc.createdAt ?? 0),
+      updatedAt: Number(doc.updatedAt ?? 0),
+    };
+  }
+
+  async upsertCronJob(input: UpsertCronJobInput): Promise<CronJobRecord> {
+    const id = input.id ?? crypto.randomUUID();
+    const docId = encodeURIComponent(id);
+    const now = Date.now();
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get(this.col("cron_jobs"), docId);
+      const record: CronJobRecord = {
+        id,
+        name: input.name,
+        schedule: input.schedule,
+        prompt: input.prompt,
+        sessionId: input.sessionId ?? null,
+        workspaceDir: input.workspaceDir ?? null,
+        enabled: input.enabled !== false,
+        lastRunAt: input.lastRunAt ?? null,
+        nextRunAt: input.nextRunAt ?? null,
+        metadata: input.metadata ?? null,
+        createdAt:
+          typeof existing?.createdAt === "number"
+            ? existing.createdAt
+            : (input.createdAt ?? now),
+        updatedAt: input.updatedAt ?? now,
+      };
+      await tx.set(
+        this.col("cron_jobs"),
+        docId,
+        record as unknown as Record<string, unknown>,
+      );
+      return record;
+    });
+  }
+
+  async getCronJob(id: string): Promise<CronJobRecord | null> {
+    const doc = await this.firestore.getDoc(
+      this.col("cron_jobs"),
+      encodeURIComponent(id),
+    );
+    return doc ? this.toCronJobRecord(doc) : null;
+  }
+
+  async listCronJobs(enabledOnly = false): Promise<CronJobRecord[]> {
+    const docs = await this.firestore.queryCollection(this.col("cron_jobs"), {
+      ...(enabledOnly
+        ? { filters: [{ field: "enabled", op: "==", value: true }] }
+        : {}),
+      orderBy: [{ field: "createdAt", direction: "asc" }],
+    });
+    return docs.map((d) => this.toCronJobRecord(d));
+  }
+
+  async deleteCronJob(id: string): Promise<boolean> {
+    const docId = encodeURIComponent(id);
+    const existing = await this.firestore.getDoc(this.col("cron_jobs"), docId);
+    if (!existing) {
+      return false;
+    }
+    await this.firestore.deleteDoc(this.col("cron_jobs"), docId);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Distributed & Cron Locks (Firestore transactional lease locks)
+  // ---------------------------------------------------------------------------
+
+  async acquireDistributedLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now = Date.now(),
+  ): Promise<boolean> {
+    const safeTtlMs =
+      Number.isFinite(ttlMs) && ttlMs > 0 ? Math.floor(ttlMs) : 1;
+    const expiresAt = now + safeTtlMs;
+    const docId = encodeURIComponent(lockKey);
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get(this.col("distributed_locks"), docId);
+      if (
+        existing &&
+        Number(existing.expiresAt ?? 0) > now &&
+        existing.ownerId !== ownerId
+      ) {
+        return false;
+      }
+      await tx.set(this.col("distributed_locks"), docId, {
+        lockKey,
+        ownerId,
+        expiresAt,
+        acquiredAt: now,
+      });
+      return true;
+    });
+  }
+
+  async releaseDistributedLock(
+    lockKey: string,
+    ownerId: string,
+  ): Promise<boolean> {
+    const docId = encodeURIComponent(lockKey);
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get(this.col("distributed_locks"), docId);
+      if (!existing || existing.ownerId !== ownerId) {
+        return false;
+      }
+      await tx.delete(this.col("distributed_locks"), docId);
+      return true;
+    });
+  }
+
+  async tryAcquireCronLock(
+    jobId: string,
+    ownerId: string,
+    ttlMs: number,
+    now = Date.now(),
+  ): Promise<boolean> {
+    return this.acquireDistributedLock(
+      `cron:${jobId}`,
+      ownerId,
+      ttlMs,
+      now,
+    );
   }
 }

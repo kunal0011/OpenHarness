@@ -220,7 +220,9 @@ export function MarketplaceView({
                   <span className="catalog-name">{reg.name}</span>
                   <span className="version-tag">{reg.pluginCount} plugins</span>
                 </div>
-                <div className="sidebar-panel-sub">scope: {reg.scope}</div>
+                <div className="sidebar-panel-sub">
+                  scope: {reg.scope || "user"}
+                </div>
               </div>
             ))}
           </div>

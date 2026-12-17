@@ -1,4 +1,4 @@
-# Harness Agent Instructions
+# AIHarness Agent Instructions
 
 Multi-channel autonomous agent harness (`packages/*`, `apps/desktop`, `apps/web`, `apps/envd`, `deploy/budget-guard`).
 
@@ -9,7 +9,7 @@ Multi-channel autonomous agent harness (`packages/*`, `apps/desktop`, `apps/web`
 
 ## Architecture Invariants
 - Keep frozen session memory (`MEMORY.md`, `USER.md`, `AGENTS.md`) and workspace snapshots byte-stable per session for KV-cache efficiency.
-- Fail closed on permissions (`ToolRegistry`, `StreamingToolExecutor`), avoid duplicating assistant turn bubbles across transcript steps, and keep one persistent WebSocket + SSE connection across thread switches in Desktop.
+- Fail closed on permissions (`ToolRegistry`, `StreamingToolExecutor`), avoid duplicating assistant turn bubbles across transcript steps, and keep one persistent WebSocket connection across thread switches in Desktop.
 - Use relative asset paths (`./harness-logo.png`) in `apps/desktop` so Electron `file://` builds and Vite dev mode both resolve assets.
 
 ## Standard Verification

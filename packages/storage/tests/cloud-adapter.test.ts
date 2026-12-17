@@ -358,12 +358,147 @@ async function runStorageAdapterParitySuite(
     const replayedAll = await adapter.listEventsSince(undefined, 0, 50);
     expect(replayedAll.map((e) => e.eventId)).toEqual([1, 2, 3]);
 
+    // 7b. Per-session v2 seq=1 across two sessions MUST NOT collide
+    await adapter.appendEventLogV2("sess-cross-a", 1, { type: "a", val: "A" }, 400);
+    await adapter.appendEventLogV2("sess-cross-b", 1, { type: "b", val: "B" }, 401);
+    const crossA = await adapter.listEventsSinceSeq("sess-cross-a", 0, 10);
+    const crossB = await adapter.listEventsSinceSeq("sess-cross-b", 0, 10);
+    expect(crossA).toHaveLength(1);
+    expect(crossA[0]?.event).toEqual({ type: "a", val: "A", v: 2, seq: 1 });
+    expect(crossB).toHaveLength(1);
+    expect(crossB[0]?.event).toEqual({ type: "b", val: "B", v: 2, seq: 1 });
+
+    // 7c. v2 seq Event Replay, getMaxEventSeq, getMinEventSeq, pruneEventLog
+    await adapter.appendEventLogV2("sess-v2", 1, { type: "turn.started" }, 100);
+    await adapter.appendEventLogV2("sess-v2", 2, { type: "item.started" }, 200);
+    await adapter.appendEventLogV2("sess-v2", 3, { type: "turn.completed" }, 300);
+    expect(await adapter.getMaxEventSeq("sess-v2")).toBe(3);
+    expect(await adapter.getMinEventSeq("sess-v2")).toBe(1);
+    expect((await adapter.listEventsSinceSeq("sess-v2", 1)).map((e) => e.seq)).toEqual([2, 3]);
+    expect(await adapter.pruneEventLog({ sessionId: "sess-v2", maxPerSession: 2 })).toBe(1);
+    expect(await adapter.getMinEventSeq("sess-v2")).toBe(2);
+
+    // 7d. Tasks CRUD
+    await adapter.upsertTask({
+      id: "task-parity-1",
+      kind: "bash",
+      sessionId: "sess-1",
+      title: "Build",
+      command: "bun run build",
+      status: "running",
+      tty: false,
+      outputPath: "/tmp/t.log",
+      bytesWritten: 10,
+      startedAt: 500,
+    });
+    expect((await adapter.getTask("task-parity-1"))?.status).toBe("running");
+    expect(await adapter.listTasks({ sessionId: "sess-1", status: "running" })).toHaveLength(1);
+    expect(await adapter.deleteTask("task-parity-1")).toBe(true);
+    expect(await adapter.getTask("task-parity-1")).toBeNull();
+
+    // 7e. Message FTS / sessionSearch / rebuildSessionFts
+    await adapter.indexMessage({
+      sessionId: "sess-1",
+      entryId: "m-1",
+      role: "user",
+      content: "Find the quantum flux capacitor",
+      createdAt: 1000,
+    });
+    const hits = await adapter.sessionSearch("quantum", { sessionId: "sess-1" });
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.entryId).toBe("m-1");
+    await adapter.rebuildSessionFts("sess-1", [
+      { entryId: "m-2", role: "assistant", content: "Replaced timeline entry", createdAt: 2000 },
+    ]);
+    expect(await adapter.sessionSearch("quantum", { sessionId: "sess-1" })).toHaveLength(0);
+    expect(await adapter.sessionSearch("timeline", { sessionId: "sess-1" })).toHaveLength(1);
+
+    // 7f. Permission grants
+    const grant = await adapter.upsertPermissionGrant({
+      id: "grant-1",
+      sessionId: "sess-1",
+      toolPattern: "bash:bun test:*",
+      scope: "allow_session",
+      decision: "allow",
+    });
+    expect(grant.toolPattern).toBe("bash:bun test:*");
+    expect(await adapter.listPermissionGrants({ sessionId: "sess-1" })).toHaveLength(1);
+    expect(await adapter.revokePermissionGrant("grant-1")).toBe(true);
+    expect(await adapter.listPermissionGrants({ sessionId: "sess-1" })).toHaveLength(0);
+
+    // 7g. Auth pairings
+    const pairing = await adapter.createPairingRequest({
+      channel: "telegram",
+      peerId: "peer-42",
+      code: "XYZ123",
+      expiresAt: Date.now() + 60_000,
+    });
+    expect(pairing.status).toBe("pending");
+    expect(await adapter.isPeerAllowed("telegram", "peer-42")).toBe(false);
+    const approved = await adapter.approvePairingCode("XYZ123");
+    expect(approved?.status).toBe("approved");
+    expect(await adapter.isPeerAllowed("telegram", "peer-42")).toBe(true);
+    expect(await adapter.listPairings("approved")).toHaveLength(1);
+    expect(await adapter.rejectPairing("telegram", "peer-42")).toBe(true);
+    expect(await adapter.isPeerAllowed("telegram", "peer-42")).toBe(false);
+
+    // 7h. Checkpoint redo stack
+    await adapter.pushCheckpointRedo("sess-1", {
+      headEntryId: "e-1",
+      workspaceCommitHash: "h-1",
+      checkpointId: "cp-1",
+    });
+    await adapter.pushCheckpointRedo("sess-1", {
+      headEntryId: "e-2",
+      workspaceCommitHash: "h-2",
+      checkpointId: "cp-2",
+    });
+    expect(await adapter.getCheckpointRedoDepth("sess-1")).toBe(2);
+    expect((await adapter.popCheckpointRedo("sess-1"))?.checkpointId).toBe("cp-2");
+    expect(await adapter.getCheckpointRedoDepth("sess-1")).toBe(1);
+    await adapter.clearCheckpointRedo("sess-1");
+    expect(await adapter.getCheckpointRedoDepth("sess-1")).toBe(0);
+
+    // 7i. Session worktrees
+    await adapter.upsertSessionWorktree({
+      sessionId: "sess-1",
+      worktreePath: "/tmp/wt-parity",
+      branchName: "harness/parity",
+      repoRoot: "/tmp/repo",
+    });
+    expect((await adapter.getSessionWorktree("sess-1"))?.branchName).toBe("harness/parity");
+    expect(await adapter.listSessionWorktrees("active")).toHaveLength(1);
+    expect(await adapter.deleteSessionWorktree("sess-1")).toBe(true);
+
+    // 7j. Cron jobs & Distributed / Cron Locks
+    const cronJob = await adapter.upsertCronJob({
+      id: "cron-parity",
+      name: "nightly",
+      schedule: "0 2 * * *",
+      prompt: "Run",
+      metadata: { noAgent: true },
+    });
+    expect(cronJob.metadata).toEqual({ noAgent: true });
+    expect(await adapter.listCronJobs(true)).toHaveLength(1);
+    expect(await adapter.deleteCronJob("cron-parity")).toBe(true);
+
+    expect(await adapter.tryAcquireCronLock("job-1", "worker-a", 10_000, 1000)).toBe(true);
+    expect(await adapter.tryAcquireCronLock("job-1", "worker-b", 10_000, 2000)).toBe(false);
+    expect(await adapter.tryAcquireCronLock("job-1", "worker-b", 10_000, 12_000)).toBe(true);
+    expect(await adapter.acquireDistributedLock("dream", "node-1", 5_000, 1000)).toBe(true);
+    expect(await adapter.acquireDistributedLock("dream", "node-2", 5_000, 2000)).toBe(false);
+    expect(await adapter.releaseDistributedLock("dream", "node-2")).toBe(false);
+    expect(await adapter.releaseDistributedLock("dream", "node-1")).toBe(true);
+    expect(await adapter.acquireDistributedLock("dream", "node-2", 5_000, 2000)).toBe(true);
+
     // 8. Delete space & session
     expect(await adapter.deleteSpace("space-1")).toBe(true);
     expect(await adapter.getSpace("space-1")).toBeNull();
     expect(await adapter.listSpaceMembers("space-1")).toEqual([]);
     expect(await adapter.deleteSession("sess-1")).toBe(true);
     expect(await adapter.getSession("sess-1")).toBeNull();
+    expect(await adapter.sessionSearch("timeline", { sessionId: "sess-1" })).toHaveLength(0);
+    expect(await adapter.listCheckpoints("sess-1")).toEqual([]);
   } finally {
     cleanup();
   }
@@ -514,5 +649,174 @@ describe("CloudStorageAdapter (Firestore + GCS) & LocalSqliteStorageAdapter", ()
     expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
       EtagConflictError,
     );
+  });
+
+  test("CloudStorageAdapter keys appendEventLog by sessionId__eventId and enforces unique (sessionId, seq) in v2", async () => {
+    const firestore = new InMemoryFirestoreFake();
+    const gcs = new InMemoryGcsFake();
+    const adapter = new CloudStorageAdapter({ firestore, gcs });
+
+    await adapter.appendEventLog("sess/alpha", 1, { type: "turn.started", who: "alpha" }, 100);
+    await adapter.appendEventLog("sess/beta", 1, { type: "turn.started", who: "beta" }, 101);
+
+    const col = firestore.collections.get("event_replay_log");
+    expect(col?.has("sess%2Falpha__0000000000000001")).toBe(true);
+    expect(col?.has("sess%2Fbeta__0000000000000001")).toBe(true);
+
+    const alphaEvents = await adapter.listEventsSince("sess/alpha", 0, 10);
+    const betaEvents = await adapter.listEventsSince("sess/beta", 0, 10);
+    expect(alphaEvents).toHaveLength(1);
+    expect(alphaEvents[0]?.event.who).toBe("alpha");
+    expect(betaEvents).toHaveLength(1);
+    expect(betaEvents[0]?.event.who).toBe("beta");
+
+    await adapter.appendEventLogV2("sess/alpha", 1, { type: "item.started" }, 200);
+    await expect(
+      adapter.appendEventLogV2("sess/alpha", 1, { type: "duplicate" }, 201),
+    ).rejects.toThrow(/UNIQUE/i);
+  });
+
+  test("CloudStorageAdapter deletes overwritten/deleted GCS artifact & transcript blobs and caps/paginates querySharedArtifacts hydration", async () => {
+    const firestore = new InMemoryFirestoreFake();
+    const gcs = new InMemoryGcsFake();
+    const adapter = new CloudStorageAdapter({
+      firestore,
+      gcs,
+      inlineArtifactThresholdBytes: 32,
+      maxQueryArtifactLimit: 5,
+      maxQueryArtifactScan: 10,
+      queryHydrationConcurrency: 2,
+    });
+
+    // 1. Overwriting a GCS-offloaded artifact deletes previous GCS blob cleanly
+    const v1 = await adapter.upsertSharedArtifact({
+      spaceId: "sp-clean",
+      path: "doc.md",
+      content: "V1-".repeat(20),
+      aclTag: "space:member",
+      expectedEtag: null,
+      updatedByActorId: "a1",
+      onBehalfOfUserId: "u1",
+      now: 100,
+    });
+    const keysAfterV1 = Array.from(gcs.objects.keys());
+    expect(keysAfterV1).toHaveLength(1);
+    const keyV1 = keysAfterV1[0]!;
+
+    // Failed ETag overwrite must NOT delete keyV1 and must clean up failed upload
+    await expect(
+      adapter.upsertSharedArtifact({
+        spaceId: "sp-clean",
+        path: "doc.md",
+        content: "FAIL-".repeat(20),
+        aclTag: "space:member",
+        expectedEtag: "wrong-etag",
+        updatedByActorId: "a2",
+        onBehalfOfUserId: "u1",
+      }),
+    ).rejects.toBeInstanceOf(EtagConflictError);
+    expect(Array.from(gcs.objects.keys())).toEqual([keyV1]);
+
+    // Valid overwrite replaces keyV1 with keyV2
+    const v2 = await adapter.upsertSharedArtifact({
+      spaceId: "sp-clean",
+      path: "doc.md",
+      content: "V2-".repeat(20),
+      aclTag: "space:member",
+      expectedEtag: v1.etag,
+      updatedByActorId: "a1",
+      onBehalfOfUserId: "u1",
+      now: 200,
+    });
+    const keysAfterV2 = Array.from(gcs.objects.keys());
+    expect(keysAfterV2).toHaveLength(1);
+    const keyV2 = keysAfterV2[0]!;
+    expect(keyV2).not.toBe(keyV1);
+    expect(gcs.objects.has(keyV1)).toBe(false);
+
+    // Overwriting with small inline content deletes keyV2
+    await adapter.upsertSharedArtifact({
+      spaceId: "sp-clean",
+      path: "doc.md",
+      content: "tiny",
+      aclTag: "space:member",
+      expectedEtag: v2.etag,
+      updatedByActorId: "a1",
+      onBehalfOfUserId: "u1",
+      now: 300,
+    });
+    expect(gcs.objects.size).toBe(0);
+
+    // 2. deleteSharedArtifact & deleteSpace clean up GCS blobs
+    await adapter.upsertSharedArtifact({
+      spaceId: "sp-clean",
+      path: "to-delete.md",
+      content: "DEL-".repeat(20),
+      aclTag: "space:member",
+      updatedByActorId: "a1",
+      onBehalfOfUserId: "u1",
+    });
+    expect(gcs.objects.size).toBe(1);
+    expect(await adapter.deleteSharedArtifact("sp-clean", "to-delete.md")).toBe(true);
+    expect(await adapter.deleteSharedArtifact("sp-clean", "to-delete.md")).toBe(false);
+    expect(gcs.objects.size).toBe(0);
+
+    await adapter.createSpace({
+      spaceId: "sp-del",
+      name: "Delete Space",
+      ownerId: "u1",
+    });
+    await adapter.upsertSharedArtifact({
+      spaceId: "sp-del",
+      path: "orphan.md",
+      content: "ORPHAN-".repeat(20),
+      aclTag: "space:member",
+      updatedByActorId: "a1",
+      onBehalfOfUserId: "u1",
+    });
+    expect(gcs.objects.size).toBe(1);
+    expect(await adapter.deleteSpace("sp-del")).toBe(true);
+    expect(gcs.objects.size).toBe(0);
+
+    // 3. deleteSession deletes uploaded GCS transcript
+    await adapter.createSession({ id: "sess-gcs-del", title: "Del" });
+    const txKey = await adapter.uploadTranscript("sess-gcs-del", "line1\n");
+    expect(gcs.objects.has(txKey)).toBe(true);
+    expect(await adapter.deleteSession("sess-gcs-del")).toBe(true);
+    expect(gcs.objects.has(txKey)).toBe(false);
+
+    // 4. querySharedArtifacts caps limit and stops hydrating once limit matches are found
+    for (let i = 0; i < 8; i += 1) {
+      await adapter.upsertSharedArtifact({
+        spaceId: "sp-query",
+        path: `notes/n-${i}.md`,
+        content: `needle-payload-${i}-` + "Z".repeat(64),
+        aclTag: "space:viewer",
+        updatedByActorId: "a1",
+        onBehalfOfUserId: "u1",
+        now: 1_000 + i,
+      });
+    }
+
+    gcs.downloadCalls.length = 0;
+    const cappedNoQuery = await adapter.querySharedArtifacts({
+      spaceId: "sp-query",
+      allowedAclTags: ["space:viewer"],
+      limit: 50,
+    });
+    // Capped by maxQueryArtifactLimit (5)
+    expect(cappedNoQuery).toHaveLength(5);
+    expect(gcs.downloadCalls).toHaveLength(5);
+
+    gcs.downloadCalls.length = 0;
+    const earlyStopQuery = await adapter.querySharedArtifacts({
+      spaceId: "sp-query",
+      allowedAclTags: ["space:viewer"],
+      query: "needle-payload",
+      limit: 2,
+    });
+    expect(earlyStopQuery).toHaveLength(2);
+    // Bounded batch size (2) stops immediately after 1 batch of 2 instead of downloading all 8!
+    expect(gcs.downloadCalls).toHaveLength(2);
   });
 });

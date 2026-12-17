@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { realpathSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,7 +30,11 @@ function makeContext(
     workspaceDir,
     abortSignal: new AbortController().signal,
     permissionCeiling: "allow",
-    emit: (event) => eventBus.emit(event),
+    emit: (event) => {
+      if (event.type !== "output") {
+        eventBus.emit(event);
+      }
+    },
     ...overrides,
   };
 }
@@ -264,7 +269,7 @@ describe("diff-utils", () => {
       if (ev1.type !== "diff.proposed") throw new Error("unexpected type");
       expect(ev1.sessionId).toBe("sess-diff");
       expect(ev1.turnId).toBe("turn-diff");
-      expect(ev1.path).toBe(join(workspaceDir, "notes.txt"));
+      expect(ev1.path).toBe(join(realpathSync(workspaceDir), "notes.txt"));
       expect(ev1.before).toBe("");
       expect(ev1.after).toBe("first line\nsecond line\n");
       expect(ev1.unifiedDiff).toBe(createRes.unifiedDiff);
@@ -352,7 +357,7 @@ describe("diff-utils", () => {
       if (ev.type !== "diff.proposed") throw new Error("unexpected type");
       expect(ev.sessionId).toBe("sess-diff");
       expect(ev.turnId).toBe("turn-diff");
-      expect(ev.path).toBe(filePath);
+      expect(ev.path).toBe(realpathSync(filePath));
       expect(ev.before).toBe(before);
       expect(ev.after).toBe(after);
       expect(ev.unifiedDiff).toBe(editRes.unifiedDiff);

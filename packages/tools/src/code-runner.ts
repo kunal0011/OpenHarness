@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ToolContext } from "@harness/core";
+import type { PermissionDecision, ToolContext } from "@harness/core";
+import { killProcessTree } from "./process/process-manager";
 import { readBoundedStream } from "./stream-utils";
 import {
   safeParseToolInput,
@@ -12,7 +14,40 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 262_144;
-const MAX_UNIX_SOCKET_PATH_BYTES = 95;
+
+const DECISION_RANK: Record<PermissionDecision, number> = {
+  deny: 0,
+  ask: 1,
+  allow: 2,
+};
+
+function clampPermission(
+  decision: PermissionDecision,
+  ceiling: PermissionDecision,
+): PermissionDecision {
+  return DECISION_RANK[decision] <= DECISION_RANK[ceiling] ? decision : ceiling;
+}
+
+function isPermissionDecision(value: unknown): value is PermissionDecision {
+  return value === "allow" || value === "ask" || value === "deny";
+}
+
+function isValidBearerAuth(
+  headerVal: string | null,
+  expectedToken: string,
+): boolean {
+  if (!headerVal || !headerVal.startsWith("Bearer ")) {
+    return false;
+  }
+  const presented = headerVal.slice("Bearer ".length).trim();
+  if (presented.length !== expectedToken.length) {
+    return false;
+  }
+  return timingSafeEqual(
+    Buffer.from(presented, "utf8"),
+    Buffer.from(expectedToken, "utf8"),
+  );
+}
 
 /** Optional sandboxed child process runner for {@link runCodeInChildProcess}. */
 export type CodeSandboxRunner = (
@@ -20,8 +55,10 @@ export type CodeSandboxRunner = (
   opts: {
     cwd: string;
     env?: Record<string, string>;
+    allowEnvKeys?: string[];
     timeoutMs?: number;
     abortSignal?: AbortSignal;
+    allowLoopbackPorts?: number[];
   },
 ) => Promise<{
   exitCode: number;
@@ -49,9 +86,83 @@ export interface CodeRunnerOptions {
   maxOutputBytes?: number;
   /** Optional sandbox runner to execute the child Bun process inside a SandboxBackend. */
   sandboxRunner?: CodeSandboxRunner;
+  /** When `true`, fail closed if `sandboxRunner` is not configured. */
+  sandboxRequired?: boolean;
+  evaluatePermission?: (
+    tool: AnyTool,
+    args: Record<string, unknown>,
+    ceiling: PermissionDecision,
+  ) =>
+    | Promise<{ decision: PermissionDecision; reason?: string; source?: string }>
+    | { decision: PermissionDecision; reason?: string; source?: string };
+  runPermissionAskHook?: (ctx: {
+    sessionId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    currentDecision: PermissionDecision;
+  }) =>
+    | Promise<{ decision?: PermissionDecision; reason?: string } | void>
+    | { decision?: PermissionDecision; reason?: string }
+    | void;
+  reviewSafety?: (
+    tool: AnyTool,
+    args: Record<string, unknown>,
+  ) =>
+    | Promise<{
+        safe: boolean;
+        decision: "allow" | "deny";
+        reason: string;
+        source?: string;
+      }>
+    | {
+        safe: boolean;
+        decision: "allow" | "deny";
+        reason: string;
+        source?: string;
+      };
+  requestInteractiveApproval?: (req: {
+    sessionId: string;
+    turnId: string;
+    toolCallId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    reason?: string;
+    abortSignal: AbortSignal;
+  }) =>
+    | Promise<{ decision: PermissionDecision; reason?: string }>
+    | { decision: PermissionDecision; reason?: string };
+  runPreToolCallHook?: (ctx: {
+    sessionId: string;
+    toolCallId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) =>
+    | Promise<{
+        block?: boolean;
+        reason?: string;
+        args?: Record<string, unknown>;
+      } | void>
+    | {
+        block?: boolean;
+        reason?: string;
+        args?: Record<string, unknown>;
+      }
+    | void;
+  runPostToolCallHook?: (ctx: {
+    sessionId: string;
+    toolCallId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    output?: unknown;
+    error?: string;
+  }) =>
+    | Promise<{ output?: unknown; error?: string } | void>
+    | { output?: unknown; error?: string }
+    | void;
+  redactOutput?: <T>(value: T) => T;
 }
 
-/** Summary of a single tool invocation made over the UDS RPC bridge. */
+/** Summary of a single tool invocation made over the HTTP RPC bridge. */
 export interface CodeRunToolCallRecord {
   toolName: string;
   ok: boolean;
@@ -83,12 +194,6 @@ interface RpcReturnMessage {
   ok: boolean;
   value?: unknown;
   error?: string;
-}
-
-type IncomingUdsMessage = RpcToolRequest | RpcReturnMessage;
-
-function isReturnMessage(msg: IncomingUdsMessage): msg is RpcReturnMessage {
-  return (msg as RpcReturnMessage).type === "__return__";
 }
 
 function splitLeadingImports(code: string): { imports: string; body: string } {
@@ -144,86 +249,41 @@ function splitLeadingImports(code: string): { imports: string; body: string } {
   };
 }
 
-function buildRpcBridgeSource(): string {
-  return `import { createConnection } from "node:net";
-
-const socketPath = process.env.HARNESS_RPC_SOCKET;
-if (!socketPath) {
-  throw new Error("Missing HARNESS_RPC_SOCKET");
+function buildRpcBridgeSource(embeddedToken: string): string {
+  return `const rpcUrl = process.env.HARNESS_RPC_URL;
+if (!rpcUrl) {
+  throw new Error("Missing HARNESS_RPC_URL");
 }
+const rpcToken = process.env.HARNESS_RPC_TOKEN || ${JSON.stringify(embeddedToken)};
 
-type PendingEntry = {
-  resolve: (value: unknown) => void;
-  reject: (reason: Error) => void;
-};
-
-const pending = new Map<string | number, PendingEntry>();
 let nextId = 1;
-let buffer = "";
-let closed = false;
-let shuttingDown = false;
-
-const socket = createConnection(socketPath);
-const ready = new Promise<void>((resolve, reject) => {
-  socket.once("connect", () => resolve());
-  socket.once("error", (err) => reject(err));
-});
-
-socket.setEncoding("utf8");
-socket.on("data", (chunk: string) => {
-  buffer += chunk;
-  let newlineIdx = buffer.indexOf("\\n");
-  while (newlineIdx !== -1) {
-    const line = buffer.slice(0, newlineIdx).trim();
-    buffer = buffer.slice(newlineIdx + 1);
-    if (line.length > 0) {
-      const msg = JSON.parse(line) as {
-        id: string | number;
-        ok: boolean;
-        result?: unknown;
-        error?: string;
-      };
-      const entry = pending.get(msg.id);
-      if (entry) {
-        pending.delete(msg.id);
-        if (msg.ok) {
-          entry.resolve(msg.result);
-        } else {
-          entry.reject(new Error(msg.error ?? "RPC tool call failed"));
-        }
-      }
-    }
-    newlineIdx = buffer.indexOf("\\n");
-  }
-});
-
-socket.on("close", () => {
-  closed = true;
-  if (!shuttingDown) {
-    for (const [, entry] of pending) {
-      entry.reject(new Error("RPC socket closed"));
-    }
-  }
-  pending.clear();
-});
 
 export async function callTool<T = unknown>(
   tool: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
-  await ready;
-  if (closed) {
-    throw new Error("RPC socket is closed");
-  }
   const id = nextId++;
-  return await new Promise<T>((resolve, reject) => {
-    pending.set(id, {
-      resolve: (val) => resolve(val as T),
-      reject,
-    });
-    const payload = JSON.stringify({ id, tool, args }) + "\\n";
-    socket.write(payload);
+  const res = await fetch(\`\${rpcUrl}/rpc\`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: \`Bearer \${rpcToken}\`,
+    },
+    body: JSON.stringify({ id, tool, args }),
   });
+  if (!res.ok) {
+    throw new Error(\`RPC HTTP error \${res.status}\`);
+  }
+  const msg = (await res.json()) as {
+    id: string | number;
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  };
+  if (msg.ok) {
+    return msg.result as T;
+  }
+  throw new Error(msg.error ?? "RPC tool call failed");
 }
 
 export const tools: Record<
@@ -246,10 +306,6 @@ export async function __sendReturn(
   value?: unknown,
   error?: string,
 ): Promise<void> {
-  await ready;
-  if (closed) {
-    return;
-  }
   let safeValue: unknown = value;
   if (value !== undefined) {
     try {
@@ -258,24 +314,18 @@ export async function __sendReturn(
       safeValue = String(value);
     }
   }
-  const line =
-    JSON.stringify({ type: "__return__", ok, value: safeValue, error }) + "\\n";
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      shuttingDown = true;
-      clearTimeout(timer);
-      pending.delete("__return__");
-      socket.end(() => resolve());
-    };
-    const timer = setTimeout(finish, 1_000);
-    pending.set("__return__", { resolve: finish, reject: finish });
-    socket.write(line);
-  });
+  try {
+    await fetch(\`\${rpcUrl}/return\`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: \`Bearer \${rpcToken}\`,
+      },
+      body: JSON.stringify({ type: "__return__", ok, value: safeValue, error }),
+    });
+  } catch {
+    // Parent RPC server may already be shutting down on timeout/abort
+  }
 }
 `;
 }
@@ -295,11 +345,12 @@ ${body}
 try {
   const __result = await __harnessUserMain();
   await __sendReturn(true, __result);
+  process.exit(0);
 } catch (err) {
   const message =
     err instanceof Error ? (err.stack ?? err.message) : String(err);
   await __sendReturn(false, undefined, message);
-  process.exitCode = 1;
+  process.exit(1);
 }
 `;
 }
@@ -316,8 +367,8 @@ function formatError(err: unknown): string {
 
 /**
  * Execute a TypeScript/JavaScript snippet inside a child Bun process that communicates
- * with the parent harness over a Unix domain socket (NDJSON RPC) to invoke allowed tools
- * in `options.registry` within a single turn.
+ * with the parent harness over a per-run bearer-authenticated localhost HTTP-RPC bridge
+ * to invoke allowed tools in `options.registry` within a single turn.
  */
 export async function runCodeInChildProcess(
   code: string,
@@ -334,6 +385,12 @@ export async function runCodeInChildProcess(
     Math.floor(options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES),
   );
 
+  if (options.sandboxRequired && !options.sandboxRunner) {
+    throw new Error(
+      "execute_code requires an active sandboxRunner when sandboxing is required (fail-closed)",
+    );
+  }
+
   if (context.abortSignal.aborted) {
     return {
       ok: false,
@@ -348,63 +405,59 @@ export async function runCodeInChildProcess(
     };
   }
 
+  const rpcToken = randomBytes(32).toString("hex");
   const tempDir = await mkdtemp(join(tmpdir(), "hcr-"));
-  const candidateSocket = join(tempDir, "rpc.sock");
-  const fallbackSocket = join(
-    "/tmp",
-    `hcr-${randomUUID().slice(0, 12)}.sock`,
-  );
-  const socketPath =
-    Buffer.byteLength(candidateSocket, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES
-      ? candidateSocket
-      : fallbackSocket;
-
   const bridgePath = join(tempDir, "rpc-bridge.ts");
   const entryPath = join(tempDir, "entry.ts");
 
   await Promise.all([
-    writeFile(bridgePath, buildRpcBridgeSource(), "utf8"),
-    writeFile(entryPath, buildEntryScriptSource(code), "utf8"),
+    writeFile(bridgePath, buildRpcBridgeSource(rpcToken), {
+      encoding: "utf8",
+      mode: 0o600,
+    }),
+    writeFile(entryPath, buildEntryScriptSource(code), {
+      encoding: "utf8",
+      mode: 0o600,
+    }),
   ]);
 
   const allowedSet = options.allowedTools
     ? new Set(options.allowedTools)
     : undefined;
   const toolCalls: CodeRunToolCallRecord[] = [];
-  const socketBuffers = new WeakMap<object, string>();
-  const activeSockets = new Set<{ write(data: string): number }>();
-  const inFlightRpcCalls = new Set<Promise<void>>();
+  const inFlightRpcCalls = new Set<Promise<unknown>>();
 
   let scriptReturn: RpcReturnMessage | undefined;
   let timedOut = false;
   let aborted = false;
-  let proc: ReturnType<typeof Bun.spawn> | undefined;
+  let childProc: ChildProcess | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const executionAbort = new AbortController();
   const onParentAbort = () => {
     aborted = true;
     executionAbort.abort(context.abortSignal.reason);
-    proc?.kill("SIGKILL");
+    if (childProc?.pid) {
+      void killProcessTree(childProc.pid, childProc.pid, 500);
+    }
   };
   context.abortSignal.addEventListener("abort", onParentAbort, { once: true });
 
-  const handleRpcCall = async (
-    socket: { write(data: string): number },
-    req: RpcToolRequest,
-  ) => {
-    const callStartedAt = Date.now();
-    const sendResponse = (payload: Record<string, unknown>) => {
-      if (!activeSockets.has(socket)) {
-        return;
-      }
-      try {
-        socket.write(`${JSON.stringify(payload)}\n`);
-      } catch {
-        // Socket already closed
-      }
-    };
+  const redact = <T>(val: T): T => {
+    if (!options.redactOutput || val === undefined) {
+      return val;
+    }
+    try {
+      return options.redactOutput(val);
+    } catch {
+      return val;
+    }
+  };
 
+  const handleRpcCall = async (
+    req: RpcToolRequest,
+  ): Promise<{ id: string | number; ok: boolean; result?: unknown; error?: string }> => {
+    const callStartedAt = Date.now();
     try {
       if (executionAbort.signal.aborted) {
         throw new Error("Execution aborted");
@@ -442,15 +495,6 @@ export async function runCodeInChildProcess(
       if (tool.permission === "deny") {
         throw new Error(`Tool "${toolName}" is forbidden by policy`);
       }
-      if (
-        tool.permission !== "allow" &&
-        context.permissionCeiling !== "allow" &&
-        !options.canInvokeTool
-      ) {
-        throw new Error(
-          `Tool "${toolName}" requires permission "${tool.permission}" under ceiling "${context.permissionCeiling}" without an approval handler`,
-        );
-      }
 
       const parsed = safeParseToolInput(tool.inputSchema, req.args ?? {});
       if (!parsed.success) {
@@ -459,16 +503,144 @@ export async function runCodeInChildProcess(
         );
       }
 
+      let typedArgs: unknown = parsed.data;
+      let effectiveArgs =
+        typeof parsed.data === "object" &&
+        parsed.data !== null &&
+        !Array.isArray(parsed.data)
+          ? (parsed.data as Record<string, unknown>)
+          : {};
+
       const childContext: ToolContext = {
         ...context,
         toolCallId: `${context.toolCallId}:rpc:${req.id}`,
         abortSignal: executionAbort.signal,
       };
 
+      const hasPolicyPipeline = Boolean(
+        options.evaluatePermission ||
+          options.runPermissionAskHook ||
+          options.reviewSafety ||
+          options.requestInteractiveApproval ||
+          options.runPreToolCallHook,
+      );
+
+      if (hasPolicyPipeline) {
+        let decision: PermissionDecision;
+        let reason: string | undefined;
+        if (options.evaluatePermission) {
+          const evalRes = await options.evaluatePermission(
+            tool,
+            effectiveArgs,
+            context.permissionCeiling,
+          );
+          if (!evalRes || !isPermissionDecision(evalRes.decision)) {
+            throw new Error(`Permission denied for "${toolName}"`);
+          }
+          decision = evalRes.decision;
+          reason = evalRes.reason;
+        } else {
+          decision = clampPermission(tool.permission, context.permissionCeiling);
+        }
+
+        if (decision === "deny") {
+          throw new Error(reason ?? `Tool "${toolName}" is forbidden by policy`);
+        }
+
+        if (options.runPermissionAskHook) {
+          const hookRes = await options.runPermissionAskHook({
+            sessionId: context.sessionId,
+            toolName,
+            args: effectiveArgs,
+            currentDecision: decision,
+          });
+          if (hookRes?.reason !== undefined) {
+            reason = hookRes.reason;
+          }
+          if (hookRes?.decision !== undefined) {
+            if (!isPermissionDecision(hookRes.decision)) {
+              throw new Error(`Invalid permission.ask hook decision for "${toolName}"`);
+            }
+            decision = clampPermission(hookRes.decision, context.permissionCeiling);
+          }
+        }
+
+        if (decision === "deny") {
+          throw new Error(reason ?? `Tool "${toolName}" denied by permission hook`);
+        }
+
+        if (decision === "ask" && options.reviewSafety) {
+          const safety = await options.reviewSafety(tool, effectiveArgs);
+          if (!safety || !safety.safe || safety.decision === "deny") {
+            throw new Error(
+              safety?.reason ?? `Safety review blocked tool "${toolName}"`,
+            );
+          }
+        }
+
+        if (decision === "ask") {
+          if (!options.requestInteractiveApproval) {
+            throw new Error(
+              `Tool "${toolName}" requires permission "${decision}" without an approval handler (fail-closed)`,
+            );
+          }
+          const approval = await options.requestInteractiveApproval({
+            sessionId: context.sessionId,
+            turnId: context.turnId,
+            toolCallId: childContext.toolCallId,
+            toolName,
+            args: effectiveArgs,
+            reason,
+            abortSignal: executionAbort.signal,
+          });
+          if (approval?.decision !== "allow") {
+            throw new Error(
+              approval?.reason ?? reason ?? `Permission denied for "${toolName}"`,
+            );
+          }
+        }
+
+        if (options.runPreToolCallHook) {
+          const preRes = await options.runPreToolCallHook({
+            sessionId: context.sessionId,
+            toolCallId: childContext.toolCallId,
+            toolName,
+            args: effectiveArgs,
+          });
+          if (preRes?.block) {
+            throw new Error(
+              preRes.reason ?? `Tool "${toolName}" blocked by pre_tool_call hook`,
+            );
+          }
+          if (preRes?.args !== undefined) {
+            const revalidated = safeParseToolInput(tool.inputSchema, preRes.args);
+            if (!revalidated.success) {
+              throw new Error(
+                `Invalid arguments from pre_tool_call hook for "${toolName}": ${revalidated.error.message}`,
+              );
+            }
+            typedArgs = revalidated.data;
+            effectiveArgs =
+              typeof revalidated.data === "object" &&
+              revalidated.data !== null &&
+              !Array.isArray(revalidated.data)
+                ? (revalidated.data as Record<string, unknown>)
+                : {};
+          }
+        }
+      } else if (
+        tool.permission !== "allow" &&
+        !options.canInvokeTool
+      ) {
+        throw new Error(
+          `Tool "${toolName}" requires permission "${tool.permission}" under ceiling "${context.permissionCeiling}" without an approval handler (fail-closed)`,
+        );
+      }
+
       if (options.canInvokeTool) {
         const permitted = await options.canInvokeTool(
           tool,
-          parsed.data,
+          typedArgs,
           childContext,
         );
         if (!permitted) {
@@ -476,13 +648,30 @@ export async function runCodeInChildProcess(
         }
       }
 
-      const output = await tool.execute(parsed.data, childContext);
+      let output = await tool.execute(typedArgs, childContext);
+      if (options.runPostToolCallHook) {
+        const postRes = await options.runPostToolCallHook({
+          sessionId: context.sessionId,
+          toolCallId: childContext.toolCallId,
+          toolName,
+          args: effectiveArgs,
+          output,
+        });
+        if (postRes?.error !== undefined) {
+          throw new Error(redact(postRes.error));
+        }
+        if (postRes?.output !== undefined) {
+          output = postRes.output;
+        }
+      }
+
+      const safeOutput = redact(output);
       toolCalls.push({
         toolName,
         ok: true,
         durationMs: Date.now() - callStartedAt,
       });
-      sendResponse({ id: req.id, ok: true, result: output });
+      return { id: req.id, ok: true, result: safeOutput };
     } catch (err) {
       if (typeof req.tool === "string" && req.tool.length > 0) {
         toolCalls.push({
@@ -491,58 +680,52 @@ export async function runCodeInChildProcess(
           durationMs: Date.now() - callStartedAt,
         });
       }
-      sendResponse({ id: req.id, ok: false, error: formatError(err) });
+      return { id: req.id, ok: false, error: redact(formatError(err)) };
     }
   };
 
-  const server = Bun.listen({
-    unix: socketPath,
-    socket: {
-      open(socket) {
-        activeSockets.add(socket);
-        socketBuffers.set(socket, "");
-      },
-      data(socket, data) {
-        const chunk = new TextDecoder().decode(data);
-        let buf = (socketBuffers.get(socket) ?? "") + chunk;
-        let newlineIdx = buf.indexOf("\n");
-        while (newlineIdx !== -1) {
-          const line = buf.slice(0, newlineIdx).trim();
-          buf = buf.slice(newlineIdx + 1);
-          if (line.length > 0) {
-            try {
-              const msg = JSON.parse(line) as IncomingUdsMessage;
-              if (isReturnMessage(msg)) {
-                scriptReturn = msg;
-                try {
-                  socket.write(`${JSON.stringify({ id: "__return__", ok: true })}\n`);
-                } catch {
-                  // Socket already closed
-                }
-              } else {
-                const rpcPromise = handleRpcCall(socket, msg).finally(() => {
-                  inFlightRpcCalls.delete(rpcPromise);
-                });
-                inFlightRpcCalls.add(rpcPromise);
-              }
-            } catch {
-              // Ignore malformed line
-            }
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (!isValidBearerAuth(req.headers.get("authorization"), rpcToken)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      if (req.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      const url = new URL(req.url);
+      if (url.pathname === "/return") {
+        try {
+          const msg = (await req.json()) as RpcReturnMessage;
+          if (msg && msg.type === "__return__") {
+            scriptReturn = msg;
+            return Response.json({ id: "__return__", ok: true });
           }
-          newlineIdx = buf.indexOf("\n");
+        } catch {
+          return Response.json({ ok: false, error: "Invalid JSON" }, { status: 400 });
         }
-        socketBuffers.set(socket, buf);
-      },
-      close(socket) {
-        activeSockets.delete(socket);
-        socketBuffers.delete(socket);
-      },
-      error(socket) {
-        activeSockets.delete(socket);
-        socketBuffers.delete(socket);
-      },
+        return Response.json({ ok: false, error: "Invalid return payload" }, { status: 400 });
+      }
+      if (url.pathname === "/rpc") {
+        let parsedReq: RpcToolRequest;
+        try {
+          parsedReq = (await req.json()) as RpcToolRequest;
+        } catch {
+          return Response.json({ ok: false, error: "Invalid JSON" }, { status: 400 });
+        }
+        const rpcPromise = handleRpcCall(parsedReq).finally(() => {
+          inFlightRpcCalls.delete(rpcPromise);
+        });
+        inFlightRpcCalls.add(rpcPromise);
+        const payload = await rpcPromise;
+        return Response.json(payload);
+      }
+      return new Response("Not Found", { status: 404 });
     },
   });
+
+  const rpcUrl = `http://127.0.0.1:${server.port}`;
 
   try {
     const cmd = [process.execPath, "run", entryPath];
@@ -553,7 +736,8 @@ export async function runCodeInChildProcess(
       ...(process.env.BUN_INSTALL
         ? { BUN_INSTALL: process.env.BUN_INSTALL }
         : {}),
-      HARNESS_RPC_SOCKET: socketPath,
+      HARNESS_RPC_URL: rpcUrl,
+      HARNESS_RPC_TOKEN: rpcToken,
       HARNESS_WORKSPACE_DIR: context.workspaceDir,
       HARNESS_SESSION_ID: context.sessionId,
       HARNESS_TURN_ID: context.turnId,
@@ -577,8 +761,12 @@ export async function runCodeInChildProcess(
         const sandboxResult = await options.sandboxRunner(cmd, {
           cwd: context.workspaceDir,
           env: childEnv,
+          allowEnvKeys: ["HARNESS_RPC_TOKEN", "HARNESS_SESSION_ID"],
           timeoutMs,
           abortSignal: executionAbort.signal,
+          ...(typeof server.port === "number" && server.port > 0
+            ? { allowLoopbackPorts: [server.port] }
+            : {}),
         });
         stdout = sandboxResult.stdout;
         stderr = sandboxResult.stderr;
@@ -592,11 +780,38 @@ export async function runCodeInChildProcess(
         }
       }
     } else {
-      proc = Bun.spawn(cmd, {
+      childProc = spawn(cmd[0]!, cmd.slice(1), {
         cwd: context.workspaceDir,
-        stdout: "pipe",
-        stderr: "pipe",
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: true,
         env: childEnv,
+      });
+
+      const nodeStreamToWeb = (
+        readable: NodeJS.ReadableStream | null,
+      ): ReadableStream<Uint8Array> | null => {
+        if (!readable) return null;
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            readable.on("data", (chunk: Buffer | string) => {
+              controller.enqueue(
+                typeof chunk === "string"
+                  ? Buffer.from(chunk, "utf8")
+                  : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+              );
+            });
+            readable.on("end", () => controller.close());
+            readable.on("error", (err) => controller.error(err));
+          },
+        });
+      };
+
+      const exitPromise = new Promise<number>((resolveExit) => {
+        const childEmitter = childProc as unknown as NodeJS.EventEmitter;
+        childEmitter.once("close", (code: number | null) =>
+          resolveExit(code ?? -1),
+        );
+        childEmitter.once("error", () => resolveExit(-1));
       });
 
       timer = setTimeout(() => {
@@ -604,19 +819,15 @@ export async function runCodeInChildProcess(
         executionAbort.abort(
           new Error(`execute_code timed out after ${timeoutMs}ms`),
         );
-        proc?.kill("SIGKILL");
+        if (childProc?.pid) {
+          void killProcessTree(childProc.pid, childProc.pid, 500);
+        }
       }, timeoutMs);
 
       [stdout, stderr, exitCode] = await Promise.all([
-        readBoundedStream(
-          proc.stdout as ReadableStream<Uint8Array> | null,
-          maxOutputBytes,
-        ),
-        readBoundedStream(
-          proc.stderr as ReadableStream<Uint8Array> | null,
-          maxOutputBytes,
-        ),
-        proc.exited,
+        readBoundedStream(nodeStreamToWeb(childProc.stdout), maxOutputBytes),
+        readBoundedStream(nodeStreamToWeb(childProc.stderr), maxOutputBytes),
+        exitPromise,
       ]);
     }
 
@@ -640,10 +851,10 @@ export async function runCodeInChildProcess(
     return {
       ok,
       exitCode,
-      stdout,
-      stderr,
-      returnValue: scriptReturn?.ok ? scriptReturn.value : undefined,
-      error,
+      stdout: redact(stdout),
+      stderr: redact(stderr),
+      returnValue: scriptReturn?.ok ? redact(scriptReturn.value) : undefined,
+      error: error !== undefined ? redact(error) : undefined,
       timedOut,
       aborted,
       durationMs: runnerDurationMs ?? Date.now() - startedAt,
@@ -661,7 +872,6 @@ export async function runCodeInChildProcess(
     if (inFlightRpcCalls.size > 0) {
       await Promise.allSettled(inFlightRpcCalls);
     }
-    await rm(socketPath, { force: true }).catch(() => {});
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 }

@@ -1,8 +1,25 @@
 export {
+  PathGuard,
+  PathGuardError,
+  classifyPath,
+  evaluatePathAccess,
+  resolveSafeRealPath,
+  type PathAccessDecision,
+  type PathAccessOptions,
+  type PathAction,
+  type PathCheckResult,
+  type PathGuardOptions,
+  type PathZone,
+} from "./path-guard";
+
+export {
   ApprovalPolicyEngine,
   ApprovalPolicyError,
   PermissionEngine,
   clampPermission,
+  isInteractiveChannel,
+  matchesCommandPrefixRule,
+  parseSimpleShellCommand,
   type ApprovalDecisionSource,
   type ApprovalEvaluateInput,
   type ApprovalPolicyEngineOptions,
@@ -23,7 +40,9 @@ export {
   DenialCircuitBreaker,
   SafetyReviewer,
   TwoStageXmlSafetyClassifier,
+  stripAssistantProse,
   type CircuitBreakerStatus,
+  type ClassifierConversationMessage,
   type ClassifierModelCaller,
   type DenialCircuitBreakerOptions,
   type SafetyModelReviewer,
@@ -37,8 +56,15 @@ export {
 } from "./safety-reviewer";
 
 export {
+  DANGEROUS_INJECTION_ENV_PATTERN,
+  SECRET_ENV_KEY_PATTERN,
+  buildSanitizedUserPtyEnv,
+  isDangerousInjectionEnvKey,
+  isSecretEnvKey,
   sanitizeSandboxEnv,
+  readStreamHeadTail,
   defaultSandboxSpawn,
+  type SanitizeSandboxEnvOptions,
   type SandboxBackend,
   type SandboxBackendName,
   type SandboxExecOptions,
@@ -46,7 +72,11 @@ export {
   type SandboxSpawnFn,
 } from "./backends/types";
 
-export { SeatbeltBackend, type SeatbeltBackendOptions } from "./backends/seatbelt";
+export {
+  SeatbeltBackend,
+  type SeatbeltBackendOptions,
+  type SeatbeltExecOptions,
+} from "./backends/seatbelt";
 export { BwrapBackend, type BwrapBackendOptions } from "./backends/bwrap";
 export { DockerBackend, type DockerBackendOptions } from "./backends/docker";
 export {
@@ -74,6 +104,25 @@ export {
   type CloudRunJobExecutionRequest,
   type CloudRunJobProviderOptions,
 } from "./backends/cloud-run-job";
+export {
+  GcpCloudRunJobClient,
+  GcpComputeSpotClient,
+  createGcpAccessTokenProvider,
+  type GcpAccessTokenProvider,
+  type GcpAuthOptions,
+  type GcpCloudRunJobClientOptions,
+  type GcpComputeSpotClientOptions,
+} from "./backends/gcp-compute-client";
+export {
+  SpaceSandboxSession,
+  SpaceSandboxUnavailableError,
+  checkSpaceSandboxCapabilities,
+  type EnvdEndpointConfig,
+  type SpaceSandboxBackendKind,
+  type SpaceSandboxCapabilityStatus,
+  type SpaceSandboxSessionOptions,
+  type SpaceSandboxStatus,
+} from "./space-sandbox-session";
 
 export {
   EgressProxy,

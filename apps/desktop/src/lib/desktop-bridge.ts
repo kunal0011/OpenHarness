@@ -10,6 +10,7 @@ export interface DesktopDaemonConnection {
   daemonUrl: string;
   wsUrl?: string;
   daemonToken?: string;
+  uiCapToken?: string;
   workspaceDir?: string;
   managed: boolean;
   pid?: number | null;
@@ -77,6 +78,12 @@ export interface HarnessDesktopPreloadBridge {
     accelerator: string,
   ) => Promise<{ ok: boolean; accelerator: string; error?: string }>;
   setNativeTheme?: (source: "dark" | "light" | "system") => Promise<void>;
+  setCloseGuard?: (payload: {
+    confirmBeforeExit: boolean;
+    hasActiveTurn: boolean;
+  }) => Promise<void>;
+  updateOllamaHost?: (host: string) => Promise<{ ok: boolean; error?: string }>;
+  readKeybindings?: () => Promise<Record<string, unknown> | null>;
 
   showNotification?: (payload: {
     title: string;
@@ -137,6 +144,7 @@ export async function fetchDesktopDaemonConnection(
         daemonUrl: conn.daemonUrl.trim(),
         wsUrl: conn.wsUrl,
         daemonToken: conn.daemonToken,
+        uiCapToken: conn.uiCapToken,
         workspaceDir: conn.workspaceDir,
         managed: Boolean(conn.managed),
         pid: conn.pid,

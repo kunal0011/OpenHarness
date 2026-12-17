@@ -1,4 +1,9 @@
-import type { PermissionDecision, SessionId, ToolContext } from "@harness/core";
+import type {
+  PermissionDecision,
+  SessionId,
+  ToolContext,
+  ToolKind,
+} from "@harness/core";
 import { z } from "zod";
 
 /** Behavior when a mid-turn user interrupt signal fires while a tool is running. */
@@ -33,6 +38,11 @@ export interface ToolSpec<
    */
   interruptBehavior?: InterruptBehavior;
   /**
+   * Semantic category for Turn Items v2 rendering and grouping.
+   * Inferred automatically from tool name when omitted.
+   */
+  toolKind?: ToolKind;
+  /**
    * Whether the tool schema is deferred for on-demand activation via `ToolSearch`.
    * Defaults to `false`.
    */
@@ -55,6 +65,7 @@ export interface ToolDefinition<
   readonly isReadOnly: boolean;
   readonly permission: PermissionDecision;
   readonly interruptBehavior: InterruptBehavior;
+  readonly toolKind: ToolKind;
   readonly deferred: boolean;
   canRunConcurrently(input: z.infer<TSchema>): boolean;
   isReadOnlyInput(input: z.infer<TSchema>): boolean;
@@ -297,6 +308,40 @@ export function safeParseToolInput<TSchema extends z.ZodTypeAny>(
   return direct;
 }
 
+export function inferToolKind(name: string): ToolKind {
+  switch (name) {
+    case "read":
+    case "read_tool_result":
+    case "task_output":
+    case "task_list":
+      return "read";
+    case "glob":
+    case "grep":
+    case "ToolSearch":
+      return "search";
+    case "write":
+    case "hashline_edit":
+      return "edit";
+    case "bash":
+    case "execute_code":
+    case "task_input":
+    case "task_stop":
+      return "exec";
+    case "web_search":
+    case "web_fetch":
+      return "web";
+    case "spawn_subagent":
+      return "agent";
+    case "canvas_render":
+      return "canvas";
+    default:
+      if (name.startsWith("mcp_") || name.includes("__")) {
+        return "mcp";
+      }
+      return "other";
+  }
+}
+
 /**
  * Define a harness tool with fail-closed security defaults:
  * `isConcurrencySafe: false`, `isReadOnly: false`, `permission: "ask"`, `interruptBehavior: "cancel"`.
@@ -316,6 +361,7 @@ export function defineTool<
     typeof spec.isReadOnly === "boolean" ? spec.isReadOnly : false;
   const permission: PermissionDecision = spec.permission ?? "ask";
   const interruptBehavior: InterruptBehavior = spec.interruptBehavior ?? "cancel";
+  const toolKind: ToolKind = spec.toolKind ?? inferToolKind(name);
   const deferred = spec.deferred ?? false;
 
   return {
@@ -326,6 +372,7 @@ export function defineTool<
     isReadOnly: staticReadOnly,
     permission,
     interruptBehavior,
+    toolKind,
     deferred,
     canRunConcurrently(input: z.infer<TSchema>): boolean {
       return evaluateBooleanOrPredicate(spec.isConcurrencySafe, input);

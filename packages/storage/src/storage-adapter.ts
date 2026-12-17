@@ -1,33 +1,48 @@
 import type {
+  ChannelSource,
   CreateSpaceInput,
+  MaybePromise,
   SessionId,
   SpaceBlueprint,
   SpaceMember,
   SpaceRole,
+  TaskRecord,
   UpdateSpaceInput,
 } from "@harness/core";
 import {
   SqliteStore,
   type AppendAuditLogInput,
   type AuditLogRecord,
+  type AuthPairingRecord,
   type CheckpointRecord,
+  type CheckpointRedoRecord,
   type CreateCheckpointRecordInput,
+  type CreatePairingInput,
   type CreateSessionInput,
+  type CronJobRecord,
   type CustomRegistryRecord,
   type EventLogEntry,
+  type IndexMessageInput,
   type ListAuditLogsInput,
+  type PairingStatus,
+  type PermissionGrantFilter,
+  type PermissionGrantRecord,
   type QuerySharedArtifactsInput,
   type SessionRecord,
+  type SessionSearchOptions,
+  type SessionSearchResult,
+  type SessionWorktreeRecord,
   type SharedArtifactRecord,
+  type TaskFilter,
   type UpdateSessionInput,
+  type UpsertCronJobInput,
   type UpsertCustomRegistryInput,
+  type UpsertPermissionGrantInput,
+  type UpsertSessionWorktreeInput,
   type UpsertSharedArtifactInput,
 } from "./sqlite-store";
 
-export type { EventLogEntry };
-
-/** Synchronous or asynchronous return value for unified storage adapters. */
-export type MaybePromise<T> = T | Promise<T>;
+export type { EventLogEntry, MaybePromise };
 
 /**
  * Unified persistence abstraction supporting both local SQLite (`LocalSqliteStorageAdapter`)
@@ -96,7 +111,7 @@ export interface StorageAdapter {
   appendAuditLog(entry: AppendAuditLogInput): MaybePromise<AuditLogRecord>;
   listAuditLogs(input: ListAuditLogsInput): MaybePromise<AuditLogRecord[]>;
 
-  // Event Replay
+  // Event Replay (v1 + v2)
   appendEventLog(
     sessionId: SessionId,
     eventId: number,
@@ -108,6 +123,132 @@ export interface StorageAdapter {
     lastEventId: number,
     limit?: number,
   ): MaybePromise<EventLogEntry[]>;
+  appendEventLogV2(
+    sessionId: SessionId,
+    seq: number,
+    event: Record<string, unknown>,
+    timestamp?: number,
+  ): MaybePromise<EventLogEntry>;
+  listEventsSinceSeq(
+    sessionId: SessionId,
+    sinceSeq: number,
+    limit?: number,
+  ): MaybePromise<EventLogEntry[]>;
+  getMaxEventSeq(sessionId: SessionId): MaybePromise<number>;
+  getMinEventSeq(sessionId: SessionId): MaybePromise<number | null>;
+  pruneEventLog(options: {
+    sessionId?: SessionId;
+    maxPerSession?: number;
+    maxAgeMs?: number;
+    now?: number;
+  }): MaybePromise<number>;
+
+  // Tasks
+  upsertTask(task: TaskRecord): MaybePromise<TaskRecord>;
+  getTask(id: string): MaybePromise<TaskRecord | null>;
+  listTasks(filter?: TaskFilter): MaybePromise<TaskRecord[]>;
+  deleteTask(id: string): MaybePromise<boolean>;
+
+  // Message FTS & Session Search
+  indexMessage(input: IndexMessageInput): MaybePromise<void>;
+  removeSessionMessages(sessionId: SessionId): MaybePromise<number>;
+  rebuildSessionFts(
+    sessionId: SessionId,
+    entries: Array<{
+      entryId: string;
+      role: string;
+      content: string;
+      createdAt?: number;
+    }>,
+  ): MaybePromise<void>;
+  sessionSearch(
+    query: string,
+    options?: SessionSearchOptions,
+  ): MaybePromise<SessionSearchResult[]>;
+
+  // Permission Grants
+  upsertPermissionGrant(
+    input: UpsertPermissionGrantInput,
+  ): MaybePromise<PermissionGrantRecord>;
+  listPermissionGrants(
+    filter?: PermissionGrantFilter,
+  ): MaybePromise<PermissionGrantRecord[]>;
+  revokePermissionGrant(id: string): MaybePromise<boolean>;
+  clearSessionGrants(sessionId: string): MaybePromise<number>;
+
+  // Auth Pairing
+  createPairingRequest(
+    input: CreatePairingInput,
+  ): MaybePromise<AuthPairingRecord>;
+  approvePairingCode(
+    code: string,
+    now?: number,
+  ): MaybePromise<AuthPairingRecord | null>;
+  rejectPairing(
+    channel: ChannelSource,
+    peerId: string,
+  ): MaybePromise<boolean>;
+  getPairing(
+    channel: ChannelSource,
+    peerId: string,
+  ): MaybePromise<AuthPairingRecord | null>;
+  isPeerAllowed(
+    channel: ChannelSource,
+    peerId: string,
+  ): MaybePromise<boolean>;
+  listPairings(status?: PairingStatus): MaybePromise<AuthPairingRecord[]>;
+
+  // Checkpoint Redo Stack
+  pushCheckpointRedo(
+    sessionId: SessionId,
+    entry: {
+      headEntryId: string | null;
+      workspaceCommitHash: string | null;
+      checkpointId: string | null;
+    },
+    createdAt?: number,
+  ): MaybePromise<CheckpointRedoRecord>;
+  popCheckpointRedo(
+    sessionId: SessionId,
+  ): MaybePromise<CheckpointRedoRecord | null>;
+  getCheckpointRedoDepth(sessionId: SessionId): MaybePromise<number>;
+  clearCheckpointRedo(sessionId: SessionId): MaybePromise<void>;
+
+  // Session Worktrees
+  upsertSessionWorktree(
+    input: UpsertSessionWorktreeInput,
+  ): MaybePromise<SessionWorktreeRecord>;
+  getSessionWorktree(
+    sessionId: SessionId,
+  ): MaybePromise<SessionWorktreeRecord | null>;
+  listSessionWorktrees(
+    status?: "active" | "merged" | "removed",
+  ): MaybePromise<SessionWorktreeRecord[]>;
+  deleteSessionWorktree(sessionId: SessionId): MaybePromise<boolean>;
+
+  // Cron Jobs
+  upsertCronJob(input: UpsertCronJobInput): MaybePromise<CronJobRecord>;
+  getCronJob(id: string): MaybePromise<CronJobRecord | null>;
+  listCronJobs(enabledOnly?: boolean): MaybePromise<CronJobRecord[]>;
+  deleteCronJob(id: string): MaybePromise<boolean>;
+
+  // Distributed & Cron Locks
+  tryAcquireCronLock(
+    jobId: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: number,
+  ): MaybePromise<boolean>;
+  acquireDistributedLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: number,
+  ): MaybePromise<boolean>;
+  releaseDistributedLock(
+    lockKey: string,
+    ownerId: string,
+  ): MaybePromise<boolean>;
 }
 
 /**
@@ -272,6 +413,230 @@ export class LocalSqliteStorageAdapter implements StorageAdapter {
     limit?: number,
   ): Promise<EventLogEntry[]> {
     return this.store.listEventsSince(sessionId, lastEventId, limit);
+  }
+
+  async appendEventLogV2(
+    sessionId: SessionId,
+    seq: number,
+    event: Record<string, unknown>,
+    timestamp?: number,
+  ): Promise<EventLogEntry> {
+    return this.store.appendEventLogV2(sessionId, seq, event, timestamp);
+  }
+
+  async listEventsSinceSeq(
+    sessionId: SessionId,
+    sinceSeq: number,
+    limit?: number,
+  ): Promise<EventLogEntry[]> {
+    return this.store.listEventsSinceSeq(sessionId, sinceSeq, limit);
+  }
+
+  async getMaxEventSeq(sessionId: SessionId): Promise<number> {
+    return this.store.getMaxEventSeq(sessionId);
+  }
+
+  async getMinEventSeq(sessionId: SessionId): Promise<number | null> {
+    return this.store.getMinEventSeq(sessionId);
+  }
+
+  async pruneEventLog(options: {
+    sessionId?: SessionId;
+    maxPerSession?: number;
+    maxAgeMs?: number;
+    now?: number;
+  }): Promise<number> {
+    return this.store.pruneEventLog(options);
+  }
+
+  async upsertTask(task: TaskRecord): Promise<TaskRecord> {
+    return this.store.upsertTask(task);
+  }
+
+  async getTask(id: string): Promise<TaskRecord | null> {
+    return this.store.getTask(id);
+  }
+
+  async listTasks(filter?: TaskFilter): Promise<TaskRecord[]> {
+    return this.store.listTasks(filter);
+  }
+
+  async deleteTask(id: string): Promise<boolean> {
+    return this.store.deleteTask(id);
+  }
+
+  async indexMessage(input: IndexMessageInput): Promise<void> {
+    this.store.indexMessage(input);
+  }
+
+  async removeSessionMessages(sessionId: SessionId): Promise<number> {
+    return this.store.removeSessionMessages(sessionId);
+  }
+
+  async rebuildSessionFts(
+    sessionId: SessionId,
+    entries: Array<{
+      entryId: string;
+      role: string;
+      content: string;
+      createdAt?: number;
+    }>,
+  ): Promise<void> {
+    this.store.rebuildSessionFts(sessionId, entries);
+  }
+
+  async sessionSearch(
+    query: string,
+    options?: SessionSearchOptions,
+  ): Promise<SessionSearchResult[]> {
+    return this.store.sessionSearch(query, options);
+  }
+
+  async upsertPermissionGrant(
+    input: UpsertPermissionGrantInput,
+  ): Promise<PermissionGrantRecord> {
+    return this.store.upsertPermissionGrant(input);
+  }
+
+  async listPermissionGrants(
+    filter?: PermissionGrantFilter,
+  ): Promise<PermissionGrantRecord[]> {
+    return this.store.listPermissionGrants(filter);
+  }
+
+  async revokePermissionGrant(id: string): Promise<boolean> {
+    return this.store.revokePermissionGrant(id);
+  }
+
+  async clearSessionGrants(sessionId: string): Promise<number> {
+    return this.store.clearSessionGrants(sessionId);
+  }
+
+  async createPairingRequest(
+    input: CreatePairingInput,
+  ): Promise<AuthPairingRecord> {
+    return this.store.createPairingRequest(input);
+  }
+
+  async approvePairingCode(
+    code: string,
+    now?: number,
+  ): Promise<AuthPairingRecord | null> {
+    return this.store.approvePairingCode(code, now);
+  }
+
+  async rejectPairing(
+    channel: ChannelSource,
+    peerId: string,
+  ): Promise<boolean> {
+    return this.store.rejectPairing(channel, peerId);
+  }
+
+  async getPairing(
+    channel: ChannelSource,
+    peerId: string,
+  ): Promise<AuthPairingRecord | null> {
+    return this.store.getPairing(channel, peerId);
+  }
+
+  async isPeerAllowed(
+    channel: ChannelSource,
+    peerId: string,
+  ): Promise<boolean> {
+    return this.store.isPeerAllowed(channel, peerId);
+  }
+
+  async listPairings(status?: PairingStatus): Promise<AuthPairingRecord[]> {
+    return this.store.listPairings(status);
+  }
+
+  async pushCheckpointRedo(
+    sessionId: SessionId,
+    entry: {
+      headEntryId: string | null;
+      workspaceCommitHash: string | null;
+      checkpointId: string | null;
+    },
+    createdAt?: number,
+  ): Promise<CheckpointRedoRecord> {
+    return this.store.pushCheckpointRedo(sessionId, entry, createdAt);
+  }
+
+  async popCheckpointRedo(
+    sessionId: SessionId,
+  ): Promise<CheckpointRedoRecord | null> {
+    return this.store.popCheckpointRedo(sessionId);
+  }
+
+  async getCheckpointRedoDepth(sessionId: SessionId): Promise<number> {
+    return this.store.getCheckpointRedoDepth(sessionId);
+  }
+
+  async clearCheckpointRedo(sessionId: SessionId): Promise<void> {
+    this.store.clearCheckpointRedo(sessionId);
+  }
+
+  async upsertSessionWorktree(
+    input: UpsertSessionWorktreeInput,
+  ): Promise<SessionWorktreeRecord> {
+    return this.store.upsertSessionWorktree(input);
+  }
+
+  async getSessionWorktree(
+    sessionId: SessionId,
+  ): Promise<SessionWorktreeRecord | null> {
+    return this.store.getSessionWorktree(sessionId);
+  }
+
+  async listSessionWorktrees(
+    status?: "active" | "merged" | "removed",
+  ): Promise<SessionWorktreeRecord[]> {
+    return this.store.listSessionWorktrees(status);
+  }
+
+  async deleteSessionWorktree(sessionId: SessionId): Promise<boolean> {
+    return this.store.deleteSessionWorktree(sessionId);
+  }
+
+  async upsertCronJob(input: UpsertCronJobInput): Promise<CronJobRecord> {
+    return this.store.upsertCronJob(input);
+  }
+
+  async getCronJob(id: string): Promise<CronJobRecord | null> {
+    return this.store.getCronJob(id);
+  }
+
+  async listCronJobs(enabledOnly?: boolean): Promise<CronJobRecord[]> {
+    return this.store.listCronJobs(enabledOnly);
+  }
+
+  async deleteCronJob(id: string): Promise<boolean> {
+    return this.store.deleteCronJob(id);
+  }
+
+  async tryAcquireCronLock(
+    jobId: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: number,
+  ): Promise<boolean> {
+    return this.store.tryAcquireCronLock(jobId, ownerId, ttlMs, now);
+  }
+
+  async acquireDistributedLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: number,
+  ): Promise<boolean> {
+    return this.store.acquireDistributedLock(lockKey, ownerId, ttlMs, now);
+  }
+
+  async releaseDistributedLock(
+    lockKey: string,
+    ownerId: string,
+  ): Promise<boolean> {
+    return this.store.releaseDistributedLock(lockKey, ownerId);
   }
 
   close(): void {

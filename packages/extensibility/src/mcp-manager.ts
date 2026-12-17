@@ -1,8 +1,17 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { jsonSchema } from "ai";
 import { z } from "zod";
 import type { CanvasEntrypoint, EventBus, ToolContext } from "@harness/core";
-import { ToolRegistry, defineTool } from "@harness/tools";
+import { ToolRegistry, defineTool, type ToolDefinition } from "@harness/tools";
+import type { McpOAuthConfig } from "./schemas";
 import type { TokenVault } from "./token-vault";
+import { WorkspaceTrustStore } from "./trust-policy";
+
+/** Maximum retained stderr tail bytes per stdio MCP server (32 KiB bounded ring buffer). */
+export const MAX_STDERR_RING_BYTES = 32 * 1024;
 
 /** Maximum allowed size in bytes for a SEP-1865 MCP App `ui://` HTML resource (10 MiB). */
 export const MAX_MCP_APP_HTML_BYTES = 10 * 1024 * 1024;
@@ -125,7 +134,382 @@ export interface McpServerConfig {
   /** Optional TokenVault connector scope for host-side auth injection & redaction. */
   connectorId?: string;
   userId?: string;
+  /** Optional OAuth 2.1 PKCE + token rotation configuration. */
+  oauth?: McpOAuthConfig;
   requestTimeoutMs?: number;
+  /** Per-server connect + initialize + tools/list timeout in ms (default: 15_000). */
+  connectTimeoutMs?: number;
+  /** Set by `discoverMcpConfigs` for workspace `.mcp.json` / `.harness/mcp.json` servers requiring workspace trust. */
+  originWorkspaceDir?: string;
+  /** Home directory associated with `originWorkspaceDir` trust lookup. */
+  trustHomeDir?: string;
+}
+
+/** Bridged MCP tool definition preserving raw JSON Schema alongside Zod & AI SDK schema. */
+export interface McpBridgedToolDefinition
+  extends ToolDefinition<z.ZodTypeAny, { text: string; content: unknown[]; isError: boolean }> {
+  readonly rawInputSchema: Record<string, unknown>;
+  readonly aiSdkInputSchema: ReturnType<typeof jsonSchema>;
+  readonly mcpServerName: string;
+  readonly mcpRemoteToolName: string;
+}
+
+export interface DiscoveredMcpServer {
+  config: McpServerConfig;
+  source: string;
+  trusted?: boolean;
+}
+
+export interface DiscoverMcpConfigsOptions {
+  /** Additional plugin install directories whose `.mcp.json` or plugin manifest `mcpServers` should be scanned. */
+  pluginDirs?: ReadonlyArray<{ pluginId: string; installPath: string }>;
+  /** Default connect timeout attached to discovered configs. */
+  defaultConnectTimeoutMs?: number;
+  /** Explicit WorkspaceTrustStore used to evaluate workspace `.mcp.json` trust. */
+  trustStore?: WorkspaceTrustStore;
+  /** When true, omit untrusted workspace servers from `servers` and return them in `untrustedServers`. */
+  enforceWorkspaceTrust?: boolean;
+}
+
+export interface DiscoverMcpConfigsResult {
+  servers: DiscoveredMcpServer[];
+  warnings: string[];
+  untrustedServers?: DiscoveredMcpServer[];
+}
+
+export interface McpConnectBatchResult {
+  connected: Array<{ name: string; tools: string[] }>;
+  failed: Array<{ name: string; error: string }>;
+}
+
+/**
+ * Wrap external MCP tool output in `<untrusted_external_content source="mcp:<server>">`
+ * isolation delimiters, escaping any embedded closing tags.
+ */
+export function wrapUntrustedMcpContent(
+  text: string,
+  serverName: string,
+): string {
+  const safeServer = serverName.replace(/[^a-zA-Z0-9._:-]/g, "_");
+  const escaped = text.replace(
+    /<\/untrusted_external_content>/gi,
+    "&lt;/untrusted_external_content&gt;",
+  );
+  return `<untrusted_external_content source="mcp:${safeServer}">\n${escaped}\n</untrusted_external_content>`;
+}
+
+/**
+ * Convert a JSON Schema object from an MCP server's `tools/list` into a faithful
+ * Zod schema (preserving property types, required fields, enums, arrays, nested
+ * objects, and descriptions) so `ToolRegistry`, `ToolSearch`, and validation never
+ * erase remote parameter shapes.
+ */
+export function jsonSchemaToZod(
+  schema?: Record<string, unknown>,
+  depth = 0,
+): z.ZodTypeAny {
+  if (!schema || typeof schema !== "object" || depth > 12) {
+    return z.record(z.unknown());
+  }
+
+  const description =
+    typeof schema.description === "string" ? schema.description : undefined;
+
+  const applyDesc = (zodType: z.ZodTypeAny): z.ZodTypeAny =>
+    description ? zodType.describe(description) : zodType;
+
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const literals = schema.enum;
+    if (literals.every((v): v is string => typeof v === "string")) {
+      return applyDesc(z.enum(literals as [string, ...string[]]));
+    }
+    const unionItems = literals.map((v) => z.literal(v as string | number | boolean | null));
+    if (unionItems.length === 1) {
+      return applyDesc(unionItems[0]!);
+    }
+    return applyDesc(
+      z.union(
+        unionItems as unknown as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]],
+      ),
+    );
+  }
+
+  const rawType = schema.type;
+  const primaryType = Array.isArray(rawType)
+    ? rawType.find((t) => t !== "null") ?? rawType[0]
+    : rawType;
+  const nullable = Array.isArray(rawType) && rawType.includes("null");
+
+  let result: z.ZodTypeAny;
+  switch (primaryType) {
+    case "string":
+      result = z.string();
+      break;
+    case "number":
+      result = z.number();
+      break;
+    case "integer":
+      result = z.number().int();
+      break;
+    case "boolean":
+      result = z.boolean();
+      break;
+    case "array": {
+      const items =
+        schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)
+          ? jsonSchemaToZod(schema.items as Record<string, unknown>, depth + 1)
+          : z.unknown();
+      result = z.array(items);
+      break;
+    }
+    case "object":
+    default: {
+      const props =
+        schema.properties &&
+        typeof schema.properties === "object" &&
+        !Array.isArray(schema.properties)
+          ? (schema.properties as Record<string, unknown>)
+          : undefined;
+      if (props && Object.keys(props).length > 0) {
+        const requiredSet = new Set(
+          Array.isArray(schema.required)
+            ? schema.required.filter((r): r is string => typeof r === "string")
+            : [],
+        );
+        const shape: Record<string, z.ZodTypeAny> = {};
+        for (const [key, propSchema] of Object.entries(props)) {
+          const propZod =
+            propSchema && typeof propSchema === "object"
+              ? jsonSchemaToZod(propSchema as Record<string, unknown>, depth + 1)
+              : z.unknown();
+          shape[key] = requiredSet.has(key) ? propZod : propZod.optional();
+        }
+        const obj = z.object(shape);
+        result =
+          schema.additionalProperties === false ? obj.strict() : obj.passthrough();
+      } else {
+        result = z.record(z.unknown());
+      }
+      break;
+    }
+  }
+
+  if (nullable) {
+    result = result.nullable();
+  }
+  return applyDesc(result);
+}
+
+function parseRawMcpServerEntry(
+  name: string,
+  raw: unknown,
+  defaultConnectTimeoutMs?: number,
+): McpServerConfig | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.disabled === true || obj.enabled === false) {
+    return null;
+  }
+
+  const rawTransport =
+    typeof obj.transport === "string"
+      ? obj.transport
+      : typeof obj.type === "string"
+        ? obj.type
+        : undefined;
+
+  let transport: McpTransportType;
+  if (
+    rawTransport === "stdio" ||
+    rawTransport === "http" ||
+    rawTransport === "sse" ||
+    rawTransport === "ws"
+  ) {
+    transport = rawTransport;
+  } else if (rawTransport === "streamable-http" || rawTransport === "streamable_http") {
+    transport = "http";
+  } else if (typeof obj.command === "string" && obj.command.trim().length > 0) {
+    transport = "stdio";
+  } else if (typeof obj.url === "string" && obj.url.trim().length > 0) {
+    transport = obj.url.startsWith("ws://") || obj.url.startsWith("wss://")
+      ? "ws"
+      : "http";
+  } else {
+    return null;
+  }
+
+  const config: McpServerConfig = {
+    name,
+    transport,
+    ...(typeof obj.command === "string" ? { command: obj.command } : {}),
+    ...(Array.isArray(obj.args)
+      ? { args: obj.args.filter((a): a is string => typeof a === "string") }
+      : {}),
+    ...(obj.env && typeof obj.env === "object" && !Array.isArray(obj.env)
+      ? {
+          env: Object.fromEntries(
+            Object.entries(obj.env as Record<string, unknown>)
+              .filter(([, v]) => typeof v === "string")
+              .map(([k, v]) => [k, v as string]),
+          ),
+        }
+      : {}),
+    ...(typeof obj.cwd === "string" ? { cwd: obj.cwd } : {}),
+    ...(typeof obj.url === "string" ? { url: obj.url } : {}),
+    ...(obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)
+      ? {
+          headers: Object.fromEntries(
+            Object.entries(obj.headers as Record<string, unknown>)
+              .filter(([, v]) => typeof v === "string")
+              .map(([k, v]) => [k, v as string]),
+          ),
+        }
+      : {}),
+    ...(typeof obj.connectorId === "string" ? { connectorId: obj.connectorId } : {}),
+    ...(typeof obj.userId === "string" ? { userId: obj.userId } : {}),
+    ...(obj.oauth && typeof obj.oauth === "object" && !Array.isArray(obj.oauth)
+      ? { oauth: obj.oauth as McpOAuthConfig }
+      : {}),
+    ...(typeof obj.requestTimeoutMs === "number"
+      ? { requestTimeoutMs: obj.requestTimeoutMs }
+      : {}),
+    ...(typeof obj.connectTimeoutMs === "number"
+      ? { connectTimeoutMs: obj.connectTimeoutMs }
+      : defaultConnectTimeoutMs !== undefined
+        ? { connectTimeoutMs: defaultConnectTimeoutMs }
+        : {}),
+  };
+
+  if (config.transport === "stdio" && !config.command) {
+    return null;
+  }
+  if (config.transport !== "stdio" && !config.url) {
+    return null;
+  }
+  return config;
+}
+
+function loadMcpServersRecordFromFile(
+  filePath: string,
+  sourceLabel: string,
+  warnings: string[],
+  defaultConnectTimeoutMs?: number,
+): DiscoveredMcpServer[] {
+  if (!existsSync(filePath)) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return [];
+    }
+    const root = parsed as Record<string, unknown>;
+    const serversObj =
+      root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
+        ? (root.mcpServers as Record<string, unknown>)
+        : null;
+    if (!serversObj) {
+      return [];
+    }
+    const results: DiscoveredMcpServer[] = [];
+    for (const [name, rawEntry] of Object.entries(serversObj)) {
+      const trimmedName = name.trim();
+      if (!trimmedName) continue;
+      const cfg = parseRawMcpServerEntry(
+        trimmedName,
+        rawEntry,
+        defaultConnectTimeoutMs,
+      );
+      if (cfg) {
+        results.push({ config: cfg, source: sourceLabel });
+      }
+    }
+    return results;
+  } catch (err) {
+    warnings.push(
+      `Failed to parse MCP config at "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return [];
+  }
+}
+
+/**
+ * Discover MCP server definitions from `.mcp.json`, `.harness/mcp.json`,
+ * `~/.harness/mcp.json`, and enabled plugin manifests. Earlier sources take
+ * precedence on duplicate server names.
+ */
+export function discoverMcpConfigs(
+  workspaceDir: string,
+  homeDir = homedir(),
+  options: DiscoverMcpConfigsOptions = {},
+): DiscoverMcpConfigsResult {
+  const warnings: string[] = [];
+  const byName = new Map<string, DiscoveredMcpServer>();
+  const untrustedServers: DiscoveredMcpServer[] = [];
+  const ws = resolve(workspaceDir);
+  const home = resolve(homeDir);
+  const trustStore = options.trustStore ?? new WorkspaceTrustStore({ homeDir: home });
+  const workspaceTrusted = trustStore.isWorkspaceTrusted(ws, "mcp");
+
+  const candidateFiles: Array<{ path: string; label: string; isWorkspace: boolean }> = [
+    { path: join(ws, ".mcp.json"), label: "workspace:.mcp.json", isWorkspace: true },
+    { path: join(ws, ".harness", "mcp.json"), label: "workspace:.harness/mcp.json", isWorkspace: true },
+    { path: join(home, ".harness", "mcp.json"), label: "user:~/.harness/mcp.json", isWorkspace: false },
+  ];
+
+  for (const plugin of options.pluginDirs ?? []) {
+    const dir = resolve(plugin.installPath);
+    candidateFiles.push(
+      { path: join(dir, ".mcp.json"), label: `plugin:${plugin.pluginId}:.mcp.json`, isWorkspace: false },
+      { path: join(dir, "plugin.json"), label: `plugin:${plugin.pluginId}:plugin.json`, isWorkspace: false },
+      {
+        path: join(dir, ".harness-plugin", "plugin.json"),
+        label: `plugin:${plugin.pluginId}:.harness-plugin/plugin.json`,
+        isWorkspace: false,
+      },
+      {
+        path: join(dir, ".claude-plugin", "plugin.json"),
+        label: `plugin:${plugin.pluginId}:.claude-plugin/plugin.json`,
+        isWorkspace: false,
+      },
+    );
+  }
+
+  for (const file of candidateFiles) {
+    const entries = loadMcpServersRecordFromFile(
+      file.path,
+      file.label,
+      warnings,
+      options.defaultConnectTimeoutMs,
+    );
+    for (const entry of entries) {
+      if (file.isWorkspace) {
+        entry.config.originWorkspaceDir = ws;
+        entry.config.trustHomeDir = home;
+        entry.trusted = workspaceTrusted;
+        if (options.enforceWorkspaceTrust && !workspaceTrusted) {
+          untrustedServers.push(entry);
+          warnings.push(
+            `Skipped untrusted workspace MCP server "${entry.config.name}" from ${file.label}`,
+          );
+          continue;
+        }
+      } else {
+        entry.trusted = true;
+      }
+      if (!byName.has(entry.config.name)) {
+        byName.set(entry.config.name, entry);
+      }
+    }
+  }
+
+  return {
+    servers: Array.from(byName.values()),
+    warnings,
+    ...(untrustedServers.length > 0 ? { untrustedServers } : {}),
+  };
 }
 
 export type McpToolVisibility = "model" | "app";
@@ -185,10 +569,40 @@ export interface McpElicitationResolution {
   reason?: string;
 }
 
+export interface OAuthTokenResponse {
+  accessToken: string;
+  refreshToken?: string;
+  tokenType: string;
+  expiresAt?: number;
+  scopes?: string[];
+}
+
+export interface PendingOAuthFlow {
+  state: string;
+  serverName: string;
+  elicitationId?: string;
+  pkce: PkceChallenge;
+  oauth: McpOAuthConfig;
+  redirectUri: string;
+  connectorId?: string;
+  userId?: string;
+  createdAt: number;
+}
+
+export interface OAuthCallbackServerHandle {
+  redirectUri: string;
+  port: number;
+  stop: () => void;
+}
+
 export interface McpManagerOptions {
   registry?: ToolRegistry;
   tokenVault?: TokenVault;
   eventBus?: EventBus;
+  trustStore?: WorkspaceTrustStore;
+  homeDir?: string;
+  requireWorkspaceTrust?: boolean;
+  fetchFn?: typeof fetch;
   onElicitationRequired?: (
     req: McpElicitationRequest,
   ) => void | Promise<void>;
@@ -207,13 +621,30 @@ interface PendingRpcCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
+function resolveVaultScope(config: McpServerConfig): {
+  connectorId?: string;
+  userId?: string;
+} {
+  if (config.connectorId && config.userId) {
+    return { connectorId: config.connectorId, userId: config.userId };
+  }
+  if (config.oauth) {
+    return {
+      connectorId: config.connectorId ?? `mcp:${config.name}`,
+      userId: config.userId ?? "default",
+    };
+  }
+  return { connectorId: config.connectorId, userId: config.userId };
+}
+
 function getAuthHeaders(
   config: McpServerConfig,
   tokenVault?: TokenVault,
 ): Record<string, string> {
   const headers: Record<string, string> = { ...(config.headers ?? {}) };
-  if (tokenVault && config.connectorId && config.userId) {
-    const token = tokenVault.getScopedToken(config.connectorId, config.userId);
+  const scope = resolveVaultScope(config);
+  if (tokenVault && scope.connectorId && scope.userId) {
+    const token = tokenVault.getScopedToken(scope.connectorId, scope.userId);
     if (token && !headers.Authorization && !headers.authorization) {
       headers.Authorization = `${token.tokenType} ${token.accessToken}`;
     }
@@ -227,8 +658,14 @@ class StdioMcpTransport implements McpTransport {
   private readonly pending = new Map<number, PendingRpcCall>();
   private closed = false;
   private readLoopPromise: Promise<void> | null = null;
+  private stderrLoopPromise: Promise<void> | null = null;
+  private stderrRing: Buffer = Buffer.alloc(0);
 
   constructor(private readonly config: McpServerConfig) {}
+
+  getStderrTail(): string {
+    return this.stderrRing.toString("utf8");
+  }
 
   async connect(): Promise<void> {
     if (!this.config.command) {
@@ -251,7 +688,35 @@ class StdioMcpTransport implements McpTransport {
       throw new Error(`Failed to open stdout for MCP server "${this.config.name}"`);
     }
 
+    const stderr = this.proc.stderr;
+    if (stderr && typeof stderr !== "number") {
+      this.stderrLoopPromise = this.drainStderr(stderr);
+    }
+
     this.readLoopPromise = this.readStdout(stdout);
+  }
+
+  private async drainStderr(stream: ReadableStream<Uint8Array>): Promise<void> {
+    try {
+      for await (const chunk of stream) {
+        if (!chunk || chunk.byteLength === 0) {
+          continue;
+        }
+        if (chunk.byteLength >= MAX_STDERR_RING_BYTES) {
+          this.stderrRing = Buffer.from(
+            chunk.subarray(chunk.byteLength - MAX_STDERR_RING_BYTES),
+          );
+        } else {
+          const combined = Buffer.concat([this.stderrRing, chunk]);
+          this.stderrRing =
+            combined.byteLength > MAX_STDERR_RING_BYTES
+              ? combined.subarray(combined.byteLength - MAX_STDERR_RING_BYTES)
+              : combined;
+        }
+      }
+    } catch {
+      // Stream closed
+    }
   }
 
   private async readStdout(stream: ReadableStream<Uint8Array>): Promise<void> {
@@ -278,10 +743,14 @@ class StdioMcpTransport implements McpTransport {
     } catch {
       // Stream closed
     } finally {
+      const tail = this.stderrRing.toString("utf8").trim();
+      const suffix = tail ? ` (stderr: ${tail.slice(-512)})` : "";
       for (const [id, pending] of this.pending) {
         clearTimeout(pending.timer);
         pending.reject(
-          new Error(`MCP stdio server "${this.config.name}" closed unexpectedly`),
+          new Error(
+            `MCP stdio server "${this.config.name}" closed unexpectedly${suffix}`,
+          ),
         );
         this.pending.delete(id);
       }
@@ -369,7 +838,10 @@ class StdioMcpTransport implements McpTransport {
       }
       this.proc = null;
     }
-    await this.readLoopPromise?.catch(() => {});
+    await Promise.allSettled([
+      this.readLoopPromise ?? Promise.resolve(),
+      this.stderrLoopPromise ?? Promise.resolve(),
+    ]);
   }
 }
 
@@ -380,6 +852,9 @@ class HttpMcpTransport implements McpTransport {
   constructor(
     private readonly config: McpServerConfig,
     private readonly tokenVault?: TokenVault,
+    private readonly fetchFn: typeof fetch = fetch,
+    private readonly ensureFreshAuth?: () => Promise<boolean>,
+    private readonly onUnauthorized?: () => Promise<boolean>,
   ) {}
 
   async connect(): Promise<void> {
@@ -396,20 +871,35 @@ class HttpMcpTransport implements McpTransport {
     if (!url) {
       throw new Error(`MCP HTTP server "${this.config.name}" requires "url"`);
     }
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      ...getAuthHeaders(this.config, this.tokenVault),
-    };
-    if (this.sessionId) {
-      headers["Mcp-Session-Id"] = this.sessionId;
+
+    if (this.ensureFreshAuth) {
+      await this.ensureFreshAuth().catch(() => false);
     }
 
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
+    const sendOnce = async () => {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...getAuthHeaders(this.config, this.tokenVault),
+      };
+      if (this.sessionId) {
+        headers["Mcp-Session-Id"] = this.sessionId;
+      }
+
+      return this.fetchFn(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      });
+    };
+
+    let res = await sendOnce();
+    if (res.status === 401 && this.onUnauthorized) {
+      const refreshed = await this.onUnauthorized().catch(() => false);
+      if (refreshed) {
+        res = await sendOnce();
+      }
+    }
 
     const returnedSession = res.headers.get("mcp-session-id");
     if (returnedSession) {
@@ -722,7 +1212,7 @@ class WsMcpTransport implements McpTransport {
     return new Promise((resolve, reject) => {
       const ws =
         Object.keys(headers).length > 0
-          ? new WebSocket(url, { headers })
+          ? new WebSocket(url, { headers } as unknown as string[])
           : new WebSocket(url);
       this.ws = ws;
 
@@ -902,16 +1392,27 @@ export class McpManager {
   private readonly registry: ToolRegistry;
   private readonly tokenVault?: TokenVault;
   private readonly eventBus?: EventBus;
+  private readonly trustStore?: WorkspaceTrustStore;
+  private readonly homeDir?: string;
+  private readonly requireWorkspaceTrust: boolean;
+  private readonly fetchFn: typeof fetch;
   private readonly onElicitationRequired?: (
     req: McpElicitationRequest,
   ) => void | Promise<void>;
   private readonly servers = new Map<string, ConnectedMcpServer>();
   private readonly pendingElicitations = new Map<string, PendingElicitation>();
+  private readonly pendingOAuthFlows = new Map<string, PendingOAuthFlow>();
+  private readonly refreshInFlight = new Map<string, Promise<OAuthTokenResponse>>();
+  private readonly activeOAuthServers = new Set<OAuthCallbackServerHandle>();
 
   constructor(options: McpManagerOptions = {}) {
     this.registry = options.registry ?? new ToolRegistry();
     this.tokenVault = options.tokenVault;
     this.eventBus = options.eventBus;
+    this.trustStore = options.trustStore;
+    this.homeDir = options.homeDir;
+    this.requireWorkspaceTrust = options.requireWorkspaceTrust ?? true;
+    this.fetchFn = options.fetchFn ?? fetch;
     this.onElicitationRequired = options.onElicitationRequired;
   }
 
@@ -921,6 +1422,14 @@ export class McpManager {
 
   listServers(): string[] {
     return Array.from(this.servers.keys());
+  }
+
+  getStderrTail(serverName: string): string {
+    const server = this.servers.get(serverName);
+    if (server && server.transport instanceof StdioMcpTransport) {
+      return server.transport.getStderrTail();
+    }
+    return "";
   }
 
   getRemoteTool(serverName: string, toolName: string): McpRemoteTool | undefined {
@@ -943,12 +1452,99 @@ export class McpManager {
     return Array.from(this.pendingElicitations.values()).map((p) => p.request);
   }
 
+  private assertWorkspaceTrustedIfNeeded(
+    config: McpServerConfig,
+    overrideTrustStore?: WorkspaceTrustStore,
+  ): void {
+    if (!this.requireWorkspaceTrust || !config.originWorkspaceDir) {
+      return;
+    }
+    const store =
+      overrideTrustStore ??
+      this.trustStore ??
+      new WorkspaceTrustStore({
+        homeDir: config.trustHomeDir ?? this.homeDir,
+      });
+    if (!store.isWorkspaceTrusted(config.originWorkspaceDir, "mcp")) {
+      throw new Error(
+        `Workspace "${config.originWorkspaceDir}" is not trusted; refusing to auto-connect MCP server "${config.name}"`,
+      );
+    }
+  }
+
+  private async ensureFreshServerAuth(config: McpServerConfig): Promise<boolean> {
+    const scope = resolveVaultScope(config);
+    if (
+      !this.tokenVault ||
+      !scope.connectorId ||
+      !scope.userId ||
+      !config.oauth?.tokenUrl
+    ) {
+      return false;
+    }
+    const existing = this.tokenVault.getScopedToken(
+      scope.connectorId,
+      scope.userId,
+    );
+    if (
+      !existing ||
+      !existing.refreshToken ||
+      !existing.expiresAt ||
+      existing.expiresAt > Date.now() + 30_000
+    ) {
+      return false;
+    }
+    await this.refreshOAuthToken({
+      tokenUrl: config.oauth.tokenUrl,
+      clientId: config.oauth.clientId,
+      refreshToken: existing.refreshToken,
+      connectorId: scope.connectorId,
+      userId: scope.userId,
+      existingScopes: existing.scopes,
+    });
+    return true;
+  }
+
+  private async handleHttpUnauthorized(config: McpServerConfig): Promise<boolean> {
+    const scope = resolveVaultScope(config);
+    if (
+      !this.tokenVault ||
+      !scope.connectorId ||
+      !scope.userId ||
+      !config.oauth?.tokenUrl
+    ) {
+      return false;
+    }
+    const existing = this.tokenVault.getScopedToken(
+      scope.connectorId,
+      scope.userId,
+    );
+    if (!existing?.refreshToken) {
+      return false;
+    }
+    await this.refreshOAuthToken({
+      tokenUrl: config.oauth.tokenUrl,
+      clientId: config.oauth.clientId,
+      refreshToken: existing.refreshToken,
+      connectorId: scope.connectorId,
+      userId: scope.userId,
+      existingScopes: existing.scopes,
+    });
+    return true;
+  }
+
   private createTransport(config: McpServerConfig): McpTransport {
     switch (config.transport) {
       case "stdio":
         return new StdioMcpTransport(config);
       case "http":
-        return new HttpMcpTransport(config, this.tokenVault);
+        return new HttpMcpTransport(
+          config,
+          this.tokenVault,
+          this.fetchFn,
+          () => this.ensureFreshServerAuth(config),
+          () => this.handleHttpUnauthorized(config),
+        );
       case "sse":
         return new SseMcpTransport(config, this.tokenVault);
       case "ws":
@@ -978,16 +1574,21 @@ export class McpManager {
     return new Error(this.tokenVault.redact(String(err)));
   }
 
-  async connect(config: McpServerConfig): Promise<string[]> {
+  async connect(
+    config: McpServerConfig,
+    options?: { trustStore?: WorkspaceTrustStore },
+  ): Promise<string[]> {
+    this.assertWorkspaceTrustedIfNeeded(config, options?.trustStore);
+
     if (this.servers.has(config.name)) {
       await this.disconnect(config.name);
     }
 
+    const connectTimeoutMs = config.connectTimeoutMs ?? 15_000;
     const transport = this.createTransport(config);
-    await transport.connect();
 
-    let remoteTools: McpRemoteTool[] = [];
-    try {
+    const runHandshake = async (): Promise<McpRemoteTool[]> => {
+      await transport.connect();
       await transport.request("initialize", {
         protocolVersion: "2025-03-26",
         capabilities: {
@@ -1003,12 +1604,38 @@ export class McpManager {
       const listResult = (await transport.request("tools/list")) as
         | { tools?: McpRemoteTool[] }
         | undefined;
-      remoteTools = Array.isArray(listResult?.tools)
+      return Array.isArray(listResult?.tools)
         ? listResult.tools.map((tool) => normalizeRemoteTool(tool))
         : [];
+    };
+
+    let remoteTools: McpRemoteTool[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (connectTimeoutMs > 0 && Number.isFinite(connectTimeoutMs)) {
+        remoteTools = await Promise.race([
+          runHandshake(),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new Error(
+                  `MCP server "${config.name}" connection timed out after ${connectTimeoutMs}ms`,
+                ),
+              );
+            }, connectTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } else {
+        remoteTools = await runHandshake();
+      }
     } catch (err) {
       await transport.close().catch(() => {});
       throw this.redactError(err);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
     }
 
     const registeredToolNames: string[] = [];
@@ -1016,21 +1643,41 @@ export class McpManager {
     for (const remoteTool of remoteTools) {
       toolsMap.set(remoteTool.name, remoteTool);
       const qualifiedName = `${config.name}__${remoteTool.name}`;
-      const toolDef = defineTool({
+      const rawInputSchema: Record<string, unknown> =
+        remoteTool.inputSchema && typeof remoteTool.inputSchema === "object"
+          ? remoteTool.inputSchema
+          : { type: "object", properties: {} };
+      const zodInputSchema = jsonSchemaToZod(rawInputSchema);
+      const aiSdkInputSchema = jsonSchema(rawInputSchema);
+
+      const baseDef = defineTool({
         name: qualifiedName,
         description:
           remoteTool.description ??
           `MCP tool "${remoteTool.name}" from server "${config.name}"`,
-        inputSchema: z.record(z.unknown()),
+        inputSchema: zodInputSchema,
         deferred: true,
         permission: "ask",
         isReadOnly: false,
         isConcurrencySafe: false,
         execute: (args, context) =>
-          this.invokeRemoteTool(config, transport, remoteTool, args, context),
+          this.invokeRemoteTool(
+            config,
+            transport,
+            remoteTool,
+            (args ?? {}) as Record<string, unknown>,
+            context,
+          ),
       });
 
-      this.registry.register(toolDef, { overwrite: true });
+      const bridgedDef: McpBridgedToolDefinition = Object.assign(baseDef, {
+        rawInputSchema,
+        aiSdkInputSchema,
+        mcpServerName: config.name,
+        mcpRemoteToolName: remoteTool.name,
+      });
+
+      this.registry.register(bridgedDef, { overwrite: true });
       registeredToolNames.push(qualifiedName);
     }
 
@@ -1042,6 +1689,43 @@ export class McpManager {
     });
 
     return registeredToolNames;
+  }
+
+  /**
+   * Connect multiple discovered MCP servers concurrently with per-server
+   * timeout and failure isolation so an offline server never blocks boot.
+   */
+  async connectDiscovered(
+    configs: readonly McpServerConfig[],
+    options?: { connectTimeoutMs?: number; trustStore?: WorkspaceTrustStore },
+  ): Promise<McpConnectBatchResult> {
+    const connected: Array<{ name: string; tools: string[] }> = [];
+    const failed: Array<{ name: string; error: string }> = [];
+
+    await Promise.all(
+      configs.map(async (cfg) => {
+        try {
+          const tools = await this.connect(
+            {
+              ...cfg,
+              ...(options?.connectTimeoutMs !== undefined &&
+              cfg.connectTimeoutMs === undefined
+                ? { connectTimeoutMs: options.connectTimeoutMs }
+                : {}),
+            },
+            { trustStore: options?.trustStore },
+          );
+          connected.push({ name: cfg.name, tools });
+        } catch (err) {
+          failed.push({
+            name: cfg.name,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }),
+    );
+
+    return { connected, failed };
   }
 
   /**
@@ -1157,6 +1841,7 @@ export class McpManager {
       remoteTool,
       args,
       fullContext,
+      false,
     );
   }
 
@@ -1199,6 +1884,7 @@ export class McpManager {
     remoteTool: McpRemoteTool,
     args: Record<string, unknown>,
     context: ToolContext,
+    wrapUntrusted = true,
   ): Promise<{ text: string; content: unknown[]; isError: boolean }> {
     const remoteToolName = remoteTool.name;
     const callOnce = () =>
@@ -1225,6 +1911,7 @@ export class McpManager {
             : randomUUID();
         const url = typeof data.url === "string" ? data.url : "";
 
+        const scope = resolveVaultScope(config);
         const safeMessage = this.tokenVault
           ? this.tokenVault.redact(err.message)
           : err.message;
@@ -1236,8 +1923,8 @@ export class McpManager {
             toolName: `${config.name}__${remoteToolName}`,
             url,
             message: safeMessage,
-            connectorId: config.connectorId,
-            userId: config.userId,
+            connectorId: scope.connectorId,
+            userId: scope.userId,
           },
           context,
         );
@@ -1254,12 +1941,12 @@ export class McpManager {
         if (
           resolution.accessToken &&
           this.tokenVault &&
-          config.connectorId &&
-          config.userId
+          scope.connectorId &&
+          scope.userId
         ) {
           this.tokenVault.storeToken({
-            connectorId: config.connectorId,
-            userId: config.userId,
+            connectorId: scope.connectorId,
+            userId: scope.userId,
             accessToken: resolution.accessToken,
             refreshToken: resolution.refreshToken,
             scopes: resolution.scopes,
@@ -1285,7 +1972,39 @@ export class McpManager {
           isError: extracted.isError,
         }
       : extracted;
-    const bounded = this.enforceToolResultLimit(redacted);
+    const prepared = wrapUntrusted
+      ? {
+          text: wrapUntrustedMcpContent(redacted.text, config.name),
+          content: redacted.content.map((item) => {
+            if (
+              item !== null &&
+              typeof item === "object" &&
+              (item as { type?: unknown }).type === "text" &&
+              typeof (item as { text?: unknown }).text === "string"
+            ) {
+              return {
+                ...(item as Record<string, unknown>),
+                text: wrapUntrustedMcpContent(
+                  (item as { text: string }).text,
+                  config.name,
+                ),
+              };
+            }
+            return item;
+          }),
+          isError: redacted.isError,
+        }
+      : redacted;
+    const bounded = this.enforceToolResultLimit(prepared);
+    // Ensure closing delimiter tag is preserved even when truncated to MAX_MCP_TOOL_RESULT_BYTES
+    const closingTag = "\n</untrusted_external_content>";
+    if (wrapUntrusted && !bounded.text.endsWith(closingTag)) {
+      const budget =
+        MAX_MCP_TOOL_RESULT_BYTES - Buffer.byteLength(closingTag, "utf8");
+      const fitted = truncateUtf8ToBytes(bounded.text, budget) + closingTag;
+      bounded.text = fitted;
+      bounded.content = [{ type: "text", text: fitted }];
+    }
 
     const uiResourceUri = remoteTool._meta?.ui?.resourceUri;
     if (
@@ -1293,6 +2012,19 @@ export class McpManager {
       typeof uiResourceUri === "string" &&
       uiResourceUri.startsWith("ui://")
     ) {
+      let hydratedResource: McpUiResource | undefined;
+      let uiHydrationError: string | undefined;
+      try {
+        hydratedResource = await this.readUiResource(config.name, uiResourceUri);
+      } catch (err) {
+        uiHydrationError = err instanceof Error ? err.message : String(err);
+      }
+
+      const safeHtml =
+        hydratedResource && this.tokenVault
+          ? this.tokenVault.redact(hydratedResource.html)
+          : hydratedResource?.html;
+
       const rawEntrypoint = remoteTool._meta?.["harness/ui"]?.entrypoints?.[0];
       const entrypoint: CanvasEntrypoint =
         rawEntrypoint === "inline" ||
@@ -1309,10 +2041,18 @@ export class McpManager {
         title: remoteTool.description ?? remoteTool.name,
         resourceUri: uiResourceUri,
         serverName: config.name,
+        ...(safeHtml !== undefined ? { html: safeHtml } : {}),
         metadata: {
           toolName: remoteTool.name,
           qualifiedToolName: `${config.name}__${remoteTool.name}`,
           ...(remoteTool._meta?.ui ? { ui: remoteTool._meta.ui } : {}),
+          ...(hydratedResource
+            ? {
+                mimeType: hydratedResource.mimeType,
+                bytes: hydratedResource.bytes,
+              }
+            : {}),
+          ...(uiHydrationError ? { uiHydrationError } : {}),
         },
         timestamp: Date.now(),
       });
@@ -1409,6 +2149,427 @@ export class McpManager {
     });
   }
 
+  private pruneExpiredOAuthFlows(): void {
+    const cutoff = Date.now() - 15 * 60_000;
+    for (const [state, flow] of this.pendingOAuthFlows) {
+      if (flow.createdAt < cutoff) {
+        this.pendingOAuthFlows.delete(state);
+      }
+    }
+    while (this.pendingOAuthFlows.size > 256) {
+      const oldestKey = this.pendingOAuthFlows.keys().next().value;
+      if (!oldestKey) break;
+      this.pendingOAuthFlows.delete(oldestKey);
+    }
+  }
+
+  /**
+   * Starts a local loopback HTTP OAuth callback server bound to `127.0.0.1`
+   * that routes callback requests to {@link handleOAuthCallback}.
+   */
+  startOAuthCallbackServer(
+    options: { hostname?: string; port?: number; path?: string } = {},
+  ): OAuthCallbackServerHandle {
+    const hostname = options.hostname ?? "127.0.0.1";
+    const port = options.port ?? 0;
+    const callbackPath = options.path ?? "/oauth/callback";
+
+    const server = Bun.serve({
+      hostname,
+      port,
+      fetch: async (request) => {
+        const url = new URL(request.url);
+        if (request.method !== "GET" || url.pathname !== callbackPath) {
+          return new Response("Not Found", { status: 404 });
+        }
+        try {
+          await this.handleOAuthCallback(url);
+          return new Response(
+            "<!doctype html><html><body><h1>Authorization complete</h1><p>You may close this window.</p></body></html>",
+            { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } },
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const safeMsg = msg
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;");
+          return new Response(
+            `<!doctype html><html><body><h1>Authorization failed</h1><p>${safeMsg}</p></body></html>`,
+            { status: 400, headers: { "Content-Type": "text/html; charset=utf-8" } },
+          );
+        }
+      },
+    });
+
+    const boundPort = server.port ?? port;
+    const handle: OAuthCallbackServerHandle = {
+      redirectUri: `http://${hostname}:${boundPort}${callbackPath}`,
+      port: boundPort,
+      stop: () => {
+        this.activeOAuthServers.delete(handle);
+        server.stop(true);
+      },
+    };
+    this.activeOAuthServers.add(handle);
+    return handle;
+  }
+
+  /**
+   * Initiates an OAuth 2.1 PKCE S256 authorization flow for a server or config,
+   * optionally starting a loopback callback server.
+   */
+  async startOAuthAuthorization(
+    serverOrConfig: string | McpServerConfig,
+    options: {
+      elicitationId?: string;
+      redirectUri?: string;
+      resource?: string;
+      startCallbackServer?: boolean;
+    } = {},
+  ): Promise<{
+    authorizationUrl: string;
+    state: string;
+    redirectUri: string;
+    codeVerifier: string;
+    stopCallbackServer?: () => void;
+  }> {
+    const config =
+      typeof serverOrConfig === "string"
+        ? this.servers.get(serverOrConfig)?.config
+        : serverOrConfig;
+    if (!config) {
+      throw new Error(`Unknown MCP server "${String(serverOrConfig)}"`);
+    }
+    const oauth = config.oauth;
+    if (!oauth?.authorizationUrl || !oauth?.tokenUrl || !oauth?.clientId) {
+      throw new Error(
+        `MCP server "${config.name}" is missing OAuth authorizationUrl, tokenUrl, or clientId`,
+      );
+    }
+
+    let callbackHandle: OAuthCallbackServerHandle | undefined;
+    let redirectUri = options.redirectUri;
+    if (!redirectUri) {
+      if (options.startCallbackServer === false) {
+        redirectUri = `http://127.0.0.1:${oauth.callbackPort ?? 8787}/oauth/callback`;
+      } else {
+        callbackHandle = this.startOAuthCallbackServer({
+          port: oauth.callbackPort ?? 0,
+        });
+        redirectUri = callbackHandle.redirectUri;
+      }
+    }
+
+    const scope = resolveVaultScope(config);
+    const pkce = await createPkceChallenge();
+    const state = toBase64Url(randomBytes(24));
+    this.pruneExpiredOAuthFlows();
+    this.pendingOAuthFlows.set(state, {
+      state,
+      serverName: config.name,
+      elicitationId: options.elicitationId,
+      pkce,
+      oauth,
+      redirectUri,
+      connectorId: scope.connectorId,
+      userId: scope.userId,
+      createdAt: Date.now(),
+    });
+
+    const authorizationUrl = buildOAuthAuthorizationUrl({
+      authorizationEndpoint: oauth.authorizationUrl,
+      clientId: oauth.clientId,
+      redirectUri,
+      scopes: oauth.scopes,
+      state,
+      pkce,
+      resource: options.resource,
+    });
+
+    return {
+      authorizationUrl,
+      state,
+      redirectUri,
+      codeVerifier: pkce.codeVerifier,
+      ...(callbackHandle ? { stopCallbackServer: callbackHandle.stop } : {}),
+    };
+  }
+
+  /**
+   * Handles an OAuth 2.1 callback URL (`?code=...&state=...`), validates single-use
+   * state, exchanges the authorization code with PKCE `code_verifier`, stores tokens
+   * in TokenVault, and resolves any linked `-32042` elicitation.
+   */
+  async handleOAuthCallback(
+    callbackUrl: string | URL,
+  ): Promise<OAuthTokenResponse> {
+    const url = typeof callbackUrl === "string" ? new URL(callbackUrl) : callbackUrl;
+    const state = url.searchParams.get("state") ?? "";
+    const flow = state ? this.pendingOAuthFlows.get(state) : undefined;
+    if (!flow) {
+      throw new Error("Invalid or expired OAuth state");
+    }
+    this.pendingOAuthFlows.delete(state);
+
+    const oauthError = url.searchParams.get("error");
+    if (oauthError) {
+      const desc = url.searchParams.get("error_description") ?? oauthError;
+      if (flow.elicitationId) {
+        await this.cancelElicitation(flow.elicitationId, desc);
+      }
+      throw new Error(`OAuth authorization failed: ${desc}`);
+    }
+
+    const code = url.searchParams.get("code");
+    if (!code) {
+      if (flow.elicitationId) {
+        await this.cancelElicitation(flow.elicitationId, "Missing authorization code");
+      }
+      throw new Error("OAuth callback missing authorization code");
+    }
+
+    if (!flow.oauth.tokenUrl) {
+      throw new Error("OAuth flow missing tokenUrl");
+    }
+
+    const tokens = await this.exchangeAuthorizationCode({
+      tokenUrl: flow.oauth.tokenUrl,
+      clientId: flow.oauth.clientId,
+      code,
+      redirectUri: flow.redirectUri,
+      codeVerifier: flow.pkce.codeVerifier,
+      connectorId: flow.connectorId,
+      userId: flow.userId,
+    });
+
+    if (flow.elicitationId) {
+      await this.completeElicitation(flow.elicitationId, {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        scopes: tokens.scopes,
+        expiresAt: tokens.expiresAt,
+      });
+    }
+
+    return tokens;
+  }
+
+  /**
+   * Exchanges an OAuth 2.1 authorization code + PKCE `code_verifier` at `tokenUrl`.
+   */
+  async exchangeAuthorizationCode(params: {
+    tokenUrl: string;
+    clientId?: string;
+    code: string;
+    redirectUri: string;
+    codeVerifier: string;
+    connectorId?: string;
+    userId?: string;
+  }): Promise<OAuthTokenResponse> {
+    const body = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: params.code,
+      redirect_uri: params.redirectUri,
+      code_verifier: params.codeVerifier,
+    });
+    if (params.clientId) {
+      body.set("client_id", params.clientId);
+    }
+
+    const res = await this.fetchFn(params.tokenUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: body.toString(),
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => res.statusText);
+      throw new Error(`OAuth token exchange failed (${res.status}): ${text}`);
+    }
+
+    const payload = (await res.json()) as Record<string, unknown>;
+    const accessToken =
+      typeof payload.access_token === "string" ? payload.access_token : "";
+    if (!accessToken) {
+      throw new Error("OAuth token response missing access_token");
+    }
+
+    const refreshToken =
+      typeof payload.refresh_token === "string" && payload.refresh_token.length > 0
+        ? payload.refresh_token
+        : undefined;
+    const tokenType =
+      typeof payload.token_type === "string" && payload.token_type.length > 0
+        ? payload.token_type
+        : "Bearer";
+    const expiresIn =
+      typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in)
+        ? payload.expires_in
+        : undefined;
+    const expiresAt =
+      expiresIn !== undefined ? Date.now() + expiresIn * 1000 : undefined;
+    const scopes =
+      typeof payload.scope === "string"
+        ? payload.scope.split(/\s+/).filter(Boolean)
+        : undefined;
+
+    if (this.tokenVault && params.connectorId && params.userId) {
+      this.tokenVault.storeToken({
+        connectorId: params.connectorId,
+        userId: params.userId,
+        tokenType,
+        accessToken,
+        refreshToken,
+        scopes,
+        expiresAt,
+      });
+    }
+
+    return {
+      accessToken,
+      ...(refreshToken ? { refreshToken } : {}),
+      tokenType,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      ...(scopes ? { scopes } : {}),
+    };
+  }
+
+  /**
+   * Refreshes an OAuth 2.1 access token using `refresh_token`, rotating any newly
+   * issued `refresh_token` in {@link TokenVault} with single-flight deduplication.
+   */
+  async refreshOAuthToken(params: {
+    tokenUrl: string;
+    clientId?: string;
+    refreshToken: string;
+    connectorId?: string;
+    userId?: string;
+    existingScopes?: string[];
+  }): Promise<OAuthTokenResponse> {
+    const flightKey =
+      params.connectorId && params.userId
+        ? `${params.tokenUrl}:${params.connectorId}:${params.userId}`
+        : `${params.tokenUrl}:${params.refreshToken}`;
+    const inFlight = this.refreshInFlight.get(flightKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const task = (async (): Promise<OAuthTokenResponse> => {
+      const body = new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: params.refreshToken,
+      });
+      if (params.clientId) {
+        body.set("client_id", params.clientId);
+      }
+
+      const res = await this.fetchFn(params.tokenUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+        },
+        body: body.toString(),
+      });
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => res.statusText);
+        throw new Error(`OAuth token refresh failed (${res.status}): ${text}`);
+      }
+
+      const payload = (await res.json()) as Record<string, unknown>;
+      const accessToken =
+        typeof payload.access_token === "string" ? payload.access_token : "";
+      if (!accessToken) {
+        throw new Error("OAuth refresh response missing access_token");
+      }
+
+      // Rotate refresh token when a new one is returned; otherwise retain current refresh token
+      const rotatedRefreshToken =
+        typeof payload.refresh_token === "string" && payload.refresh_token.length > 0
+          ? payload.refresh_token
+          : params.refreshToken;
+      const tokenType =
+        typeof payload.token_type === "string" && payload.token_type.length > 0
+          ? payload.token_type
+          : "Bearer";
+      const expiresIn =
+        typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in)
+          ? payload.expires_in
+          : undefined;
+      const expiresAt =
+        expiresIn !== undefined ? Date.now() + expiresIn * 1000 : undefined;
+      const scopes =
+        typeof payload.scope === "string"
+          ? payload.scope.split(/\s+/).filter(Boolean)
+          : params.existingScopes;
+
+      if (this.tokenVault && params.connectorId && params.userId) {
+        this.tokenVault.storeToken({
+          connectorId: params.connectorId,
+          userId: params.userId,
+          tokenType,
+          accessToken,
+          refreshToken: rotatedRefreshToken,
+          scopes,
+          expiresAt,
+        });
+      }
+
+      return {
+        accessToken,
+        refreshToken: rotatedRefreshToken,
+        tokenType,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(scopes ? { scopes } : {}),
+      };
+    })();
+
+    this.refreshInFlight.set(flightKey, task);
+    try {
+      return await task;
+    } finally {
+      this.refreshInFlight.delete(flightKey);
+    }
+  }
+
+  /**
+   * Refreshes the stored OAuth token for a connected MCP server and rotates its refresh token.
+   */
+  async refreshServerToken(serverName: string): Promise<OAuthTokenResponse> {
+    const server = this.servers.get(serverName);
+    if (!server) {
+      throw new Error(`MCP server "${serverName}" is not connected`);
+    }
+    const { config } = server;
+    const scope = resolveVaultScope(config);
+    if (!this.tokenVault || !scope.connectorId || !scope.userId) {
+      throw new Error(
+        `MCP server "${serverName}" requires tokenVault, connectorId, and userId for token refresh`,
+      );
+    }
+    if (!config.oauth?.tokenUrl) {
+      throw new Error(`MCP server "${serverName}" is missing oauth.tokenUrl`);
+    }
+    const stored = this.tokenVault.getScopedToken(scope.connectorId, scope.userId);
+    if (!stored?.refreshToken) {
+      throw new Error(`No refresh token stored for MCP server "${serverName}"`);
+    }
+    return this.refreshOAuthToken({
+      tokenUrl: config.oauth.tokenUrl,
+      clientId: config.oauth.clientId,
+      refreshToken: stored.refreshToken,
+      connectorId: scope.connectorId,
+      userId: scope.userId,
+      existingScopes: stored.scopes,
+    });
+  }
+
   async disconnect(name: string): Promise<void> {
     const server = this.servers.get(name);
     if (!server) {
@@ -1431,6 +2592,10 @@ export class McpManager {
   }
 
   async disconnectAll(): Promise<void> {
+    for (const handle of Array.from(this.activeOAuthServers)) {
+      handle.stop();
+    }
+    this.activeOAuthServers.clear();
     const names = Array.from(this.servers.keys());
     await Promise.all(names.map((name) => this.disconnect(name)));
   }

@@ -112,7 +112,13 @@ describe("Task 6.5 E2E Wired Runtime Integration", () => {
     mkdirSync(stateDir, { recursive: true });
 
     const secret = "sk-super-secret-999111";
-    const seedVault = new TokenVault({ dbPath: join(stateDir, "vault.db") });
+    const vaultKey = "wired-runtime-test-vault-key";
+    const prevVaultKey = process.env.HARNESS_TOKEN_VAULT_KEY;
+    process.env.HARNESS_TOKEN_VAULT_KEY = vaultKey;
+    const seedVault = new TokenVault({
+      dbPath: join(stateDir, "vault.db"),
+      encryptionKey: vaultKey,
+    });
     seedVault.storeToken({
       connectorId: "github",
       userId: "default",
@@ -263,6 +269,11 @@ describe("Task 6.5 E2E Wired Runtime Integration", () => {
       expect(observedPrompts[1]).toContain("[REDACTED:github]");
       expect(observedPrompts[1]).not.toContain(secret);
     } finally {
+      if (prevVaultKey === undefined) {
+        delete process.env.HARNESS_TOKEN_VAULT_KEY;
+      } else {
+        process.env.HARNESS_TOKEN_VAULT_KEY = prevVaultKey;
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -360,6 +371,7 @@ describe("Task 6.5 E2E Wired Runtime Integration", () => {
       expect(code).toBe(0);
       const payload = JSON.parse(stdout.getText().trim()) as {
         ok: boolean;
+        sessionId: string;
         toolCalls: Array<{ toolName: string; ok: boolean }>;
       };
       expect(payload.ok).toBe(true);
@@ -369,7 +381,9 @@ describe("Task 6.5 E2E Wired Runtime Integration", () => {
       expect(payload.toolCalls[1]?.toolName).toBe("read_tool_result");
       expect(payload.toolCalls[1]?.ok).toBe(true);
       expect(
-        existsSync(join(stateDir, "tool-results", "tc-big-read.txt")),
+        existsSync(
+          join(stateDir, "tool-results", payload.sessionId, "tc-big-read.txt"),
+        ),
       ).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -403,6 +417,12 @@ describe("Task 6.5 E2E Wired Runtime Integration", () => {
     const makeMutatingModel = () => {
       let step = 0;
       return new MockLanguageModelV3({
+        doGenerate: async () => ({
+          content: [{ type: "text", text: "<block>no</block>" }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: usageV3(),
+          warnings: [],
+        }),
         doStream: async () => {
           step += 1;
           if (step === 1) {
@@ -671,7 +691,7 @@ describe("Task 6.5 E2E Wired Runtime Integration", () => {
       });
 
       try {
-        const checkpoints = checkpointManager.listCheckpoints("ckpt-sess");
+        const checkpoints = await checkpointManager.listCheckpoints("ckpt-sess");
         expect(checkpoints).toHaveLength(2);
         const cp1 = checkpoints[0]!;
         const cp2 = checkpoints[1]!;

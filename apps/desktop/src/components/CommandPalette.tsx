@@ -1,20 +1,27 @@
 import React, { useMemo } from "react";
 import { Command } from "cmdk";
 import {
+  Activity,
+  AppWindow,
   Bot,
-  Columns2,
+  Clock,
+  Code2,
   FileCode2,
+  FileText,
   FolderOpen,
   GitCompare,
   Globe,
+  Keyboard,
+  LayoutGrid,
   PanelBottom,
   PanelLeft,
   PanelRight,
   Plus,
+  RotateCcw,
+  Settings,
   Shield,
-  Sliders,
   Sparkles,
-  AppWindow,
+  Store,
 } from "lucide-react";
 import type {
   ActivityView,
@@ -23,6 +30,39 @@ import type {
   LayoutPreset,
   WorkspaceTreeNode,
 } from "../lib/types";
+import {
+  DEFAULT_KEYBINDINGS,
+  formatShortcutHint,
+  type KeybindingCommandId,
+} from "../lib/keybindings";
+import { Icon } from "./Icon";
+
+/**
+ * Canonical registry of every removed TitleBar / ActivityBar chrome action
+ * guaranteed to live in `CommandPalette` (⌘K) — verified by `command-palette-coverage.test.ts`.
+ */
+export const PALETTE_REGISTERED_ACTIONS = [
+  "new_thread",
+  "new_window",
+  "open_workspace",
+  "toggle_sidebar",
+  "toggle_inspector",
+  "toggle_terminal",
+  "open_code",
+  "open_preview",
+  "open_review",
+  "focus_review",
+  "reset_layout",
+  "open_extensions",
+  "open_environments",
+  "open_automations",
+  "open_tasks",
+  "show_daemon_logs",
+  "open_settings",
+  "shortcuts_help",
+] as const;
+
+export type PaletteActionId = (typeof PALETTE_REGISTERED_ACTIONS)[number];
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -30,6 +70,8 @@ export interface CommandPaletteProps {
   sessions: readonly DesktopSessionRecord[];
   models: readonly string[];
   approvalModes: readonly ApprovalMode[];
+  keybindings?: Partial<Record<KeybindingCommandId, string>>;
+  isMac?: boolean;
   onClose: () => void;
   onNewThread: () => void;
   onNewWindow?: () => void;
@@ -38,6 +80,12 @@ export interface CommandPaletteProps {
   onToggleBottom: () => void;
   onToggleInspector: () => void;
   onTogglePreview?: () => void;
+  onOpenCode?: () => void;
+  onOpenReview?: () => void;
+  onFocusReview?: () => void;
+  onResetLayout?: () => void;
+  onOpenTasks?: () => void;
+  onShowDaemonLogs?: () => void;
   onSelectLayout: (preset: LayoutPreset) => void;
   onSelectView: (view: ActivityView) => void;
   onSelectSession: (sessionId: string) => void;
@@ -67,6 +115,8 @@ export function CommandPalette({
   sessions,
   models,
   approvalModes,
+  keybindings,
+  isMac = true,
   onClose,
   onNewThread,
   onNewWindow,
@@ -75,6 +125,12 @@ export function CommandPalette({
   onToggleBottom,
   onToggleInspector,
   onTogglePreview,
+  onOpenCode,
+  onOpenReview,
+  onFocusReview,
+  onResetLayout,
+  onOpenTasks,
+  onShowDaemonLogs,
   onSelectLayout,
   onSelectView,
   onSelectSession,
@@ -86,8 +142,14 @@ export function CommandPalette({
 
   if (!open) return null;
 
-  const run = (fn: () => void) => {
-    fn();
+  const hint = (id: KeybindingCommandId) =>
+    formatShortcutHint(
+      keybindings?.[id] ?? DEFAULT_KEYBINDINGS[id].chord,
+      isMac,
+    );
+
+  const run = (fn?: () => void) => {
+    fn?.();
     onClose();
   };
 
@@ -100,146 +162,197 @@ export function CommandPalette({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onClose();
+        }
+      }}
     >
       <div className="cmdk-surface">
         <Command label="Braid Command Palette">
           <Command.Input
             autoFocus
             className="cmdk-input"
-            placeholder="Type a command, file name, model, or thread…"
+            placeholder="Search threads, files, commands, views, or settings…"
           />
           <Command.List className="cmdk-list">
             <Command.Empty className="cmdk-empty">
-              No matching commands or files.
+              No matching commands, threads, or files.
             </Command.Empty>
 
-            <Command.Group heading="Actions">
-              <Command.Item onSelect={() => run(onNewThread)}>
-                <Plus size={14} />
+            <Command.Group heading="Commands">
+              <Command.Item data-action-id="new_thread" onSelect={() => run(onNewThread)}>
+                <Icon icon={Plus} size="meta" />
                 <span>New Agent Thread</span>
-                <kbd className="kbd-chip">⌘N</kbd>
+                <kbd className="kbd-chip">{hint("new_thread")}</kbd>
               </Command.Item>
-              {onNewWindow && (
-                <Command.Item onSelect={() => run(onNewWindow)}>
-                  <AppWindow size={14} />
-                  <span>New Workspace Window</span>
-                  <kbd className="kbd-chip">⌘⇧N</kbd>
-                </Command.Item>
-              )}
-              <Command.Item onSelect={() => run(onPickWorkspace)}>
-                <FolderOpen size={14} />
+              <Command.Item data-action-id="new_window" onSelect={() => run(onNewWindow)}>
+                <Icon icon={AppWindow} size="meta" />
+                <span>New Workspace Window</span>
+              </Command.Item>
+              <Command.Item data-action-id="open_workspace" onSelect={() => run(onPickWorkspace)}>
+                <Icon icon={FolderOpen} size="meta" />
                 <span>Open Workspace Folder…</span>
-                <kbd className="kbd-chip">⌘O</kbd>
               </Command.Item>
-              <Command.Item onSelect={() => run(onToggleSidebar)}>
-                <PanelLeft size={14} />
+              <Command.Item data-action-id="open_tasks" onSelect={() => run(onOpenTasks)}>
+                <Icon icon={Activity} size="meta" />
+                <span>Background Tasks</span>
+              </Command.Item>
+              <Command.Item
+                data-action-id="reset_layout"
+                onSelect={() => run(onResetLayout ?? (() => onSelectLayout("agent")))}
+              >
+                <Icon icon={RotateCcw} size="meta" />
+                <span>Reset Layout</span>
+              </Command.Item>
+              <Command.Item
+                data-action-id="show_daemon_logs"
+                onSelect={() => run(onShowDaemonLogs ?? (() => onSelectView("settings")))}
+              >
+                <Icon icon={FileText} size="meta" />
+                <span>Show Daemon Logs</span>
+              </Command.Item>
+              <Command.Item
+                data-action-id="shortcuts_help"
+                onSelect={() => run(() => onSelectView("settings"))}
+              >
+                <Icon icon={Keyboard} size="meta" />
+                <span>Keyboard Shortcuts Help</span>
+              </Command.Item>
+            </Command.Group>
+
+            <Command.Group heading="Views">
+              <Command.Item data-action-id="toggle_sidebar" onSelect={() => run(onToggleSidebar)}>
+                <Icon icon={PanelLeft} size="meta" />
                 <span>Toggle Sidebar</span>
-                <kbd className="kbd-chip">⌘B</kbd>
+                <kbd className="kbd-chip">{hint("toggle_sidebar")}</kbd>
               </Command.Item>
-              <Command.Item onSelect={() => run(onToggleBottom)}>
-                <PanelBottom size={14} />
-                <span>Toggle Integrated PTY Terminal</span>
-                <kbd className="kbd-chip">⌘J</kbd>
+              <Command.Item data-action-id="toggle_inspector" onSelect={() => run(onToggleInspector)}>
+                <Icon icon={PanelRight} size="meta" />
+                <span>Toggle Inspector</span>
+                <kbd className="kbd-chip">{hint("toggle_inspector")}</kbd>
               </Command.Item>
-              <Command.Item onSelect={() => run(onToggleInspector)}>
-                <PanelRight size={14} />
-                <span>Toggle Right Inspector (Diffs / Canvas / Checkpoints)</span>
-                <kbd className="kbd-chip">⌘⇧I</kbd>
+              <Command.Item data-action-id="toggle_terminal" onSelect={() => run(onToggleBottom)}>
+                <Icon icon={PanelBottom} size="meta" />
+                <span>Toggle Terminal</span>
+                <kbd className="kbd-chip">{hint("toggle_terminal")}</kbd>
               </Command.Item>
-              {onTogglePreview && (
-                <Command.Item onSelect={() => run(onTogglePreview)}>
-                  <Globe size={14} />
-                  <span>Toggle Live App Browser Preview</span>
-                  <kbd className="kbd-chip">⌘⇧P</kbd>
-                </Command.Item>
-              )}
-            </Command.Group>
-
-            <Command.Group heading="Layouts & Views">
-              <Command.Item onSelect={() => run(() => onSelectLayout("agent"))}>
-                <Bot size={14} />
-                <span>Layout: Agent HQ</span>
-                <kbd className="kbd-chip">⌘1</kbd>
+              <Command.Item
+                data-action-id="open_code"
+                onSelect={() => run(onOpenCode ?? onToggleInspector)}
+              >
+                <Icon icon={Code2} size="meta" />
+                <span>Open Code</span>
               </Command.Item>
-              <Command.Item onSelect={() => run(() => onSelectLayout("ide"))}>
-                <Columns2 size={14} />
-                <span>Layout: IDE Split (Editor + Agent)</span>
-                <kbd className="kbd-chip">⌘2</kbd>
+              <Command.Item
+                data-action-id="open_preview"
+                onSelect={() => run(onTogglePreview ?? onToggleInspector)}
+              >
+                <Icon icon={Globe} size="meta" />
+                <span>Toggle Live App Browser Preview</span>
               </Command.Item>
-              <Command.Item onSelect={() => run(() => onSelectLayout("review"))}>
-                <GitCompare size={14} />
-                <span>Layout: Diff &amp; Review</span>
-                <kbd className="kbd-chip">⌘3</kbd>
+              <Command.Item
+                data-action-id="open_review"
+                onSelect={() => run(onOpenReview ?? (() => onSelectLayout("review")))}
+              >
+                <Icon icon={GitCompare} size="meta" />
+                <span>Review Changes</span>
+                <kbd className="kbd-chip">{hint("open_review")}</kbd>
               </Command.Item>
-              <Command.Item onSelect={() => run(() => onSelectView("marketplace"))}>
-                <Sparkles size={14} />
-                <span>View: Marketplace &amp; Skills</span>
-              </Command.Item>
-              <Command.Item onSelect={() => run(() => onSelectView("spaces"))}>
-                <Sparkles size={14} />
-                <span>View: Remote Cloud Spaces</span>
-              </Command.Item>
-              <Command.Item onSelect={() => run(() => onSelectView("automations"))}>
-                <Sparkles size={14} />
-                <span>View: Cron Automations</span>
-              </Command.Item>
-              <Command.Item onSelect={() => run(() => onSelectView("settings"))}>
-                <Sliders size={14} />
-                <span>View: Settings &amp; Providers</span>
+              <Command.Item
+                data-action-id="focus_review"
+                onSelect={() => run(onFocusReview ?? (() => onSelectLayout("review")))}
+              >
+                <Icon icon={LayoutGrid} size="meta" />
+                <span>Focus Review</span>
+                <kbd className="kbd-chip">{hint("focus_review")}</kbd>
               </Command.Item>
             </Command.Group>
 
-            {flatFiles.length > 0 && (
-              <Command.Group heading="Workspace Files">
-                {flatFiles.map((filePath) => (
+            <Command.Group heading="Settings">
+              <Command.Item
+                data-action-id="open_settings"
+                onSelect={() => run(() => onSelectView("settings"))}
+              >
+                <Icon icon={Settings} size="meta" />
+                <span>Open Settings</span>
+                <kbd className="kbd-chip">{hint("open_settings")}</kbd>
+              </Command.Item>
+              <Command.Item
+                data-action-id="open_extensions"
+                onSelect={() => run(() => onSelectView("marketplace"))}
+              >
+                <Icon icon={Store} size="meta" />
+                <span>Extensions &amp; Marketplace</span>
+              </Command.Item>
+              <Command.Item
+                data-action-id="open_environments"
+                onSelect={() => run(() => onSelectView("spaces"))}
+              >
+                <Icon icon={Globe} size="meta" />
+                <span>Environments &amp; Spaces</span>
+              </Command.Item>
+              <Command.Item
+                data-action-id="open_automations"
+                onSelect={() => run(() => onSelectView("automations"))}
+              >
+                <Icon icon={Clock} size="meta" />
+                <span>Automations &amp; Schedules</span>
+              </Command.Item>
+            </Command.Group>
+
+            {sessions.length > 0 && (
+              <Command.Group heading="Threads">
+                {sessions.slice(0, 20).map((s) => (
                   <Command.Item
-                    key={filePath}
-                    value={`file:${filePath}`}
-                    onSelect={() => run(() => onOpenFile(filePath))}
+                    key={s.id}
+                    onSelect={() => run(() => onSelectSession(s.id))}
                   >
-                    <FileCode2 size={14} />
-                    <span>{filePath}</span>
+                    <Icon icon={Sparkles} size="meta" />
+                    <span>{s.title || "Untitled thread"}</span>
                   </Command.Item>
                 ))}
               </Command.Group>
             )}
 
-            <Command.Group heading="Models">
-              {models.map((id) => (
-                <Command.Item
-                  key={id}
-                  value={`model:${id}`}
-                  onSelect={() => run(() => onSelectModel(id))}
-                >
-                  <Sparkles size={14} />
-                  <span>Switch Model → {id}</span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-
-            <Command.Group heading="Approval Modes">
-              {approvalModes.map((m) => (
-                <Command.Item
-                  key={m}
-                  value={`mode:${m}`}
-                  onSelect={() => run(() => onSelectMode(m))}
-                >
-                  <Shield size={14} />
-                  <span>Approval Mode → {m}</span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-
-            {sessions.length > 0 && (
-              <Command.Group heading="Threads">
-                {sessions.map((s) => (
+            {flatFiles.length > 0 && (
+              <Command.Group heading="Workspace Files">
+                {flatFiles.slice(0, 40).map((path) => (
                   <Command.Item
-                    key={s.id}
-                    value={`session:${s.title ?? s.id}`}
-                    onSelect={() => run(() => onSelectSession(s.id))}
+                    key={path}
+                    onSelect={() => run(() => onOpenFile(path))}
                   >
-                    <Bot size={14} />
-                    <span>{s.title ?? s.id}</span>
+                    <Icon icon={FileCode2} size="meta" />
+                    <span>{path}</span>
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+
+            {models.length > 0 && (
+              <Command.Group heading="Models">
+                {models.map((m) => (
+                  <Command.Item
+                    key={m}
+                    onSelect={() => run(() => onSelectModel(m))}
+                  >
+                    <Icon icon={Bot} size="meta" />
+                    <span>Switch Model: {m}</span>
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+
+            {approvalModes.length > 0 && (
+              <Command.Group heading="Approval Modes">
+                {approvalModes.map((am) => (
+                  <Command.Item
+                    key={am}
+                    onSelect={() => run(() => onSelectMode(am))}
+                  >
+                    <Icon icon={Shield} size="meta" />
+                    <span>Approval Mode: {am}</span>
                   </Command.Item>
                 ))}
               </Command.Group>

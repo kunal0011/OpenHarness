@@ -1,12 +1,25 @@
 import type { LayoutPreset, RewindScope } from "./types";
+import {
+  applyThemeToDocument,
+  migrateLegacyTheme,
+  type ThemeAppearance,
+  type ThemeBaseTint,
+  type ThemeContrast,
+} from "./theme-generator";
+
+export type { ThemeAppearance, ThemeBaseTint, ThemeContrast };
 
 export type SettingsCategoryId =
   | "general"
   | "appearance"
   | "models"
   | "security"
-  | "editor"
+  | "environments"
+  | "extensions"
+  | "automations"
   | "daemon"
+  | "advanced"
+  | "editor"
   | "mcp"
   | "shortcuts";
 
@@ -34,9 +47,13 @@ export interface WorkbenchSettings {
   enableNotifications: boolean;
   defaultPreviewUrl: string;
 
-  // Appearance
+  // Appearance (OKLCH generator + backward-compatible legacy theme field)
+  appearance: ThemeAppearance;
+  contrast: ThemeContrast;
+  baseTint: ThemeBaseTint;
   theme: WorkbenchThemeId;
   accent: AccentColorId;
+  customAccentHex?: string;
   density: UiDensity;
   uiFontSize: number;
   reducedMotion: boolean;
@@ -63,6 +80,10 @@ export interface WorkbenchSettings {
   terminalCursorStyle: "block" | "bar" | "underline";
   terminalScrollback: number;
 
+  // Developer & Onboarding
+  showDeveloperStatusBar: boolean;
+  onboardingDismissed: boolean;
+
   // Flexible VS Code-style Layout Pane Dimensions (mouse-draggable)
   sidebarWidth: number;
   inspectorWidth: number;
@@ -75,13 +96,13 @@ export const ACCENT_PALETTES: Record<
   AccentColorId,
   { label: string; hex: string; soft: string }
 > = {
-  teal: { label: "Veridian", hex: "#14b8a6", soft: "rgba(20, 184, 166, 0.16)" },
-  blue: { label: "Cobalt Blue", hex: "#3b82f6", soft: "rgba(59, 130, 246, 0.16)" },
-  indigo: { label: "Indigo", hex: "#6366f1", soft: "rgba(99, 102, 241, 0.16)" },
-  emerald: { label: "Emerald", hex: "#10b981", soft: "rgba(16, 185, 129, 0.16)" },
-  violet: { label: "Violet", hex: "#8b5cf6", soft: "rgba(139, 92, 246, 0.16)" },
-  amber: { label: "Amber", hex: "#f59e0b", soft: "rgba(245, 158, 11, 0.16)" },
-  rose: { label: "Rose", hex: "#f43f5e", soft: "rgba(244, 63, 94, 0.16)" },
+  teal: { label: "Veridian", hex: "#2dd4bf", soft: "rgba(45, 212, 191, 0.14)" },
+  blue: { label: "Cobalt Blue", hex: "#60a5fa", soft: "rgba(96, 165, 250, 0.14)" },
+  indigo: { label: "Indigo", hex: "#818cf8", soft: "rgba(129, 140, 248, 0.14)" },
+  emerald: { label: "Emerald", hex: "#34d399", soft: "rgba(52, 211, 153, 0.14)" },
+  violet: { label: "Violet", hex: "#a78bfa", soft: "rgba(167, 139, 250, 0.14)" },
+  amber: { label: "Amber", hex: "#fbbf24", soft: "rgba(251, 191, 36, 0.14)" },
+  rose: { label: "Rose", hex: "#fb7185", soft: "rgba(251, 113, 133, 0.14)" },
 };
 
 export const WORKBENCH_THEMES: ReadonlyArray<{
@@ -138,13 +159,16 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   enableNotifications: true,
   defaultPreviewUrl: "http://localhost:3000",
 
-  theme: "midnight",
+  appearance: "light",
+  contrast: "standard",
+  baseTint: "neutral",
+  theme: "daylight",
   accent: "teal",
   density: "comfortable",
   uiFontSize: 13,
   reducedMotion: false,
 
-  showThinkingTraces: true,
+  showThinkingTraces: false,
   showTokenUsage: true,
   ollamaHost: "http://127.0.0.1:11434",
 
@@ -162,7 +186,10 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   terminalCursorStyle: "block",
   terminalScrollback: 5000,
 
-  sidebarWidth: 236,
+  showDeveloperStatusBar: false,
+  onboardingDismissed: false,
+
+  sidebarWidth: 260,
   inspectorWidth: 420,
   bottomHeight: 200,
 };
@@ -211,6 +238,33 @@ export function loadWorkbenchSettings(
     }
 
     const tabSize = parsed.editorTabSize === 4 ? 4 : 2;
+    const resolvedTheme = resolveEnum(
+      parsed.theme,
+      ["midnight", "obsidian", "slate", "daylight"] as const,
+      DEFAULT_WORKBENCH_SETTINGS.theme,
+    );
+    const migrated = migrateLegacyTheme(resolvedTheme);
+    const resolvedAppearance = resolveEnum(
+      parsed.appearance,
+      ["system", "dark", "light"] as const,
+      migrated.appearance,
+    );
+    const resolvedContrast = resolveEnum(
+      parsed.contrast,
+      ["standard", "high"] as const,
+      migrated.contrast,
+    );
+    const resolvedBaseTint = resolveEnum(
+      parsed.baseTint,
+      ["neutral", "cool", "warm"] as const,
+      migrated.baseTint,
+    );
+    const customAccentHex =
+      typeof parsed.customAccentHex === "string" &&
+      /^#[0-9a-f]{3,6}$/i.test(parsed.customAccentHex.trim())
+        ? parsed.customAccentHex.trim()
+        : undefined;
+
     return {
       defaultLayout: resolveEnum(
         parsed.defaultLayout,
@@ -248,16 +302,16 @@ export function loadWorkbenchSettings(
           ? parsed.defaultPreviewUrl.trim()
           : DEFAULT_WORKBENCH_SETTINGS.defaultPreviewUrl,
 
-      theme: resolveEnum(
-        parsed.theme,
-        ["midnight", "obsidian", "slate", "daylight"] as const,
-        DEFAULT_WORKBENCH_SETTINGS.theme,
-      ),
+      appearance: resolvedAppearance,
+      contrast: resolvedContrast,
+      baseTint: resolvedBaseTint,
+      theme: resolvedTheme,
       accent: resolveEnum(
         parsed.accent,
         ["teal", "blue", "indigo", "emerald", "violet", "amber", "rose"] as const,
         DEFAULT_WORKBENCH_SETTINGS.accent,
       ),
+      ...(customAccentHex ? { customAccentHex } : {}),
       density: resolveEnum(
         parsed.density,
         ["compact", "comfortable", "spacious"] as const,
@@ -341,6 +395,15 @@ export function loadWorkbenchSettings(
         DEFAULT_WORKBENCH_SETTINGS.terminalScrollback,
       ),
 
+      showDeveloperStatusBar:
+        typeof parsed.showDeveloperStatusBar === "boolean"
+          ? parsed.showDeveloperStatusBar
+          : DEFAULT_WORKBENCH_SETTINGS.showDeveloperStatusBar,
+      onboardingDismissed:
+        typeof parsed.onboardingDismissed === "boolean"
+          ? parsed.onboardingDismissed
+          : DEFAULT_WORKBENCH_SETTINGS.onboardingDismissed,
+
       sidebarWidth: clampNumber(
         parsed.sidebarWidth,
         156,
@@ -378,15 +441,41 @@ export function saveWorkbenchSettings(
   }
 }
 
+export function resolveEffectiveThemeInput(settings: WorkbenchSettings) {
+  const migrated = migrateLegacyTheme(settings.theme);
+  const appearance: ThemeAppearance =
+    settings.appearance === "system"
+      ? "system"
+      : settings.theme === "daylight" && settings.appearance === "dark"
+        ? "light"
+        : settings.appearance ?? migrated.appearance;
+  const contrast: ThemeContrast =
+    settings.contrast === "high" || settings.theme === "obsidian"
+      ? "high"
+      : migrated.contrast;
+  const baseTint: ThemeBaseTint =
+    settings.baseTint !== "neutral"
+      ? settings.baseTint
+      : migrated.baseTint;
+
+  return {
+    appearance,
+    contrast,
+    baseTint,
+    accent: settings.customAccentHex || settings.accent,
+    density: settings.density,
+    uiScale: settings.uiFontSize / 13,
+    reducedMotion: settings.reducedMotion,
+    legacyTheme: settings.theme,
+  };
+}
+
 export function applyAppearanceSettings(settings: WorkbenchSettings): void {
   if (typeof document === "undefined") return;
-  const root = document.documentElement;
-  root.setAttribute("data-theme", settings.theme);
-  root.setAttribute("data-density", settings.density);
-  root.setAttribute("data-reduced-motion", String(settings.reducedMotion));
-
-  const accent = ACCENT_PALETTES[settings.accent] ?? ACCENT_PALETTES.blue;
-  root.style.setProperty("--accent", accent.hex);
-  root.style.setProperty("--accent-soft", accent.soft);
-  root.style.setProperty("--ui-font-size", `${settings.uiFontSize}px`);
+  const input = resolveEffectiveThemeInput(settings);
+  applyThemeToDocument(input, document);
+  document.documentElement.style.setProperty(
+    "--ui-font-size",
+    `${settings.uiFontSize}px`,
+  );
 }

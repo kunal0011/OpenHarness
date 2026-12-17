@@ -1,4 +1,15 @@
-export type CatalogCategory = "plugin" | "agent" | "skill" | "mcp" | "bundle";
+export const CATALOG_CATEGORIES = [
+  "plugin",
+  "agent",
+  "skill",
+  "mcp",
+  "mcpb",
+  "command",
+  "bundle",
+  "marketplace",
+] as const;
+
+export type CatalogCategory = (typeof CATALOG_CATEGORIES)[number];
 
 export interface CatalogPermissions {
   egressDomains: string[];
@@ -22,8 +33,28 @@ export interface CatalogEntry {
   permissions: CatalogPermissions;
 }
 
-function buildInstallUri(category: CatalogCategory, id: string): string {
-  return `harness://install?kind=${category}&id=${encodeURIComponent(id)}`;
+export interface BuildInstallUriOptions {
+  source?: string;
+  scope?: "user" | "project" | "local" | "managed";
+  paramName?: "kind" | "type";
+}
+
+export function buildInstallUri(
+  category: CatalogCategory,
+  id: string,
+  options: BuildInstallUriOptions = {},
+): string {
+  const paramName = options.paramName ?? "kind";
+  const params = new URLSearchParams();
+  params.set(paramName, category);
+  params.set("id", id);
+  if (options.source) {
+    params.set("source", options.source);
+  }
+  if (options.scope) {
+    params.set("scope", options.scope);
+  }
+  return `harness://install?${params.toString()}`;
 }
 
 export const MARKETPLACE_CATALOG: readonly CatalogEntry[] = [
@@ -145,6 +176,28 @@ export const MARKETPLACE_CATALOG: readonly CatalogEntry[] = [
       egressDomains: ["localhost"],
       fsScopes: [],
       tools: ["mcp.postgres.query"],
+    },
+  },
+  {
+    id: "harness-official",
+    name: "Harness Official Marketplace",
+    marketplace: "harness-official",
+    category: "marketplace",
+    description:
+      "Verified first-party registry shipping signed plugins, .agent.md specialists, SKILL.md workflows, and SEP-1865 MCP apps.",
+    tags: ["marketplace", "official", "verified", "plugins"],
+    version: "2.0.0",
+    author: "Harness Core",
+    verified: true,
+    sha256: "3a5b7c9d1e3f5a7b9c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a1b2c3d4e5f6a7b",
+    installUri: buildInstallUri("marketplace", "harness-official", {
+      source: "github:kunal0011/harness",
+    }),
+    cliCommand: "harness marketplace add harness-official github:kunal0011/harness",
+    permissions: {
+      egressDomains: ["github.com", "raw.githubusercontent.com"],
+      fsScopes: ["~/.harness:rw"],
+      tools: [],
     },
   },
 ];

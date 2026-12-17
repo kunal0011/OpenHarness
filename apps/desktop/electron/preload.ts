@@ -90,6 +90,9 @@ export interface HarnessDesktopApi {
     accelerator: string,
   ) => Promise<{ ok: boolean; accelerator: string; error?: string }>;
   setNativeTheme: (source: "dark" | "light" | "system") => Promise<void>;
+  setCloseGuard: (payload: { confirmBeforeExit: boolean; hasActiveTurn: boolean }) => Promise<void>;
+  updateOllamaHost: (host: string) => Promise<{ ok: boolean; error?: string }>;
+  readKeybindings: () => Promise<Record<string, unknown> | null>;
 
   showNotification: (payload: NativeNotificationPayload) => Promise<void>;
   setProgressBar: (progress: number) => Promise<void>;
@@ -165,6 +168,11 @@ const api: HarnessDesktopApi = {
     ipcRenderer.invoke("shortcut:set", accelerator),
   setNativeTheme: (source: "dark" | "light" | "system") =>
     ipcRenderer.invoke("theme:set", source),
+  setCloseGuard: (payload) =>
+    ipcRenderer.invoke("window:set-close-guard", payload),
+  updateOllamaHost: (host: string) =>
+    ipcRenderer.invoke("settings:updateOllamaHost", host),
+  readKeybindings: () => ipcRenderer.invoke("keybindings:read"),
 
   showNotification: (payload) => ipcRenderer.invoke("native:notify", payload),
   setProgressBar: (progress) => ipcRenderer.invoke("native:progress", progress),

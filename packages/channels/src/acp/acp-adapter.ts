@@ -6,15 +6,19 @@ import type {
   EventBus,
   HarnessEvent,
   LaneScheduler,
+  MaybePromise,
   PermissionDecision,
   RewindScope,
   SessionId,
+  SessionStoreLike,
   TokenUsage,
+  TranscriptTreeLike,
   Unsubscribe,
 } from "@harness/core";
+import { hydrateTurnsFromJsonlEntries } from "@harness/gateway";
 import type { CheckpointManagerLike } from "../cli/commands";
 import { JSON_RPC_ERRORS, type JsonRpcId } from "../rpc/json-rpc-server";
-import type { LspClient, LspDiagnostic } from "./lsp-client";
+import type { LazyLspManager, LspClient, LspDiagnostic } from "./lsp-client";
 
 export interface AcpContentBlock {
   type: "text" | "resource" | "resource_link" | "image" | string;
@@ -108,7 +112,12 @@ export interface AcpAdapterOptions {
     Partial<Pick<AgentEngine, "setApprovalMode" | "setModel">>;
   laneScheduler?: LaneScheduler;
   lspClient?: LspClient;
+  /** Optional lazy multi-language LSP manager for automatic post-edit diagnostics. */
+  lazyLspManager?: LazyLspManager;
   checkpointManager?: CheckpointManagerLike;
+  store?: SessionStoreLike;
+  tree?: TranscriptTreeLike;
+  getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
   onPrompt?: (ctx: AcpPromptContext) => Promise<AcpPromptResult>;
   onRewind?: (
     ctx: AcpRewindContext,
@@ -262,7 +271,11 @@ export class AcpAdapter {
     Partial<Pick<AgentEngine, "setApprovalMode" | "setModel">>;
   private readonly laneScheduler?: LaneScheduler;
   private readonly lspClient?: LspClient;
+  private readonly lazyLspManager?: LazyLspManager;
   private readonly checkpointManager?: CheckpointManagerLike;
+  private readonly store?: SessionStoreLike;
+  private readonly tree?: TranscriptTreeLike;
+  private readonly getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
   private readonly onPrompt?: (ctx: AcpPromptContext) => Promise<AcpPromptResult>;
   private readonly onRewind?: (
     ctx: AcpRewindContext,
@@ -297,7 +310,22 @@ export class AcpAdapter {
     PendingClientRequest
   >();
   private readonly lspDocVersions = new Map<string, number>();
-  private lastTurnDiagnostics = new Map<string, AcpTurnDiagnosticsEntry>();
+  private readonly lastTurnDiagnosticsBySession = new Map<
+    SessionId,
+    Map<string, AcpTurnDiagnosticsEntry>
+  >();
+  private mostRecentDiagnosticsSessionId: SessionId | null = null;
+  private readonly sessionStreamState = new Map<
+    SessionId,
+    {
+      textStreamMode: "none" | "v2" | "legacy";
+      thinkingStreamMode: "none" | "v2" | "legacy";
+      startedToolCallIds: Set<string>;
+      completedToolCallIds: Set<string>;
+      emittedDiffKeys: Set<string>;
+      emittedPlanItemIds: Set<string>;
+    }
+  >();
   private lifecycleUnsub: Unsubscribe | null = null;
   private readonly pendingTasks = new Set<Promise<void>>();
   private readonly closeResolvers: Array<() => void> = [];
@@ -310,7 +338,11 @@ export class AcpAdapter {
     this.engine = options.engine;
     this.laneScheduler = options.laneScheduler;
     this.lspClient = options.lspClient;
+    this.lazyLspManager = options.lazyLspManager;
     this.checkpointManager = options.checkpointManager;
+    this.store = options.store;
+    this.tree = options.tree;
+    this.getTree = options.getTree;
     this.onPrompt = options.onPrompt;
     this.onRewind = options.onRewind;
     this.onDiffResolve = options.onDiffResolve;
@@ -324,10 +356,20 @@ export class AcpAdapter {
     this.onShutdown = options.onShutdown;
   }
 
-  /** Returns diagnostics collected during the most recent `session/prompt` turn. */
-  getLastTurnDiagnostics(): Record<string, AcpTurnDiagnosticsEntry> {
+  /** Returns diagnostics collected during the most recent `session/prompt` turn (optionally scoped to `sessionId`). */
+  getLastTurnDiagnostics(
+    sessionId?: SessionId,
+  ): Record<string, AcpTurnDiagnosticsEntry> {
+    const targetId = sessionId ?? this.mostRecentDiagnosticsSessionId;
+    if (!targetId) {
+      return {};
+    }
+    const map = this.lastTurnDiagnosticsBySession.get(targetId);
+    if (!map) {
+      return {};
+    }
     const out: Record<string, AcpTurnDiagnosticsEntry> = {};
-    for (const [uri, entry] of this.lastTurnDiagnostics.entries()) {
+    for (const [uri, entry] of map.entries()) {
       out[uri] = {
         uri: entry.uri,
         summary: entry.summary,
@@ -335,6 +377,35 @@ export class AcpAdapter {
       };
     }
     return out;
+  }
+
+  private getOrResetStreamState(sessionId: SessionId, reset = false) {
+    let state = this.sessionStreamState.get(sessionId);
+    if (!state) {
+      state = {
+        textStreamMode: "none",
+        thinkingStreamMode: "none",
+        startedToolCallIds: new Set(),
+        completedToolCallIds: new Set(),
+        emittedDiffKeys: new Set(),
+        emittedPlanItemIds: new Set(),
+      };
+      if (this.sessionStreamState.size >= 500) {
+        const oldest = this.sessionStreamState.keys().next().value;
+        if (oldest !== undefined) {
+          this.sessionStreamState.delete(oldest);
+        }
+      }
+      this.sessionStreamState.set(sessionId, state);
+    } else if (reset) {
+      state.textStreamMode = "none";
+      state.thinkingStreamMode = "none";
+      state.startedToolCallIds.clear();
+      state.completedToolCallIds.clear();
+      state.emittedDiffKeys.clear();
+      state.emittedPlanItemIds.clear();
+    }
+    return state;
   }
 
   /** Starts reading newline-delimited JSON-RPC 2.0 ACP requests from stdio. */
@@ -429,6 +500,9 @@ export class AcpAdapter {
 
     if (this.lspClient) {
       await this.lspClient.shutdown();
+    }
+    if (this.lazyLspManager) {
+      await this.lazyLspManager.shutdownAll();
     }
 
     this.onShutdown?.();
@@ -826,7 +900,123 @@ export class AcpAdapter {
             createdAt: Date.now(),
           });
         }
-        return { sessionId };
+
+        const tree = this.getTree ? await this.getTree(sessionId) : this.tree;
+        let loadedTurns = 0;
+        if (tree) {
+          let headEntryId =
+            (await this.store?.getSession(sessionId))?.headEntryId ?? null;
+          if (!headEntryId) {
+            const treeWithLeaves = tree as TranscriptTreeLike & {
+              getLeaves?: () => MaybePromise<Array<{ id: string }>>;
+            };
+            const leaves = await treeWithLeaves.getLeaves?.();
+            if (leaves && leaves.length > 0) {
+              headEntryId = leaves[leaves.length - 1]?.id ?? null;
+            }
+          }
+          if (headEntryId) {
+            let entries: readonly {
+              id: string;
+              timestamp: number;
+              data: Record<string, unknown>;
+            }[] = [];
+            try {
+              entries = await tree.getBranch(headEntryId);
+            } catch {
+              entries = [];
+            }
+            const turns = hydrateTurnsFromJsonlEntries(sessionId, entries);
+            loadedTurns = turns.length;
+            for (const turn of turns) {
+              for (const item of turn.items) {
+                switch (item.kind) {
+                  case "user_message":
+                    if (item.text.length > 0) {
+                      this.sendNotification("session/update", {
+                        sessionId,
+                        update: {
+                          sessionUpdate: "user_message_chunk",
+                          itemId: item.id,
+                          content: { type: "text", text: item.text },
+                        },
+                      });
+                    }
+                    break;
+                  case "reasoning": {
+                    const thought = item.raw || item.summary;
+                    if (thought.length > 0) {
+                      this.sendNotification("session/update", {
+                        sessionId,
+                        update: {
+                          sessionUpdate: "agent_thought_chunk",
+                          itemId: item.id,
+                          content: { type: "text", text: thought },
+                        },
+                      });
+                    }
+                    break;
+                  }
+                  case "agent_message":
+                    if (item.text.length > 0) {
+                      this.sendNotification("session/update", {
+                        sessionId,
+                        update: {
+                          sessionUpdate: "agent_message_chunk",
+                          itemId: item.id,
+                          content: { type: "text", text: item.text },
+                        },
+                      });
+                    }
+                    break;
+                  case "tool_call":
+                    this.sendNotification("session/update", {
+                      sessionId,
+                      update: {
+                        sessionUpdate: "tool_call",
+                        itemId: item.id,
+                        toolCallId: item.toolCallId,
+                        title: item.toolName,
+                        status: "in_progress",
+                        rawInput: item.args,
+                      },
+                    });
+                    if (item.status !== "in_progress") {
+                      this.sendNotification("session/update", {
+                        sessionId,
+                        update: {
+                          sessionUpdate: "tool_call_update",
+                          itemId: item.id,
+                          toolCallId: item.toolCallId,
+                          title: item.toolName,
+                          status: item.status === "completed" ? "completed" : "failed",
+                          rawOutput: item.resultPreview ?? item.output,
+                          error: item.error,
+                        },
+                      });
+                    }
+                    break;
+                  case "plan":
+                    this.sendNotification("session/update", {
+                      sessionId,
+                      update: {
+                        sessionUpdate: "plan",
+                        itemId: item.id,
+                        entries: item.steps.map((s, idx) => ({
+                          id: String(idx),
+                          content: s.title,
+                          status: s.status,
+                        })),
+                      },
+                    });
+                    break;
+                }
+              }
+            }
+          }
+        }
+
+        return loadedTurns > 0 ? { sessionId, loadedTurns } : { sessionId };
       }
 
       case "session/prompt": {
@@ -1095,7 +1285,16 @@ export class AcpAdapter {
     try {
       const execute = async (): Promise<AcpPromptResult> => {
         this.activePromptSessions.add(sessionId);
-        this.lastTurnDiagnostics = new Map();
+        this.getOrResetStreamState(sessionId, true);
+        const turnDiagnostics = new Map<string, AcpTurnDiagnosticsEntry>();
+        if (this.lastTurnDiagnosticsBySession.size >= 200) {
+          const oldest = this.lastTurnDiagnosticsBySession.keys().next().value;
+          if (oldest !== undefined && oldest !== sessionId) {
+            this.lastTurnDiagnosticsBySession.delete(oldest);
+          }
+        }
+        this.lastTurnDiagnosticsBySession.set(sessionId, turnDiagnostics);
+        this.mostRecentDiagnosticsSessionId = sessionId;
         const turnTouchedUris = new Set<string>();
         let syncingLspUri: string | null = null;
         let emittedForSyncingUri = false;
@@ -1106,7 +1305,7 @@ export class AcpAdapter {
         ) => {
           const summary = this.lspClient?.getDiagnosticsSummary(uri) ?? "";
           const cloned = [...diagnostics];
-          this.lastTurnDiagnostics.set(uri, {
+          turnDiagnostics.set(uri, {
             uri,
             summary,
             diagnostics: cloned,
@@ -1136,6 +1335,7 @@ export class AcpAdapter {
             })
           : null;
 
+        this.getOrResetStreamState(sessionId, true);
         const unsub: Unsubscribe = this.eventBus.subscribe(
           { type: "*", sessionId },
           (event: HarnessEvent) => {
@@ -1174,6 +1374,31 @@ export class AcpAdapter {
               } finally {
                 syncingLspUri = null;
               }
+            } else if (event.type === "diff.proposed" && this.lazyLspManager) {
+              const uri = toFileUri(session.workspaceDir, event.path);
+              void this.lazyLspManager
+                .notifyFileEditedAndCollectErrors(event.path, event.after, {
+                  workspaceDir: session.workspaceDir,
+                })
+                .then((res) => {
+                  if (res.available && res.diagnostics.length > 0) {
+                    const mapped: LspDiagnostic[] = res.diagnostics.map((d) => ({
+                      severity: (d.severity === 1 || d.severity === 2 || d.severity === 3 || d.severity === 4
+                        ? d.severity
+                        : 1) as LspDiagnostic["severity"],
+                      message: d.message,
+                      source: d.source,
+                      range: {
+                        start: { line: Math.max(0, d.line - 1), character: Math.max(0, d.column - 1) },
+                        end: { line: Math.max(0, d.line - 1), character: Math.max(0, d.column) },
+                      },
+                    }));
+                    recordAndEmitDiagnostics(uri, mapped);
+                  }
+                })
+                .catch(() => {
+                  // Graceful no-op degradation when LSP server is unavailable
+                });
             }
           },
         );
@@ -1256,8 +1481,19 @@ export class AcpAdapter {
     sessionId: SessionId,
     event: HarnessEvent,
   ): void {
+    const streamState = this.getOrResetStreamState(sessionId);
+
     switch (event.type) {
+      case "turn.started": {
+        this.getOrResetStreamState(sessionId, true);
+        return;
+      }
+
       case "text.delta": {
+        if (streamState.textStreamMode === "v2") {
+          return;
+        }
+        streamState.textStreamMode = "legacy";
         this.sendNotification("session/update", {
           sessionId,
           update: {
@@ -1272,6 +1508,10 @@ export class AcpAdapter {
       }
 
       case "thinking.delta": {
+        if (streamState.thinkingStreamMode === "v2") {
+          return;
+        }
+        streamState.thinkingStreamMode = "legacy";
         this.sendNotification("session/update", {
           sessionId,
           update: {
@@ -1286,6 +1526,10 @@ export class AcpAdapter {
       }
 
       case "tool.call_started": {
+        if (streamState.startedToolCallIds.has(event.toolCallId)) {
+          return;
+        }
+        streamState.startedToolCallIds.add(event.toolCallId);
         this.sendNotification("session/update", {
           sessionId,
           update: {
@@ -1300,6 +1544,10 @@ export class AcpAdapter {
       }
 
       case "tool.call_completed": {
+        if (streamState.completedToolCallIds.has(event.toolCallId)) {
+          return;
+        }
+        streamState.completedToolCallIds.add(event.toolCallId);
         this.sendNotification("session/update", {
           sessionId,
           update: {
@@ -1315,6 +1563,11 @@ export class AcpAdapter {
       }
 
       case "diff.proposed": {
+        const diffKey = `${event.turnId ?? ""}::${event.path}`;
+        if (streamState.emittedDiffKeys.has(diffKey)) {
+          return;
+        }
+        streamState.emittedDiffKeys.add(diffKey);
         this.sendNotification("session/update", {
           sessionId,
           update: {
@@ -1351,6 +1604,138 @@ export class AcpAdapter {
             targetCheckpointId: event.targetCheckpointId,
             scope: event.scope,
             newHeadEntryId: event.newHeadEntryId,
+          },
+        });
+        return;
+      }
+
+      case "item.delta": {
+        if (event.field === "text") {
+          if (streamState.textStreamMode === "legacy") {
+            return;
+          }
+          streamState.textStreamMode = "v2";
+          this.sendNotification("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              itemId: event.itemId,
+              content: {
+                type: "text",
+                text: event.delta,
+              },
+            },
+          });
+        } else if (event.field === "summary" || event.field === "raw") {
+          if (streamState.thinkingStreamMode === "legacy") {
+            return;
+          }
+          streamState.thinkingStreamMode = "v2";
+          this.sendNotification("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              itemId: event.itemId,
+              content: {
+                type: "text",
+                text: event.delta,
+              },
+            },
+          });
+        }
+        return;
+      }
+
+      case "item.started": {
+        const item = event.item;
+        if (item.kind === "tool_call") {
+          if (streamState.startedToolCallIds.has(item.toolCallId)) {
+            return;
+          }
+          streamState.startedToolCallIds.add(item.toolCallId);
+          this.sendNotification("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              itemId: item.id,
+              toolCallId: item.toolCallId,
+              title: item.toolName,
+              status: "in_progress",
+              rawInput: item.args,
+            },
+          });
+        } else if (item.kind === "plan") {
+          if (streamState.emittedPlanItemIds.has(item.id)) {
+            return;
+          }
+          streamState.emittedPlanItemIds.add(item.id);
+          this.sendNotification("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "plan",
+              itemId: item.id,
+              entries: item.steps.map((s, idx) => ({
+                id: String(idx),
+                content: s.title,
+                status: s.status,
+              })),
+            },
+          });
+        }
+        return;
+      }
+
+      case "item.completed": {
+        const item = event.item;
+        if (item.kind === "tool_call") {
+          if (!streamState.completedToolCallIds.has(item.toolCallId)) {
+            streamState.completedToolCallIds.add(item.toolCallId);
+            this.sendNotification("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                itemId: item.id,
+                toolCallId: item.toolCallId,
+                title: item.toolName,
+                status: item.status === "completed" ? "completed" : "failed",
+                rawOutput: item.resultPreview ?? item.output,
+                error: item.error,
+              },
+            });
+          }
+          if (item.diff) {
+            const diffKey = `${item.turnId ?? ""}::${item.diff.path}`;
+            if (!streamState.emittedDiffKeys.has(diffKey)) {
+              streamState.emittedDiffKeys.add(diffKey);
+              this.sendNotification("session/update", {
+                sessionId,
+                update: {
+                  sessionUpdate: "diff_preview",
+                  itemId: item.id,
+                  path: item.diff.path,
+                  unifiedDiff: item.diff.unifiedDiff,
+                  hunks: item.diff.hunks,
+                  before: item.diff.before,
+                  after: item.diff.after,
+                  turnId: item.turnId,
+                },
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      case "turn.plan_updated": {
+        this.sendNotification("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "plan",
+            entries: event.steps.map((s, idx) => ({
+              id: String(idx),
+              content: s.title,
+              status: s.status,
+            })),
           },
         });
         return;

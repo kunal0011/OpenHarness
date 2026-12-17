@@ -25,13 +25,16 @@ import {
 } from "@harness/sandbox";
 import { EtagConflictError, SqliteStore } from "@harness/storage";
 
-function openWs(url: string): Promise<{
+function openWs(url: string, token?: string): Promise<{
   ws: WebSocket;
   nextMessage: () => Promise<Record<string, unknown>>;
   close: () => void;
 }> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(
+      url,
+      token ? ["harness-v1", `bearer.${token}`] : undefined,
+    );
     const queue: Array<Record<string, unknown>> = [];
     const waiters: Array<(msg: Record<string, unknown>) => void> = [];
 
@@ -112,10 +115,24 @@ describe("E2E Multiplayer Space full-stack flow", () => {
     servers.push(gateway);
     const gwInfo = await gateway.start();
 
-    // 1. Provision Space + RBAC members via /api/spaces HTTP routes
-    const createRes = await fetch(`${gwInfo.url}/api/spaces`, {
+    // 1. Provision Space + RBAC members via /api/spaces HTTP routes (unauthenticated rejected 401)
+    const unauthCreateRes = await fetch(`${gwInfo.url}/api/spaces`, {
       method: "POST",
       headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        spaceId: "space-e2e-unauth",
+        name: "Unauthorized",
+        ownerId: "user-owner",
+      }),
+    });
+    expect(unauthCreateRes.status).toBe(401);
+
+    const createRes = await fetch(`${gwInfo.url}/api/spaces`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer jwt-owner",
+      },
       body: JSON.stringify({
         spaceId: "space-e2e-multi",
         name: "Platform Architecture",
@@ -144,7 +161,10 @@ describe("E2E Multiplayer Space full-stack flow", () => {
         `${gwInfo.url}/api/spaces/space-e2e-multi/members`,
         {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer jwt-owner",
+          },
           body: JSON.stringify({ userId, role }),
         },
       );
@@ -153,9 +173,10 @@ describe("E2E Multiplayer Space full-stack flow", () => {
 
     // 2. Multiplayer /ws RoomActor: CRDT convergence, viewer blocked, TTL lease fencing, conflict_preview, HITL
     const wsUrl = gwInfo.url.replace("http://", "ws://") + "/ws";
-    const editorAClient = await openWs(wsUrl);
-    const editorBClient = await openWs(wsUrl);
-    const viewerClient = await openWs(wsUrl);
+    await expect(openWs(wsUrl)).rejects.toThrow();
+    const editorAClient = await openWs(wsUrl, "jwt-editor-a");
+    const editorBClient = await openWs(wsUrl, "jwt-editor-b");
+    const viewerClient = await openWs(wsUrl, "jwt-viewer");
     await editorAClient.nextMessage();
     await editorBClient.nextMessage();
     await viewerClient.nextMessage();
@@ -280,7 +301,7 @@ describe("E2E Multiplayer Space full-stack flow", () => {
       unifiedDiff: "@@ -1 +1 @@\n-old\n+newA",
       hunks: [],
     });
-    expect(patch1).toEqual({ status: "applied", newRevision: 2 });
+    expect(patch1).toEqual({ status: "applied", newRevision: 2, content: "newA\n" });
 
     const patch2 = room.submitStagedPatch({
       actor: editorBIdentity,
@@ -297,7 +318,7 @@ describe("E2E Multiplayer Space full-stack flow", () => {
     viewerClient.close();
 
     // 3. EgressProxy: SSRF 169.254.169.254 blocked + host-bound harness_ph_ swap + response scrub
-    const spaceBlueprint = spaceManager.getSpace("space-e2e-multi")!;
+    const spaceBlueprint = (await spaceManager.getSpace("space-e2e-multi"))!;
     const placeholderRegistry = new PlaceholderRegistry();
     const realToken = "ghp_e2e_secret_github_token_999999";
     const tokenVault: TokenVaultLike = {
@@ -358,7 +379,7 @@ describe("E2E Multiplayer Space full-stack flow", () => {
 
     // 4. SharedArtifactManager: RBAC ∩ ReBAC ACL isolation + etag + dual-identity audit_log
     const artifactManager = new SharedArtifactManager({ store });
-    const ownerDoc = artifactManager.writeArtifact({
+    const ownerDoc = await artifactManager.writeArtifact({
       spaceId: "space-e2e-multi",
       path: "vault/board-notes.md",
       content: "Confidential acquisition target: Acme Corp",
@@ -370,7 +391,7 @@ describe("E2E Multiplayer Space full-stack flow", () => {
     });
     expect(ownerDoc.etag).toBeTruthy();
 
-    const memberDoc = artifactManager.writeArtifact({
+    const memberDoc = await artifactManager.writeArtifact({
       spaceId: "space-e2e-multi",
       path: "rfcs/platform.md",
       content: "Architecture notes with sk-leakedsecret1234567890abcdef",
@@ -387,7 +408,7 @@ describe("E2E Multiplayer Space full-stack flow", () => {
     expect(memberDoc.content).not.toContain("sk-leakedsecret1234567890abcdef");
 
     // Stale etag fails
-    expect(() =>
+    await expect(
       artifactManager.writeArtifact({
         spaceId: "space-e2e-multi",
         path: "rfcs/platform.md",
@@ -397,20 +418,20 @@ describe("E2E Multiplayer Space full-stack flow", () => {
         actorType: "human",
         onBehalfOfUserId: "user-editor-a",
       }),
-    ).toThrow(EtagConflictError);
+    ).rejects.toThrow(EtagConflictError);
 
     // CoderAgent acting for viewer cannot see owner or member artifacts
     const viewerAgentPerms = evaluateEffectivePermissions("CoderAgent", "viewer");
     expect(viewerAgentPerms.write).toBe(false);
     expect(
-      artifactManager.searchArtifacts({
+      await artifactManager.searchArtifacts({
         spaceId: "space-e2e-multi",
         allowedAclTags: viewerAgentPerms.aclTags,
         query: "Acme",
       }),
     ).toEqual([]);
     expect(
-      artifactManager.readArtifact({
+      await artifactManager.readArtifact({
         spaceId: "space-e2e-multi",
         path: "vault/board-notes.md",
         allowedAclTags: viewerAgentPerms.aclTags,
@@ -418,7 +439,7 @@ describe("E2E Multiplayer Space full-stack flow", () => {
     ).toBeNull();
 
     // Dual-identity audit log verified
-    const audits = artifactManager.listAuditTrail("space-e2e-multi");
+    const audits = await artifactManager.listAuditTrail("space-e2e-multi");
     const agentAudit = audits.find((a) => a.actorAgentId === "coder-agent-e2e");
     expect(agentAudit).toBeDefined();
     expect(agentAudit!.onBehalfOfUserId).toBe("user-editor-a");

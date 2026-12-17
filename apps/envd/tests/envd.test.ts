@@ -37,7 +37,10 @@ interface WsFrame {
 
 function connectWs(url: string, headers?: Record<string, string>): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, headers ? { headers } : undefined);
+    const ws = new WebSocket(
+      url,
+      headers ? ({ headers } as unknown as string[]) : undefined,
+    );
     const onOpen = () => {
       cleanup();
       resolve(ws);
@@ -346,6 +349,66 @@ describe("EnvdServer", () => {
       }),
     ).rejects.toThrow();
     expect(existsSync(conflictTokenPath)).toBe(true);
+
+    // Empty token file fails closed
+    const emptyTokenPath = join(workspaceDir, "empty.token");
+    writeFileSync(emptyTokenPath, "   \n", "utf8");
+    await expect(
+      bootstrapFromTokenFile(emptyTokenPath, {
+        workspaceDir,
+        port: 0,
+      }),
+    ).rejects.toThrow();
+  });
+
+  test("isolates pty.output by ownerClientId when multiple clients connect without sessionId", async () => {
+    const workspaceDir = makeTempDir();
+    const server = new EnvdServer({
+      token: "client-iso-token",
+      workspaceDir,
+      port: 0,
+    });
+    await server.start();
+    activeServers.push(server);
+
+    const ws1 = await connectWs(`ws://127.0.0.1:${server.port}`, {
+      Authorization: "Bearer client-iso-token",
+    });
+    const ws2 = await connectWs(`ws://127.0.0.1:${server.port}`, {
+      Authorization: "Bearer client-iso-token",
+    });
+
+    const frames1: WsFrame[] = [];
+    const frames2: WsFrame[] = [];
+    ws1.addEventListener("message", (ev) => {
+      frames1.push(JSON.parse(String(ev.data)) as WsFrame);
+    });
+    ws2.addEventListener("message", (ev) => {
+      frames2.push(JSON.parse(String(ev.data)) as WsFrame);
+    });
+
+    ws1.send(
+      JSON.stringify({
+        type: "exec",
+        id: "c1-exec",
+        cmd: "printf 'only-for-client-1'",
+      }),
+    );
+
+    await waitFor(
+      () => frames1.some((f) => f.type === "pty.exit" && f.id === "c1-exec"),
+      3000,
+    );
+    expect(
+      frames1
+        .filter((f) => f.type === "pty.output" && f.id === "c1-exec")
+        .map((f) => f.data ?? "")
+        .join(""),
+    ).toContain("only-for-client-1");
+    expect(frames2.some((f) => f.id === "c1-exec")).toBe(false);
+
+    ws1.close();
+    ws2.close();
   });
 });
 

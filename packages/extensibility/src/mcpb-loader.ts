@@ -13,7 +13,12 @@ import { z } from "zod";
 import type { McpServerConfig } from "./mcp-manager";
 import { UserConfigOptionSchema } from "./schemas";
 import type { TokenVault } from "./token-vault";
-import { verifySha256 } from "./trust-policy";
+import {
+  verifyEd25519Signature,
+  verifySha256,
+  verifySigstoreBundle,
+  type VerifySigstoreBundleOptions,
+} from "./trust-policy";
 
 /** Error thrown when an archive entry, symlink, or manifest path escapes the bundle install root. */
 export class ZipSlipError extends Error {
@@ -57,6 +62,20 @@ export interface McpbUnpackOptions {
   userConfigValues?: Record<string, unknown>;
   tokenVault?: TokenVault;
   expectedSha256?: string;
+  /** Optional Ed25519 signature (base64 or hex) over the bundle archive bytes. */
+  signature?: string;
+  /** PEM-encoded Ed25519/ECDSA public key used to verify `signature` or Sigstore bundle. */
+  publicKeyPem?: string;
+  /** Optional Sigstore bundle object (or JSON string) verifying the archive bytes. */
+  sigstoreBundle?: unknown;
+  /** Optional custom Sigstore verifier hook (e.g. Cosign/Fulcio/Rekor verifier). */
+  sigstoreVerifier?: (archiveBytes: Uint8Array, bundle: unknown) => Promise<boolean> | boolean;
+  /** Trusted Sigstore root CA PEM or custom root verifier for X.509 bundle verification. */
+  trustedRoot?: VerifySigstoreBundleOptions["trustedRoot"];
+  /** Explicitly opt in to trusting self-signed key material embedded inside an untrusted Sigstore bundle. */
+  allowSelfSignedBundle?: boolean;
+  /** When true, fail closed if no valid Ed25519 or Sigstore signature is present. */
+  requireSignature?: boolean;
   extractor?: (archive: string, dest: string) => Promise<void>;
 }
 
@@ -328,6 +347,8 @@ export class McpbLoader {
       }
     }
 
+    await this.verifyBundleSignature(archivePath, archiveBytes, opts);
+
     mkdirSync(destDir, { recursive: true });
     const realDest = realpathSync(destDir);
 
@@ -454,5 +475,99 @@ export class McpbLoader {
       serverConfig,
       installDir: realDest,
     };
+  }
+
+  private async verifyBundleSignature(
+    archivePath: string,
+    archiveBytes: Uint8Array,
+    opts?: McpbUnpackOptions,
+  ): Promise<void> {
+    const sidecarSigPath = `${archivePath}.sig`;
+    const sidecarPubPath = `${archivePath}.pub`;
+    const sidecarSigstoreJsonPath = `${archivePath}.sigstore.json`;
+    const sidecarSigstorePath = `${archivePath}.sigstore`;
+
+    const hasInlineEd25519 = opts?.signature !== undefined;
+    const hasSidecarEd25519 = existsSync(sidecarSigPath);
+    const hasInlineSigstore = opts?.sigstoreBundle !== undefined;
+    const hasSidecarSigstore =
+      existsSync(sidecarSigstoreJsonPath) || existsSync(sidecarSigstorePath);
+
+    const hasAnySignatureMetadata =
+      hasInlineEd25519 ||
+      hasSidecarEd25519 ||
+      hasInlineSigstore ||
+      hasSidecarSigstore;
+
+    if (!hasAnySignatureMetadata) {
+      if (opts?.requireSignature) {
+        throw new Error(
+          `Signature verification required for MCP bundle '${archivePath}', but no Ed25519 or Sigstore signature metadata was provided`,
+        );
+      }
+      return;
+    }
+
+    if (hasInlineSigstore || hasSidecarSigstore) {
+      let bundle: unknown = opts?.sigstoreBundle;
+      if (bundle === undefined) {
+        const bundleFile = existsSync(sidecarSigstoreJsonPath)
+          ? sidecarSigstoreJsonPath
+          : sidecarSigstorePath;
+        try {
+          bundle = JSON.parse(readFileSync(bundleFile, "utf8")) as unknown;
+        } catch (err) {
+          throw new Error(
+            `Failed to parse Sigstore bundle for '${archivePath}': ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } else if (typeof bundle === "string") {
+        try {
+          bundle = JSON.parse(bundle) as unknown;
+        } catch (err) {
+          throw new Error(
+            `Invalid Sigstore bundle JSON for '${archivePath}': ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      const fallbackPub =
+        opts?.publicKeyPem ??
+        (existsSync(sidecarPubPath) ? readFileSync(sidecarPubPath, "utf8") : undefined);
+
+      const ok = opts?.sigstoreVerifier
+        ? await opts.sigstoreVerifier(archiveBytes, bundle)
+        : verifySigstoreBundle(archiveBytes, bundle, {
+            publicKeyPem: fallbackPub,
+            trustedRoot: opts?.trustedRoot,
+            allowSelfSignedBundle: opts?.allowSelfSignedBundle,
+          });
+
+      if (!ok) {
+        throw new Error(
+          `Sigstore signature verification failed for MCP bundle '${archivePath}'`,
+        );
+      }
+      return;
+    }
+
+    // Ed25519 verification
+    const signature =
+      opts?.signature ?? readFileSync(sidecarSigPath, "utf8").trim();
+    const publicKeyPem =
+      opts?.publicKeyPem ??
+      (existsSync(sidecarPubPath) ? readFileSync(sidecarPubPath, "utf8") : undefined);
+
+    if (!publicKeyPem) {
+      throw new Error(
+        `Ed25519 signature verification failed for MCP bundle '${archivePath}': missing public key`,
+      );
+    }
+
+    if (!verifyEd25519Signature(archiveBytes, signature, publicKeyPem)) {
+      throw new Error(
+        `Ed25519 signature verification failed for MCP bundle '${archivePath}'`,
+      );
+    }
   }
 }

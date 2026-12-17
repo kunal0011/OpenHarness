@@ -1,6 +1,8 @@
 export * from "./types";
 export * from "./event-bus";
 export * from "./lane-scheduler";
+export * from "./session-runtime-registry";
+export * from "./task-registry";
 export * from "./memory";
 export * from "./compaction";
 export * from "./model-registry";
@@ -8,3 +10,7 @@ export * from "./agent-engine";
 export * from "./spaces";
 export * from "./shared-artifacts";
 export * from "./auto-dream";
+export * from "./think-parser";
+export * from "./slash-commands";
+export * from "./mention-resolver";
+export * from "./daemon-discovery";

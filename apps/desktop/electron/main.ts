@@ -15,7 +15,8 @@ import {
   shell,
   type MenuItemConstructorOptions,
 } from "electron";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   DaemonSupervisor,
@@ -37,6 +38,11 @@ import { WorkspaceWatcher } from "./workspace-watcher";
 
 const windows = new Set<BrowserWindow>();
 const windowWorkspaceOverrides = new Map<number, string>();
+const windowWatchers = new Map<number, WorkspaceWatcher>();
+const windowCloseGuards = new Map<
+  number,
+  { confirmBeforeExit: boolean; hasActiveTurn: boolean }
+>();
 let primaryWindow: BrowserWindow | null = null;
 let supervisor: DaemonSupervisor | null = null;
 let secretVault: SecretVault | null = null;
@@ -46,6 +52,34 @@ let tray: Tray | null = null;
 let pendingDeepLinks: InstallDeepLinkConfirmation[] = [];
 let registeredShortcut = "";
 let unreadBadges = 0;
+
+function stopAllWindowWatchers(): void {
+  workspaceWatcher?.stop();
+  for (const watcher of windowWatchers.values()) {
+    watcher.stop();
+  }
+  windowWatchers.clear();
+}
+
+async function hotReloadDaemonSecrets(): Promise<void> {
+  if (!supervisor || !secretVault) return;
+  const conn = supervisor.getConnectionInfo();
+  if (!conn.daemonUrl) return;
+  const env = secretVault.resolveEnvOverrides();
+  try {
+    await fetch(`${conn.daemonUrl.replace(/\/+$/, "")}/api/secrets/reload`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(conn.daemonToken ? { authorization: `Bearer ${conn.daemonToken}` } : {}),
+        ...(conn.uiCapToken ? { "x-harness-ui-cap": conn.uiCapToken } : {}),
+      },
+      body: JSON.stringify({ env }),
+    });
+  } catch {
+    // Daemon may not yet expose /api/secrets/reload; vault persists for next restart
+  }
+}
 
 function resolveRepoRoot(): string {
   const envRoot = process.env.HARNESS_WORKSPACE_DIR?.trim();
@@ -437,8 +471,57 @@ function buildApplicationMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function isTrustedSenderUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const devRendererUrl = process.env.HARNESS_RENDERER_URL?.trim();
+  if (devRendererUrl) {
+    try {
+      const devOrigin = new URL(devRendererUrl).origin;
+      if (parsed.origin === devOrigin) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed HARNESS_RENDERER_URL
+    }
+  }
+  if (parsed.protocol === "file:") {
+    try {
+      const appDistDir = path.resolve(app.getAppPath(), "dist");
+      const filePath = path.resolve(decodeURIComponent(parsed.pathname));
+      return (
+        filePath === appDistDir ||
+        filePath.startsWith(`${appDistDir}${path.sep}`)
+      );
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function handleTrustedIpc<Args extends unknown[], Ret>(
+  channel: string,
+  handler: (event: Electron.IpcMainInvokeEvent, ...args: Args) => Ret | Promise<Ret>,
+): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    const senderUrl = event.senderFrame?.url;
+    if (!isTrustedSenderUrl(senderUrl)) {
+      throw new Error(`Untrusted IPC sender origin for "${channel}"`);
+    }
+    return handler(event, ...(args as Args));
+  });
+}
+
 function registerIpcHandlers(): void {
-  ipcMain.handle("daemon:connection", (event) => {
+  handleTrustedIpc("daemon:connection", (event) => {
     const base = supervisor?.getConnectionInfo();
     if (!base) return undefined;
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -446,9 +529,9 @@ function registerIpcHandlers(): void {
     return overrideDir ? { ...base, workspaceDir: overrideDir } : base;
   });
 
-  ipcMain.handle("daemon:logs", () => supervisor?.getLogs() ?? []);
+  handleTrustedIpc("daemon:logs", () => supervisor?.getLogs() ?? []);
 
-  ipcMain.handle("daemon:restart", async (_event, workspaceDir?: string) => {
+  handleTrustedIpc("daemon:restart", async (_event, workspaceDir?: string) => {
     if (!supervisor) {
       throw new Error("Daemon supervisor is not initialized");
     }
@@ -457,7 +540,7 @@ function registerIpcHandlers(): void {
     return next;
   });
 
-  ipcMain.handle("dialog:open-workspace", async (event) => {
+  handleTrustedIpc("dialog:open-workspace", async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const dialogOptions: Electron.OpenDialogOptions = {
       title: "Select Workspace Folder",
@@ -477,7 +560,7 @@ function registerIpcHandlers(): void {
     return chosen;
   });
 
-  ipcMain.handle("shell:open-external", async (_event, rawUrl: string) => {
+  handleTrustedIpc("shell:open-external", async (_event, rawUrl: string) => {
     if (
       typeof rawUrl === "string" &&
       (rawUrl.startsWith("https://") || rawUrl.startsWith("http://"))
@@ -488,7 +571,7 @@ function registerIpcHandlers(): void {
     return false;
   });
 
-  ipcMain.handle("window:info", (event) => {
+  handleTrustedIpc("window:info", (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     return {
       platform: process.platform,
@@ -498,7 +581,7 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle(
+  handleTrustedIpc(
     "window:control",
     (event, action: "minimize" | "maximize" | "close") => {
       const win = BrowserWindow.fromWebContents(event.sender);
@@ -512,30 +595,112 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle("window:new", async (_event, workspaceDir?: string) => {
+  handleTrustedIpc("window:new", async (_event, workspaceDir?: string) => {
     await createMainWindow({
       ...(workspaceDir ? { workspaceDir } : {}),
     });
   });
 
-  ipcMain.handle("workspace:recent", () => {
+  handleTrustedIpc("workspace:recent", () => {
     return windowState?.getRecentWorkspaces() ?? [];
   });
 
-  ipcMain.handle("workspace:add-recent", (_event, dir: string) => {
+  handleTrustedIpc("workspace:add-recent", (_event, dir: string) => {
     const updated = windowState?.addRecentWorkspace(dir) ?? [];
     refreshDockAndTrayMenus();
     return updated;
   });
 
-  ipcMain.handle("workspace:watch", (_event, workspaceDir: string) => {
+  handleTrustedIpc("workspace:watch", (event, workspaceDir: string) => {
     if (!workspaceDir || !existsSync(workspaceDir)) return;
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win && !win.isDestroyed()) {
+      const existing = windowWatchers.get(win.id);
+      const watcher = existing ?? new WorkspaceWatcher(350);
+      windowWatchers.set(win.id, watcher);
+      watcher.watch(workspaceDir, (change) => {
+        if (!win.isDestroyed()) {
+          win.webContents.send("workspace:fs-changed", change);
+        }
+      });
+      return;
+    }
     workspaceWatcher?.watch(workspaceDir, (change) => {
       broadcastAll("workspace:fs-changed", change);
     });
   });
 
-  ipcMain.handle("workspace:inspect-path", (_event, targetPath: string) => {
+  handleTrustedIpc(
+    "window:set-close-guard",
+    (
+      event,
+      payload: { confirmBeforeExit?: boolean; hasActiveTurn?: boolean },
+    ) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win) return;
+      windowCloseGuards.set(win.id, {
+        confirmBeforeExit: Boolean(payload?.confirmBeforeExit),
+        hasActiveTurn: Boolean(payload?.hasActiveTurn),
+      });
+    },
+  );
+
+  handleTrustedIpc("settings:updateOllamaHost", async (_event, host: string) => {
+    const trimmed = String(host ?? "").trim();
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { ok: false, error: "Ollama host must use http:// or https://" };
+      }
+    } catch {
+      return { ok: false, error: "Invalid Ollama host URL" };
+    }
+    const conn = supervisor?.getConnectionInfo();
+    if (!conn?.daemonUrl) {
+      return { ok: true };
+    }
+    try {
+      const res = await fetch(
+        `${conn.daemonUrl.replace(/\/+$/, "")}/api/models/ollama-host`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(conn.daemonToken
+              ? { authorization: `Bearer ${conn.daemonToken}` }
+              : {}),
+            ...(conn.uiCapToken
+              ? { "x-harness-ui-cap": conn.uiCapToken }
+              : {}),
+          },
+          body: JSON.stringify({ host: trimmed }),
+        },
+      );
+      return { ok: res.ok };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
+  handleTrustedIpc("keybindings:read", () => {
+    try {
+      const kbPath = path.join(os.homedir(), ".harness", "keybindings.json");
+      if (!existsSync(kbPath)) return null;
+      const raw = readFileSync(kbPath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
+  handleTrustedIpc("workspace:inspect-path", (_event, targetPath: string) => {
     if (!targetPath || !existsSync(targetPath)) return null;
     try {
       const st = statSync(targetPath);
@@ -549,43 +714,41 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle("secrets:list", () => ({
+  handleTrustedIpc("secrets:list", () => ({
     available: secretVault?.isEncryptionAvailable() ?? false,
     secrets: secretVault?.listStatus() ?? [],
   }));
 
-  ipcMain.handle("secrets:set", async (_event, envVar: string, value: string) => {
+  handleTrustedIpc("secrets:set", async (_event, envVar: string, value: string) => {
     if (!secretVault) {
       throw new Error("SecretVault unavailable");
     }
     const status = secretVault.setSecret(envVar, value);
-    // Restart supervised daemon so updated OS Keychain credentials take effect
-    if (supervisor) {
-      await supervisor.restart();
-      refreshDockAndTrayMenus();
-    }
+    // Hot-reload credentials into live daemon without killing active turns (E10-S03)
+    await hotReloadDaemonSecrets();
+    refreshDockAndTrayMenus();
     return status;
   });
 
-  ipcMain.handle("secrets:delete", async (_event, envVar: string) => {
+  handleTrustedIpc("secrets:delete", async (_event, envVar: string) => {
     if (!secretVault) return false;
     const removed = secretVault.deleteSecret(envVar);
-    if (removed && supervisor) {
-      await supervisor.restart();
+    if (removed) {
+      await hotReloadDaemonSecrets();
       refreshDockAndTrayMenus();
     }
     return removed;
   });
 
-  ipcMain.handle("shortcut:get", () => {
+  handleTrustedIpc("shortcut:get", () => {
     return windowState?.getGlobalShortcut() ?? DEFAULT_GLOBAL_SHORTCUT;
   });
 
-  ipcMain.handle("shortcut:set", (_event, accelerator: string) => {
+  handleTrustedIpc("shortcut:set", (_event, accelerator: string) => {
     return applyGlobalShortcut(accelerator);
   });
 
-  ipcMain.handle("theme:set", (_event, source: "dark" | "light" | "system") => {
+  handleTrustedIpc("theme:set", (_event, source: "dark" | "light" | "system") => {
     nativeTheme.themeSource = source;
     const bg = source === "light" ? "#f8fafc" : "#0a0a0d";
     for (const win of windows) {
@@ -595,7 +758,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle("native:notify", (event, payload: NativeNotificationPayload) => {
+  handleTrustedIpc("native:notify", (event, payload: NativeNotificationPayload) => {
     if (!Notification.isSupported()) return;
     const senderWin = BrowserWindow.fromWebContents(event.sender);
     const notif = new Notification({
@@ -619,7 +782,7 @@ function registerIpcHandlers(): void {
     notif.show();
   });
 
-  ipcMain.handle("native:progress", (event, progress: number) => {
+  handleTrustedIpc("native:progress", (event, progress: number) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return;
     if (progress < 0) {
@@ -632,7 +795,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle(
+  handleTrustedIpc(
     "native:reveal-in-finder",
     (_event, targetPath: string, workspaceDir?: string) => {
       const fullPath =
@@ -645,11 +808,11 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle("native:copy-clipboard", (_event, text: string) => {
+  handleTrustedIpc("native:copy-clipboard", (_event, text: string) => {
     clipboard.writeText(text);
   });
 
-  ipcMain.handle(
+  handleTrustedIpc(
     "native:file-context-menu",
     (event, payload: FileContextMenuPayload) => {
       const win = BrowserWindow.fromWebContents(event.sender);
@@ -718,8 +881,17 @@ async function createMainWindow(
   const iconPath = path.join(appRoot, "resources", "icons", "icon.png");
   const preloadPath = path.join(appRoot, "dist-electron", "preload.cjs");
 
+  const windowKey = options.workspaceDir
+    ? `ws:${path.resolve(options.workspaceDir)}`
+    : options.offsetIndex === 0 || windows.size === 0
+      ? "primary"
+      : `win:${options.offsetIndex ?? windows.size}`;
+
   const displays = screen.getAllDisplays().map((d) => d.workArea);
-  const saved = windowState?.load().bounds ?? { width: 1500, height: 940 };
+  const saved = windowState?.getWindowBounds(windowKey) ?? {
+    width: 1500,
+    height: 940,
+  };
   const clamped = clampBoundsToDisplays(saved, displays);
   const cascade = (options.offsetIndex ?? windows.size) * 28;
 
@@ -728,8 +900,8 @@ async function createMainWindow(
     height: clamped.height,
     ...(clamped.x !== undefined ? { x: clamped.x + cascade } : {}),
     ...(clamped.y !== undefined ? { y: clamped.y + cascade } : {}),
-    minWidth: 1024,
-    minHeight: 680,
+    minWidth: 560,
+    minHeight: 480,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#0a0a0d" : "#f8fafc",
     title: "Braid",
     show: false,
@@ -750,7 +922,7 @@ async function createMainWindow(
       nodeIntegration: false,
       sandbox: true,
       spellcheck: true,
-      webviewTag: true,
+      webviewTag: false,
     },
   });
 
@@ -770,7 +942,7 @@ async function createMainWindow(
     boundsTimer = setTimeout(() => {
       if (win.isDestroyed()) return;
       const b = win.getBounds();
-      windowState?.saveBounds({
+      windowState?.saveWindowBounds(windowKey, {
         x: b.x,
         y: b.y,
         width: b.width,
@@ -779,6 +951,28 @@ async function createMainWindow(
       });
     }, 300);
   };
+
+  win.on("close", (closeEvent) => {
+    const guard = windowCloseGuards.get(win.id);
+    if (guard?.confirmBeforeExit && guard.hasActiveTurn) {
+      const choice = dialog.showMessageBoxSync(win, {
+        type: "warning",
+        buttons: ["Keep Running", "Close Window"],
+        defaultId: 0,
+        cancelId: 0,
+        title: "Agent turn in progress",
+        message: "An agent turn is currently running in this window.",
+        detail: "Closing now will interrupt live updates in this view.",
+      });
+      if (choice === 0) {
+        closeEvent.preventDefault();
+        return;
+      }
+    }
+    windowWatchers.get(win.id)?.stop();
+    windowWatchers.delete(win.id);
+    windowCloseGuards.delete(win.id);
+  });
 
   win.on("resize", scheduleBoundsSave);
   win.on("move", scheduleBoundsSave);
@@ -894,14 +1088,14 @@ async function createMainWindow(
           for (let idx = 0; idx < prompts.length; idx += 1) {
             const prompt = prompts[idx]!;
             const existingCards = (await win.webContents.executeJavaScript(
-              `document.querySelectorAll('.message-card').length`,
+              `document.querySelectorAll('article.turn-block').length`,
             )) as number;
             if (idx > 0 || existingCards > 0) {
               win.webContents.send("menu:command", "new-thread");
               const emptyDeadline = Date.now() + 8_000;
               while (Date.now() < emptyDeadline) {
                 const count = (await win.webContents.executeJavaScript(
-                  `document.querySelectorAll('.message-card').length`,
+                  `document.querySelectorAll('article.turn-block').length`,
                 )) as number;
                 if (count === 0) break;
                 await sleep(150);
@@ -922,7 +1116,7 @@ async function createMainWindow(
             await sleep(100);
             const clicked = (await win.webContents.executeJavaScript(
               `(() => {
-                const btn = document.querySelector('button.btn-send');
+                const btn = document.querySelector('button.composer-send-icon-btn');
                 if (!btn || btn.disabled) return false;
                 btn.click();
                 return true;
@@ -937,14 +1131,14 @@ async function createMainWindow(
             while (Date.now() < turnDeadline) {
               settled = (await win.webContents.executeJavaScript(
                 `(() => {
-                  const cards = Array.from(document.querySelectorAll('.message-card.role-assistant'));
-                  const spinners = document.querySelectorAll('.streaming-placeholder').length;
-                  const stopBtn = document.querySelectorAll('button.btn-danger').length;
-                  const sysErr = document.querySelectorAll('.message-card.role-system').length;
+                  const cards = Array.from(document.querySelectorAll('article.turn-block .turn-block.is-assistant'));
+                  const spinners = document.querySelectorAll('.turn-live-header').length;
+                  const stopBtn = document.querySelectorAll('button.composer-stop-btn').length;
+                  const sysErr = document.querySelectorAll('.turn-error-banner').length;
                   if (sysErr > 0 && spinners === 0 && stopBtn === 0) return true;
                   if (cards.length === 0) return false;
                   const allHaveText = cards.every((c) => {
-                    const md = c.querySelector('.message-markdown');
+                    const md = c.querySelector('.turn-block-body');
                     return md && md.textContent && md.textContent.trim().length > 0;
                   });
                   return allHaveText && spinners === 0 && stopBtn === 0;
@@ -957,12 +1151,12 @@ async function createMainWindow(
             await sleep(600);
             const metrics = (await win.webContents.executeJavaScript(
               `(() => {
-                const cards = Array.from(document.querySelectorAll('.message-card.role-assistant'));
-                const workingSpinnerCount = document.querySelectorAll('.streaming-placeholder').length;
-                const systemErrorCount = document.querySelectorAll('.message-card.role-system').length;
-                const failedToolCount = document.querySelectorAll('.tool-icon-fail').length;
+                const cards = Array.from(document.querySelectorAll('article.turn-block .turn-block.is-assistant'));
+                const workingSpinnerCount = document.querySelectorAll('.turn-live-header').length;
+                const systemErrorCount = document.querySelectorAll('.turn-error-banner').length;
+                const failedToolCount = document.querySelectorAll('.command-card.is-failed, .status-glyph.is-error').length;
                 const assistantText = cards
-                  .map((c) => (c.querySelector('.message-markdown')?.textContent ?? '').trim())
+                  .map((c) => (c.querySelector('.turn-block-body')?.textContent ?? '').trim())
                   .join('\\n---\\n');
                 return {
                   assistantCardCount: cards.length,
@@ -997,12 +1191,12 @@ async function createMainWindow(
           if (process.env.HARNESS_ELECTRON_VERIFY_DOT_SWITCH === "1") {
             dotSwitchVerified = false;
             const initialSidebarCount = (await win.webContents.executeJavaScript(
-              `document.querySelectorAll('.sidebar-panel .project-session-list .session-item').length`,
+              `document.querySelectorAll('.sidebar .project-session-list .thread-row').length`,
             )) as number;
 
             const clickedPlus = (await win.webContents.executeJavaScript(
               `(() => {
-                const plus = document.querySelector('.sidebar-panel .project-new-btn');
+                const plus = document.querySelector('.sidebar .project-new-btn');
                 if (!plus) return false;
                 plus.click();
                 return true;
@@ -1015,8 +1209,8 @@ async function createMainWindow(
               while (Date.now() < waitPlusDeadline) {
                 const state = (await win.webContents.executeJavaScript(
                   `(() => ({
-                    sidebarCount: document.querySelectorAll('.sidebar-panel .project-session-list .session-item').length,
-                    msgCount: document.querySelectorAll('.message-card').length,
+                    sidebarCount: document.querySelectorAll('.sidebar .project-session-list .thread-row').length,
+                    msgCount: document.querySelectorAll('article.turn-block').length,
                   }))()`,
                 )) as { sidebarCount: number; msgCount: number };
                 if (state.sidebarCount === initialSidebarCount + 1 && state.msgCount === 0) {
@@ -1048,7 +1242,7 @@ async function createMainWindow(
                   await sleep(100);
                   const sent = (await win.webContents.executeJavaScript(
                     `(() => {
-                      const btn = document.querySelector('button.btn-send');
+                      const btn = document.querySelector('button.composer-send-icon-btn');
                       if (!btn || btn.disabled) return false;
                       btn.click();
                       return true;
@@ -1064,13 +1258,13 @@ async function createMainWindow(
                   while (Date.now() < fDeadline) {
                     fSettled = (await win.webContents.executeJavaScript(
                       `(() => {
-                        const cards = Array.from(document.querySelectorAll('.message-card.role-assistant'));
-                        const spinners = document.querySelectorAll('.streaming-placeholder').length;
-                        const stopBtn = document.querySelectorAll('button.btn-danger').length;
-                        const sysErr = document.querySelectorAll('.message-card.role-system').length;
+                        const cards = Array.from(document.querySelectorAll('article.turn-block .turn-block.is-assistant'));
+                        const spinners = document.querySelectorAll('.turn-live-header').length;
+                        const stopBtn = document.querySelectorAll('button.composer-stop-btn').length;
+                        const sysErr = document.querySelectorAll('.turn-error-banner').length;
                         if (cards.length < ${expectedCount}) return false;
                         const allHaveText = cards.every((c) => {
-                          const md = c.querySelector('.message-markdown');
+                          const md = c.querySelector('.turn-block-body');
                           return md && md.textContent && md.textContent.trim().length > 0;
                         });
                         return (allHaveText || sysErr > 0) && spinners === 0 && stopBtn === 0;
@@ -1099,12 +1293,12 @@ async function createMainWindow(
                     await sleep(500);
                     const layoutCheck = (await win.webContents.executeJavaScript(
                       `(() => {
-                        const sidebarTurnRailCount = document.querySelectorAll('.sidebar-panel .chat-turn-rail').length;
+                        const sidebarTurnRailCount = document.querySelectorAll('.sidebar .chat-turn-rail').length;
                         const dots = Array.from(document.querySelectorAll('.chat-pane .chat-turn-rail .thread-dot-btn'));
-                        const topbar = document.querySelector('.chat-topbar');
+                        const topbar = document.querySelector('.titlebar');
                         const chatPane = document.querySelector('.chat-pane');
                         const splitView = chatPane ? chatPane.closest('[class*="splitViewView"]') : null;
-                        const bottomPanel = document.querySelector('.bottom-panel');
+                        const bottomPanel = document.querySelector('.workbench-terminal-slot.is-open .bottom-dock, .workbench-terminal-slot.is-open');
                         const stage = document.querySelector('.chat-messages-stage');
                         const rail = document.querySelector('.chat-pane .chat-turn-rail');
                         const activeDot = document.querySelector('.chat-pane .chat-turn-rail .thread-dot-btn.is-active');
@@ -1133,7 +1327,7 @@ async function createMainWindow(
                         const gap12 = dot1Rect && dot2Rect ? dot2Rect.top - dot1Rect.top : 0;
                         const evenSpacingOk = verticalOk && Math.abs(gap12 - gap01) <= 2;
                         const halfWindowOk = Boolean(stageRect && railRect && railRect.height <= stageRect.height * 0.52);
-                        const topbarOk = Boolean(topbarRect && topbarRect.top >= 30 && topbarRect.top <= 90 && topbarRect.height >= 40);
+                        const topbarOk = Boolean(topbarRect && topbarRect.top >= 0 && topbarRect.top <= 90 && topbarRect.height >= 36);
                         const paneScrollOk = Boolean(chatPane && chatPane.scrollTop === 0 && (!splitView || splitView.scrollTop === 0));
                         const bottomOk = !bottomRect || Boolean(chatPaneRect && Math.abs(chatPaneRect.bottom - bottomRect.top) <= 10);
                         const dotOk = Boolean(dotRect && railRect && dotRect.top >= railRect.top - 2 && dotRect.bottom <= railRect.bottom + 2);
@@ -1268,19 +1462,9 @@ if (!gotSingleInstanceLock) {
   }
 
   app.on("web-contents-created", (_event, contents) => {
-    if (contents.getType() === "webview") {
-      contents.on("will-navigate", (navEvent, navUrl) => {
-        if (!navUrl.startsWith("http://") && !navUrl.startsWith("https://")) {
-          navEvent.preventDefault();
-        }
-      });
-      contents.setWindowOpenHandler(({ url }) => {
-        if (url.startsWith("https://") || url.startsWith("http://")) {
-          void shell.openExternal(url);
-        }
-        return { action: "deny" };
-      });
-    }
+    contents.on("will-attach-webview", (attachEvent) => {
+      attachEvent.preventDefault();
+    });
   });
 
   app.on("open-url", (event, url) => {
@@ -1298,7 +1482,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    nativeTheme.themeSource = "dark";
+    nativeTheme.themeSource = "light";
     const userDataDir = app.getPath("userData");
     windowState = new WindowStateStore(
       path.join(userDataDir, "window-state.json"),
@@ -1370,7 +1554,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("will-quit", () => {
-    workspaceWatcher?.stop();
+    stopAllWindowWatchers();
     globalShortcut.unregisterAll();
     tray?.destroy();
   });

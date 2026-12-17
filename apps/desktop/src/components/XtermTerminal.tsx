@@ -1,7 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Plus, RotateCw, TerminalSquare, Trash2, Wrench, FileText } from "lucide-react";
+import {
+  Plus,
+  RotateCw,
+  Send,
+  TerminalSquare,
+  Trash2,
+  X,
+} from "lucide-react";
 import type { WorkbenchThemeId } from "../lib/settings-store";
-import type { BottomTab, DaemonLogRecord, TerminalLogEntry } from "../lib/types";
+import type {
+  BottomTab,
+  DaemonLogRecord,
+  PtySummary,
+  TerminalLogEntry,
+} from "../lib/types";
+import { Icon } from "./Icon";
 
 export interface TerminalPreferences {
   theme?: WorkbenchThemeId;
@@ -11,35 +24,61 @@ export interface TerminalPreferences {
   scrollback?: number;
 }
 
+export interface AttachedTaskLog {
+  taskId: string;
+  title: string;
+  output: string;
+  status?: string;
+}
+
 export interface XtermTerminalProps {
+  visible?: boolean;
   activeTab: BottomTab;
-  getPtyWsUrl: (cols: number, rows: number, cwd?: string) => string;
-  toolEntries: readonly TerminalLogEntry[];
-  daemonLogs: readonly DaemonLogRecord[];
+  getPtyWsUrl: (cols: number, rows: number, cwd?: string, ptyId?: string) => string;
+  getPtyWsProtocols?: () => string[] | undefined;
+  toolEntries?: readonly TerminalLogEntry[];
+  daemonLogs?: readonly DaemonLogRecord[];
   workspaceDir?: string | null;
   preferences?: TerminalPreferences;
+  attachedTaskLog?: AttachedTaskLog | null;
+  onCreatePty?: (cwd?: string) => Promise<PtySummary | null>;
+  onRestartPty?: (ptyId: string) => Promise<boolean>;
+  onDeletePty?: (ptyId: string) => Promise<boolean>;
+  onSendSelectionToAgent?: (snippet: string) => void;
+  onCloseAttachedTask?: () => void;
   onChangeTab: (tab: BottomTab) => void;
+  onCloseDock?: () => void;
 }
 
 interface PtyTabSession {
   id: string;
   label: string;
+  remotePtyId?: string;
+  restartCount: number;
 }
 
 function SinglePtyInstance({
   tabId,
+  remotePtyId,
   active,
+  visible,
   getPtyWsUrl,
+  getPtyWsProtocols,
   workspaceDir,
-  restartCounter,
+  restartCount,
   preferences,
+  onSelectionChange,
 }: {
   tabId: string;
+  remotePtyId?: string;
   active: boolean;
-  getPtyWsUrl: (cols: number, rows: number, cwd?: string) => string;
+  visible: boolean;
+  getPtyWsUrl: (cols: number, rows: number, cwd?: string, ptyId?: string) => string;
+  getPtyWsProtocols?: () => string[] | undefined;
   workspaceDir?: string | null;
-  restartCounter: number;
+  restartCount: number;
   preferences?: TerminalPreferences;
+  onSelectionChange?: (selection: string) => void;
 }): React.JSX.Element {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const fitAddonRef = useRef<{ fit: () => void } | null>(null);
@@ -59,163 +98,144 @@ function SinglePtyInstance({
       import("@xterm/xterm"),
       import("@xterm/addon-fit"),
       import("@xterm/addon-web-links"),
-    ]).then(([{ Terminal }, { FitAddon }, { WebLinksAddon }]) => {
+    ]).then(([xtermMod, fitMod, linksMod]) => {
       if (disposed || !hostRef.current) return;
 
-      term = new Terminal({
+      const isLight = preferences?.theme === "daylight";
+      const terminal = new xtermMod.Terminal({
         cursorBlink: preferences?.cursorBlink ?? true,
         cursorStyle: preferences?.cursorStyle ?? "block",
-        fontSize: preferences?.fontSize ?? 12.5,
         scrollback: preferences?.scrollback ?? 5000,
-        lineHeight: 1.35,
+        fontSize: preferences?.fontSize ?? 12,
         fontFamily:
-          '"JetBrains Mono", "SF Mono", Menlo, Consolas, monospace',
-        theme:
-          preferences?.theme === "daylight"
-            ? {
-                background: "#f8fafc",
-                foreground: "#0f172a",
-                cursor: "#2563eb",
-                selectionBackground: "#bfdbfe",
-              }
-            : {
-                background: "#090c10",
-                foreground: "#e2e8f0",
-                cursor: "#60a5fa",
-                selectionBackground: "#2563eb44",
-              },
-        allowProposedApi: true,
+          '"JetBrains Mono Variable", "SF Mono", "JetBrains Mono", Menlo, monospace',
+        theme: isLight
+          ? {
+              background: "#f4f4f5",
+              foreground: "#18181b",
+              cursor: "#0f766e",
+              selectionBackground: "rgba(15, 118, 110, 0.22)",
+            }
+          : {
+              background: "#0a0b0d",
+              foreground: "#ecedef",
+              cursor: "#2dd4bf",
+              selectionBackground: "rgba(45, 212, 191, 0.24)",
+            },
       });
-      termRef.current = term;
-
-      const fitAddon = new FitAddon();
-      fitAddonRef.current = fitAddon;
-      term.loadAddon(fitAddon);
-      term.loadAddon(new WebLinksAddon());
-      term.open(hostRef.current);
-
+      const fitAddon = new fitMod.FitAddon();
+      terminal.loadAddon(fitAddon);
+      terminal.loadAddon(new linksMod.WebLinksAddon());
+      terminal.open(hostRef.current);
       try {
         fitAddon.fit();
       } catch {
-        // Ignore initial hidden container dimensions
+        // Ignore fit before layout
       }
 
-      const cols = term.cols || 80;
-      const rows = term.rows || 24;
-      const wsUrl = getPtyWsUrl(cols, rows);
-      ws = new WebSocket(wsUrl);
+      term = terminal;
+      termRef.current = terminal;
+      fitAddonRef.current = fitAddon;
+
+      terminal.onSelectionChange(() => {
+        const sel = terminal.getSelection();
+        onSelectionChange?.(sel);
+      });
+
+      const cols = Math.max(40, terminal.cols || 80);
+      const rows = Math.max(10, terminal.rows || 24);
+      const url = getPtyWsUrl(cols, rows, workspaceDir ?? undefined, remotePtyId);
+      const protocols = getPtyWsProtocols?.();
+      ws =
+        protocols && protocols.length > 0
+          ? new WebSocket(url, protocols)
+          : new WebSocket(url);
 
       ws.onopen = () => {
-        if (fitAddonRef.current && term) {
-          try {
-            fitAddonRef.current.fit();
-            ws?.send(
-              JSON.stringify({
-                type: "resize",
-                cols: term.cols,
-                rows: term.rows,
-              }),
-            );
-          } catch {
-            // Ignore fit error when collapsed
-          }
-        }
+        if (disposed) return;
+        terminal.focus();
       };
 
-      ws.onmessage = (ev) => {
+      ws.onmessage = (event) => {
+        if (disposed) return;
+        const raw = String(event.data);
         try {
-          const frame = JSON.parse(String(ev.data)) as Record<string, unknown>;
-          if (frame.type === "output" && typeof frame.data === "string") {
-            term?.write(frame.data);
-          } else if (frame.type === "exit") {
-            term?.writeln(
-              `\r\n\x1b[33m[Process exited with code ${String(frame.exitCode ?? 0)}]\x1b[0m`,
+          const parsed = JSON.parse(raw) as {
+            type?: string;
+            data?: string;
+            exitCode?: number;
+          };
+          if (
+            (parsed.type === "output" || parsed.type === "scrollback") &&
+            typeof parsed.data === "string"
+          ) {
+            terminal.write(parsed.data);
+          } else if (parsed.type === "exit") {
+            terminal.writeln(
+              `\r\n\x1b[90m[shell exited with code ${parsed.exitCode ?? 0}]\x1b[0m`,
             );
-          } else if (frame.type === "error" && typeof frame.message === "string") {
-            term?.writeln(`\r\n\x1b[31m[PTY Error: ${frame.message}]\x1b[0m`);
           }
         } catch {
-          term?.write(String(ev.data));
+          terminal.write(raw);
         }
       };
 
       ws.onerror = () => {
-        term?.writeln("\r\n\x1b[31m[Terminal WebSocket connection error]\x1b[0m");
+        if (!disposed) {
+          terminal.writeln(
+            "\r\n\x1b[33m[terminal connection error — click restart to reconnect]\x1b[0m",
+          );
+        }
       };
 
-      const dataDisp = term.onData((data) => {
+      terminal.onData((data) => {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "input", data }));
         }
       });
 
-      resizeObserver = new ResizeObserver(() => {
-        if (!term || !fitAddonRef.current) return;
-        try {
-          fitAddonRef.current.fit();
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: "resize",
-                cols: term.cols,
-                rows: term.rows,
-              }),
-            );
-          }
-        } catch {
-          // Ignore zero-size during collapse
+      terminal.onResize(({ cols: nextCols, rows: nextRows }) => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({ type: "resize", cols: nextCols, rows: nextRows }),
+          );
         }
       });
-      resizeObserver.observe(hostRef.current);
 
-      return () => {
-        dataDisp.dispose();
-      };
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(() => {
+          try {
+            fitAddon.fit();
+          } catch {
+            // Ignore hidden resize
+          }
+        });
+        resizeObserver.observe(hostRef.current);
+      }
     });
 
     return () => {
       disposed = true;
       resizeObserver?.disconnect();
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      // Detach cleanly without killing persistent daemon-owned PTYs when remotePtyId is set
+      if (ws) {
         try {
-          ws.send(JSON.stringify({ type: "kill" }));
           ws.close();
         } catch {
-          // Ignore
+          // Ignore close error
         }
       }
       term?.dispose();
       termRef.current = null;
+      fitAddonRef.current = null;
     };
-  }, [tabId, workspaceDir, restartCounter]);
-
-  useEffect(() => {
-    const term = termRef.current;
-    if (!term || !preferences) return;
-    term.options.fontSize = preferences.fontSize ?? 12.5;
-    term.options.cursorBlink = preferences.cursorBlink ?? true;
-    term.options.cursorStyle = preferences.cursorStyle ?? "block";
-    term.options.scrollback = preferences.scrollback ?? 5000;
-    term.options.theme =
-      preferences.theme === "daylight"
-        ? {
-            background: "#f8fafc",
-            foreground: "#0f172a",
-            cursor: "#2563eb",
-            selectionBackground: "#bfdbfe",
-          }
-        : {
-            background: "#090c10",
-            foreground: "#e2e8f0",
-            cursor: "#60a5fa",
-            selectionBackground: "#2563eb44",
-          };
-    try {
-      fitAddonRef.current?.fit();
-    } catch {
-      // Ignore fit while collapsed
-    }
   }, [
+    tabId,
+    remotePtyId,
+    workspaceDir,
+    restartCount,
+    getPtyWsUrl,
+    getPtyWsProtocols,
     preferences?.theme,
     preferences?.fontSize,
     preferences?.cursorBlink,
@@ -224,7 +244,7 @@ function SinglePtyInstance({
   ]);
 
   useEffect(() => {
-    if (active) {
+    if (active && visible) {
       setTimeout(() => {
         try {
           fitAddonRef.current?.fit();
@@ -233,7 +253,7 @@ function SinglePtyInstance({
         }
       }, 40);
     }
-  }, [active]);
+  }, [active, visible]);
 
   return (
     <div
@@ -244,34 +264,94 @@ function SinglePtyInstance({
   );
 }
 
+/**
+ * Persistent Integrated Terminal Dock (E07-S01..S03):
+ * - Stays mounted & alive when collapsed (`display: none`) so toggling ⌘J never kills shells
+ * - Per-tab restart (restarting Tab 1 never resets Tab 2)
+ * - Persistent `PtyHost` integration when available with `/ws/pty` fallback
+ * - Redundant *Tool Runs* & *Daemon Logs* tabs removed; supports read-only attached task log tab
+ * - `"Send selection to agent"` button attaches highlighted terminal output to SmartComposer
+ */
 export function XtermTerminal({
+  visible = true,
   activeTab,
   getPtyWsUrl,
-  toolEntries,
-  daemonLogs,
+  getPtyWsProtocols,
   workspaceDir,
   preferences,
+  attachedTaskLog,
+  onCreatePty,
+  onRestartPty,
+  onDeletePty,
+  onSendSelectionToAgent,
+  onCloseAttachedTask,
   onChangeTab,
+  onCloseDock,
 }: XtermTerminalProps): React.JSX.Element {
   const [ptyTabs, setPtyTabs] = useState<PtyTabSession[]>([
-    { id: "pty-1", label: "zsh" },
+    { id: "pty-1", label: "zsh", restartCount: 0 },
   ]);
   const [activePtyId, setActivePtyId] = useState("pty-1");
-  const [restartCounter, setRestartCounter] = useState(0);
+  const [selectionText, setSelectionText] = useState("");
+  const [viewingTaskLog, setViewingTaskLog] = useState(false);
+  const [hasOpenedOnce, setHasOpenedOnce] = useState(visible);
 
-  const addPtyTab = () => {
+  useEffect(() => {
+    if (visible && !hasOpenedOnce) {
+      setHasOpenedOnce(true);
+    }
+  }, [visible, hasOpenedOnce]);
+
+  useEffect(() => {
+    if (attachedTaskLog) {
+      setViewingTaskLog(true);
+    }
+  }, [attachedTaskLog?.taskId]);
+
+  const addPtyTab = async () => {
     const num = ptyTabs.length + 1;
-    const id = `pty-${Date.now()}`;
-    setPtyTabs((prev) => [...prev, { id, label: `zsh ${num}` }]);
+    const created = onCreatePty ? await onCreatePty(workspaceDir ?? undefined) : null;
+    const id = created?.ptyId ?? `pty-${Date.now()}`;
+    setPtyTabs((prev) => [
+      ...prev,
+      {
+        id,
+        label: `zsh ${num}`,
+        remotePtyId: created?.ptyId,
+        restartCount: 0,
+      },
+    ]);
     setActivePtyId(id);
+    setViewingTaskLog(false);
     onChangeTab("pty");
   };
 
-  const closePtyTab = (id: string) => {
+  const restartActiveTab = async () => {
+    const target = ptyTabs.find((t) => t.id === activePtyId);
+    if (!target) return;
+    if (target.remotePtyId && onRestartPty) {
+      await onRestartPty(target.remotePtyId);
+    }
+    setPtyTabs((prev) =>
+      prev.map((t) =>
+        t.id === activePtyId ? { ...t, restartCount: t.restartCount + 1 } : t,
+      ),
+    );
+  };
+
+  const closePtyTab = async (id: string) => {
+    const target = ptyTabs.find((t) => t.id === id);
+    if (target?.remotePtyId && onDeletePty) {
+      await onDeletePty(target.remotePtyId);
+    }
     setPtyTabs((prev) => {
       const next = prev.filter((t) => t.id !== id);
       if (next.length === 0) {
-        const fresh = { id: `pty-${Date.now()}`, label: "zsh" };
+        const fresh: PtyTabSession = {
+          id: `pty-${Date.now()}`,
+          label: "zsh",
+          restartCount: 0,
+        };
         setActivePtyId(fresh.id);
         return [fresh];
       }
@@ -283,38 +363,58 @@ export function XtermTerminal({
   };
 
   return (
-    <section className="bottom-dock" aria-label="Integrated Terminal and Logs">
+    <section
+      className="bottom-dock"
+      aria-label="Terminal"
+      style={{ display: visible ? "flex" : "none" }}
+    >
       <div className="bottom-dock-bar">
         <div className="bottom-tabs" role="tablist">
           <button
             type="button"
-            className={`dock-tab ${activeTab === "pty" ? "is-active" : ""}`}
-            onClick={() => onChangeTab("pty")}
+            role="tab"
+            aria-selected={!viewingTaskLog}
+            className={`dock-tab ${!viewingTaskLog ? "is-active" : ""}`}
+            onClick={() => {
+              setViewingTaskLog(false);
+              onChangeTab("pty");
+            }}
           >
-            <TerminalSquare size={13} />
-            <span>Terminal (PTY)</span>
+            <Icon icon={TerminalSquare} size="meta" />
+            <span>Terminal</span>
           </button>
-          <button
-            type="button"
-            className={`dock-tab ${activeTab === "tools" ? "is-active" : ""}`}
-            onClick={() => onChangeTab("tools")}
-          >
-            <Wrench size={13} />
-            <span>Tool Runs ({toolEntries.length})</span>
-          </button>
-          <button
-            type="button"
-            className={`dock-tab ${activeTab === "logs" ? "is-active" : ""}`}
-            onClick={() => onChangeTab("logs")}
-          >
-            <FileText size={13} />
-            <span>Daemon Logs ({daemonLogs.length})</span>
-          </button>
+
+          {attachedTaskLog && (
+            <div className={`pty-subtab ${viewingTaskLog ? "is-active" : ""}`}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewingTaskLog}
+                className="pty-subtab-btn"
+                onClick={() => setViewingTaskLog(true)}
+              >
+                Task: {attachedTaskLog.title}
+              </button>
+              {onCloseAttachedTask && (
+                <button
+                  type="button"
+                  className="pty-subtab-close"
+                  aria-label="Close task output tab"
+                  onClick={() => {
+                    setViewingTaskLog(false);
+                    onCloseAttachedTask();
+                  }}
+                >
+                  <Icon icon={X} size="meta" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        {activeTab === "pty" && (
-          <div className="pty-tab-controls">
-            {ptyTabs.map((tab) => (
+        <div className="pty-tab-controls">
+          {!viewingTaskLog &&
+            ptyTabs.map((tab) => (
               <div
                 key={tab.id}
                 className={`pty-subtab ${tab.id === activePtyId ? "is-active" : ""}`}
@@ -329,98 +429,92 @@ export function XtermTerminal({
                 <button
                   type="button"
                   className="pty-subtab-close"
-                  onClick={() => closePtyTab(tab.id)}
-                  title="Kill Terminal"
-                  aria-label="Kill Terminal"
+                  onClick={() => void closePtyTab(tab.id)}
+                  title="Close shell"
+                  aria-label={`Close ${tab.label}`}
                 >
-                  <Trash2 size={11} />
+                  <Icon icon={Trash2} size="meta" />
                 </button>
               </div>
             ))}
+
+          {selectionText.trim().length > 0 && onSendSelectionToAgent && (
             <button
               type="button"
-              className="icon-toggle"
-              onClick={addPtyTab}
-              title="New Terminal"
-              aria-label="New Terminal"
+              className="btn btn-sm btn-subtle"
+              onClick={() => {
+                onSendSelectionToAgent(selectionText.trim());
+                setSelectionText("");
+              }}
             >
-              <Plus size={13} />
+              <Icon icon={Send} size="meta" />
+              <span>Send selection to agent</span>
             </button>
+          )}
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => void addPtyTab()}
+            title="New Terminal"
+            aria-label="New Terminal"
+          >
+            <Icon icon={Plus} size="meta" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => void restartActiveTab()}
+            title="Restart Active Shell"
+            aria-label="Restart Active Shell"
+          >
+            <Icon icon={RotateCw} size="meta" />
+          </button>
+          {onCloseDock && (
             <button
               type="button"
-              className="icon-toggle"
-              onClick={() => setRestartCounter((c) => c + 1)}
-              title="Restart Terminal Shell"
-              aria-label="Restart Terminal Shell"
+              className="icon-btn"
+              onClick={onCloseDock}
+              title="Hide Terminal (⌘J)"
+              aria-label="Hide Terminal"
             >
-              <RotateCw size={12} />
+              <Icon icon={X} size="meta" />
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       <div className="bottom-dock-body">
-        {activeTab === "pty" && (
-          <div className="pty-container">
-            {ptyTabs.map((tab) => (
+        <div
+          className="pty-container"
+          style={{ display: viewingTaskLog ? "none" : "block" }}
+        >
+          {hasOpenedOnce &&
+            ptyTabs.map((tab) => (
               <SinglePtyInstance
                 key={tab.id}
                 tabId={tab.id}
+                remotePtyId={tab.remotePtyId}
                 active={tab.id === activePtyId}
+                visible={visible && !viewingTaskLog}
                 getPtyWsUrl={getPtyWsUrl}
+                getPtyWsProtocols={getPtyWsProtocols}
                 workspaceDir={workspaceDir}
-                restartCounter={restartCounter}
+                restartCount={tab.restartCount}
                 preferences={preferences}
+                onSelectionChange={setSelectionText}
               />
             ))}
-          </div>
-        )}
+        </div>
 
-        {activeTab === "tools" && (
-          <div className="dock-list-scroll">
-            {toolEntries.length === 0 ? (
-              <div className="empty-state-compact">
-                No agent tool invocations recorded in this session yet.
-              </div>
-            ) : (
-              toolEntries.map((entry) => (
-                <article key={entry.id} className={`terminal-entry is-${entry.status}`}>
-                  <header className="terminal-entry-header">
-                    <span className="terminal-tool">{entry.toolName}</span>
-                    <span className={`terminal-status is-${entry.status}`}>
-                      {entry.status}
-                    </span>
-                    {entry.durationMs !== undefined && (
-                      <span className="terminal-duration">{entry.durationMs}ms</span>
-                    )}
-                  </header>
-                  {entry.argsPreview && (
-                    <pre className="terminal-pre">{entry.argsPreview}</pre>
-                  )}
-                  {entry.output && <pre className="terminal-pre">{entry.output}</pre>}
-                </article>
-              ))
-            )}
-          </div>
-        )}
-
-        {activeTab === "logs" && (
+        {viewingTaskLog && attachedTaskLog && (
           <div className="dock-list-scroll logs-mono">
-            {daemonLogs.length === 0 ? (
-              <div className="empty-state-compact">
-                Daemon output appears here when launched by Braid Desktop.
-              </div>
-            ) : (
-              daemonLogs.map((entry, idx) => (
-                <div key={`${entry.timestamp}-${idx}`} className={`log-line is-${entry.stream}`}>
-                  <span className="log-time">
-                    {new Date(entry.timestamp).toLocaleTimeString()}
-                  </span>
-                  <span className="log-stream">[{entry.stream}]</span>
-                  <span className="log-text">{entry.line}</span>
-                </div>
-              ))
-            )}
+            <pre className="terminal-pre">
+              {attachedTaskLog.output ||
+                (attachedTaskLog.status === "running"
+                  ? "Waiting for task output…"
+                  : "Task finished with no output.")}
+            </pre>
           </div>
         )}
       </div>

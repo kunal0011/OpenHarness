@@ -13,6 +13,9 @@ import {
   type SpaceMember,
   type SpacePinnedDoc,
   type SpaceRole,
+  type TaskKind,
+  type TaskRecord,
+  type TaskStatus,
   type UpdateSpaceInput,
 } from "@harness/core";
 
@@ -273,9 +276,78 @@ export interface ListAuditLogsInput {
 
 export interface EventLogEntry {
   eventId: number;
+  seq?: number;
   sessionId: SessionId;
   event: Record<string, unknown>;
   timestamp: number;
+}
+
+export interface CheckpointRedoRecord {
+  id: number;
+  sessionId: SessionId;
+  headEntryId: string | null;
+  workspaceCommitHash: string | null;
+  checkpointId: string | null;
+  createdAt: number;
+}
+
+export interface SessionWorktreeRecord {
+  sessionId: SessionId;
+  worktreePath: string;
+  branchName: string;
+  baseBranch: string | null;
+  repoRoot: string;
+  status: "active" | "merged" | "removed";
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UpsertSessionWorktreeInput {
+  sessionId: SessionId;
+  worktreePath: string;
+  branchName: string;
+  baseBranch?: string | null;
+  repoRoot: string;
+  status?: "active" | "merged" | "removed";
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface CronJobRecord {
+  id: string;
+  name: string;
+  schedule: string;
+  prompt: string;
+  sessionId: SessionId | null;
+  workspaceDir: string | null;
+  enabled: boolean;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UpsertCronJobInput {
+  id?: string;
+  name: string;
+  schedule: string;
+  prompt: string;
+  sessionId?: SessionId | null;
+  workspaceDir?: string | null;
+  enabled?: boolean;
+  lastRunAt?: number | null;
+  nextRunAt?: number | null;
+  metadata?: Record<string, unknown> | null;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface TaskFilter {
+  sessionId?: SessionId;
+  kind?: TaskKind;
+  status?: TaskStatus;
+  limit?: number;
 }
 
 interface SessionRow {
@@ -387,9 +459,64 @@ interface AuditLogRow {
 
 interface EventReplayLogRow {
   event_id: number;
+  seq: number | null;
   session_id: string;
   event_json: string;
   timestamp: number;
+}
+
+interface TaskRow {
+  id: string;
+  kind: TaskKind;
+  session_id: string;
+  title: string;
+  command: string | null;
+  cwd: string | null;
+  status: TaskStatus;
+  pid: number | null;
+  pgid: number | null;
+  tty: number;
+  output_path: string;
+  bytes_written: number;
+  exit_code: number | null;
+  stalled_reason: string | null;
+  started_at: number;
+  ended_at: number | null;
+}
+
+interface CheckpointRedoRow {
+  id: number;
+  session_id: string;
+  head_entry_id: string | null;
+  workspace_commit_hash: string | null;
+  checkpoint_id: string | null;
+  created_at: number;
+}
+
+interface SessionWorktreeRow {
+  session_id: string;
+  worktree_path: string;
+  branch_name: string;
+  base_branch: string | null;
+  repo_root: string;
+  status: "active" | "merged" | "removed";
+  created_at: number;
+  updated_at: number;
+}
+
+interface CronJobRow {
+  id: string;
+  name: string;
+  schedule: string;
+  prompt: string;
+  session_id: string | null;
+  workspace_dir: string | null;
+  enabled: number;
+  last_run_at: number | null;
+  next_run_at: number | null;
+  metadata_json: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 interface SearchRow {
@@ -781,14 +908,97 @@ export class SqliteStore {
 
       CREATE TABLE IF NOT EXISTS event_replay_log (
         event_id INTEGER PRIMARY KEY,
+        seq INTEGER,
         session_id TEXT NOT NULL,
         event_json TEXT NOT NULL,
-        timestamp INTEGER NOT NULL
+        timestamp INTEGER NOT NULL,
+        UNIQUE(session_id, seq)
       );
 
       CREATE INDEX IF NOT EXISTS idx_event_replay_log_session_event
         ON event_replay_log(session_id, event_id);
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('bash', 'subagent', 'cron', 'dream')),
+        session_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        command TEXT,
+        cwd TEXT,
+        status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'killed', 'lost')),
+        pid INTEGER,
+        pgid INTEGER,
+        tty INTEGER NOT NULL DEFAULT 0,
+        output_path TEXT NOT NULL,
+        bytes_written INTEGER NOT NULL DEFAULT 0,
+        exit_code INTEGER,
+        stalled_reason TEXT,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tasks_session_status
+        ON tasks(session_id, status, started_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_tasks_status
+        ON tasks(status);
+
+      CREATE TABLE IF NOT EXISTS checkpoint_redo_stack (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        head_entry_id TEXT,
+        workspace_commit_hash TEXT,
+        checkpoint_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_checkpoint_redo_stack_session
+        ON checkpoint_redo_stack(session_id, id DESC);
+
+      CREATE TABLE IF NOT EXISTS session_worktrees (
+        session_id TEXT PRIMARY KEY,
+        worktree_path TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        base_branch TEXT,
+        repo_root TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'merged', 'removed')),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS cron_jobs (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        schedule TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        session_id TEXT,
+        workspace_dir TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at INTEGER,
+        next_run_at INTEGER,
+        metadata_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS distributed_locks (
+        lock_key TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        acquired_at INTEGER NOT NULL
+      );
     `);
+
+    // Migrate pre-existing event_replay_log tables that predate the `seq` column
+    const replayCols = this.db
+      .query<{ name: string }, []>("PRAGMA table_info(event_replay_log);")
+      .all();
+    if (!replayCols.some((c) => c.name === "seq")) {
+      this.db.exec("ALTER TABLE event_replay_log ADD COLUMN seq INTEGER;");
+    }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_event_replay_log_session_seq ON event_replay_log(session_id, seq);",
+    );
   }
 
   /** Returns active SQLite WAL and busy_timeout pragma values. */
@@ -906,12 +1116,30 @@ export class SqliteStore {
     return row ? mapSessionRow(row) : null;
   }
 
-  /** Deletes a session record by ID. Returns true if a row was removed. */
+  /** Deletes a session record and all session-scoped child rows atomically. Returns true if a session row was removed. */
   deleteSession(id: SessionId): boolean {
-    const result = this.db
-      .query("DELETE FROM sessions WHERE id = ?")
-      .run(id);
-    return result.changes > 0;
+    const run = this.db.transaction(() => {
+      this.db.query("DELETE FROM messages_fts WHERE session_id = ?").run(id);
+      this.db.query("DELETE FROM checkpoints WHERE session_id = ?").run(id);
+      this.db
+        .query("DELETE FROM checkpoint_redo_stack WHERE session_id = ?")
+        .run(id);
+      this.db
+        .query("DELETE FROM permission_grants WHERE session_id = ?")
+        .run(id);
+      this.db.query("DELETE FROM tasks WHERE session_id = ?").run(id);
+      this.db
+        .query("DELETE FROM event_replay_log WHERE session_id = ?")
+        .run(id);
+      this.db
+        .query("DELETE FROM session_worktrees WHERE session_id = ?")
+        .run(id);
+      const result = this.db
+        .query("DELETE FROM sessions WHERE id = ?")
+        .run(id);
+      return result.changes > 0;
+    });
+    return run();
   }
 
   /**
@@ -1849,19 +2077,53 @@ export class SqliteStore {
     timestamp = Date.now(),
   ): EventLogEntry {
     const clonedEvent = { ...event };
+    const seq =
+      typeof clonedEvent.seq === "number" && Number.isFinite(clonedEvent.seq)
+        ? Math.floor(clonedEvent.seq)
+        : eventId;
     this.db
       .query(
-        `INSERT INTO event_replay_log (event_id, session_id, event_json, timestamp)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO event_replay_log (event_id, seq, session_id, event_json, timestamp)
+         VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(event_id) DO UPDATE SET
+           seq = excluded.seq,
            session_id = excluded.session_id,
            event_json = excluded.event_json,
            timestamp = excluded.timestamp`,
       )
-      .run(eventId, sessionId, JSON.stringify(clonedEvent), timestamp);
+      .run(eventId, seq, sessionId, JSON.stringify(clonedEvent), timestamp);
 
     return {
       eventId,
+      seq,
+      sessionId,
+      event: clonedEvent,
+      timestamp,
+    };
+  }
+
+  /** Appends a Turn Items v2 event keyed by per-session monotonic `seq`. */
+  appendEventLogV2(
+    sessionId: SessionId,
+    seq: number,
+    event: Record<string, unknown>,
+    timestamp = Date.now(),
+  ): EventLogEntry {
+    const clonedEvent = { ...event, v: 2, seq };
+    const row = this.db
+      .query<
+        { event_id: number },
+        [number, string, string, number]
+      >(
+        `INSERT INTO event_replay_log (seq, session_id, event_json, timestamp)
+         VALUES (?, ?, ?, ?)
+         RETURNING event_id`,
+      )
+      .get(seq, sessionId, JSON.stringify(clonedEvent), timestamp);
+
+    return {
+      eventId: row?.event_id ?? seq,
+      seq,
       sessionId,
       event: clonedEvent,
       timestamp,
@@ -1896,10 +2158,600 @@ export class SqliteStore {
 
     return rows.map((row) => ({
       eventId: row.event_id,
+      ...(row.seq !== null ? { seq: row.seq } : {}),
       sessionId: row.session_id,
       event: parseMetadata(row.event_json) ?? {},
       timestamp: row.timestamp,
     }));
+  }
+
+  /** Lists persisted Turn Items v2 events for `sessionId` with `seq > sinceSeq`. */
+  listEventsSinceSeq(
+    sessionId: SessionId,
+    sinceSeq: number,
+    limit = 500,
+  ): EventLogEntry[] {
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 500;
+    const rows = this.db
+      .query<EventReplayLogRow, [string, number, number]>(
+        `SELECT * FROM event_replay_log
+         WHERE session_id = ? AND COALESCE(seq, event_id) > ?
+         ORDER BY COALESCE(seq, event_id) ASC, event_id ASC
+         LIMIT ?`,
+      )
+      .all(sessionId, sinceSeq, safeLimit);
+
+    return rows.map((row) => ({
+      eventId: row.event_id,
+      seq: row.seq ?? row.event_id,
+      sessionId: row.session_id,
+      event: parseMetadata(row.event_json) ?? {},
+      timestamp: row.timestamp,
+    }));
+  }
+
+  /** Returns the maximum persisted sequence number for `sessionId` (0 if none). */
+  getMaxEventSeq(sessionId: SessionId): number {
+    const row = this.db
+      .query<{ max_seq: number | null }, [string]>(
+        `SELECT MAX(COALESCE(seq, event_id)) AS max_seq
+         FROM event_replay_log
+         WHERE session_id = ?`,
+      )
+      .get(sessionId);
+    return row?.max_seq ?? 0;
+  }
+
+  /** Returns the minimum retained sequence number for `sessionId` (or `null` if empty). */
+  getMinEventSeq(sessionId: SessionId): number | null {
+    const row = this.db
+      .query<{ min_seq: number | null }, [string]>(
+        `SELECT MIN(COALESCE(seq, event_id)) AS min_seq
+         FROM event_replay_log
+         WHERE session_id = ?`,
+      )
+      .get(sessionId);
+    return row?.min_seq ?? null;
+  }
+
+  /** Prunes old replay log entries by age and/or max count per session. */
+  pruneEventLog(options: {
+    sessionId?: SessionId;
+    maxPerSession?: number;
+    maxAgeMs?: number;
+    now?: number;
+  }): number {
+    let deleted = 0;
+    const now = options.now ?? Date.now();
+
+    if (options.maxAgeMs !== undefined && options.maxAgeMs > 0) {
+      const cutoff = now - options.maxAgeMs;
+      const res = options.sessionId
+        ? this.db
+            .query(
+              `DELETE FROM event_replay_log WHERE session_id = ? AND timestamp < ?`,
+            )
+            .run(options.sessionId, cutoff)
+        : this.db
+            .query(`DELETE FROM event_replay_log WHERE timestamp < ?`)
+            .run(cutoff);
+      deleted += res.changes;
+    }
+
+    if (options.maxPerSession !== undefined && options.maxPerSession >= 0) {
+      const keep = Math.floor(options.maxPerSession);
+      const sessionIds = options.sessionId
+        ? [options.sessionId]
+        : this.db
+            .query<{ session_id: string }, []>(
+              `SELECT DISTINCT session_id FROM event_replay_log`,
+            )
+            .all()
+            .map((r) => r.session_id);
+
+      for (const sid of sessionIds) {
+        const res = this.db
+          .query(
+            `DELETE FROM event_replay_log
+             WHERE session_id = ?
+               AND event_id NOT IN (
+                 SELECT event_id FROM event_replay_log
+                 WHERE session_id = ?
+                 ORDER BY COALESCE(seq, event_id) DESC, event_id DESC
+                 LIMIT ?
+               )`,
+          )
+          .run(sid, sid, keep);
+        deleted += res.changes;
+      }
+    }
+
+    return deleted;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tasks (`tasks` table — unified TaskRegistry persistence)
+  // ---------------------------------------------------------------------------
+
+  upsertTask(task: TaskRecord): TaskRecord {
+    this.db
+      .query(
+        `INSERT INTO tasks (
+           id, kind, session_id, title, command, cwd, status,
+           pid, pgid, tty, output_path, bytes_written, exit_code,
+           stalled_reason, started_at, ended_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           kind = excluded.kind,
+           session_id = excluded.session_id,
+           title = excluded.title,
+           command = excluded.command,
+           cwd = excluded.cwd,
+           status = excluded.status,
+           pid = excluded.pid,
+           pgid = excluded.pgid,
+           tty = excluded.tty,
+           output_path = excluded.output_path,
+           bytes_written = excluded.bytes_written,
+           exit_code = excluded.exit_code,
+           stalled_reason = excluded.stalled_reason,
+           started_at = excluded.started_at,
+           ended_at = excluded.ended_at`,
+      )
+      .run(
+        task.id,
+        task.kind,
+        task.sessionId,
+        task.title,
+        task.command ?? null,
+        task.cwd ?? null,
+        task.status,
+        task.pid ?? null,
+        task.pgid ?? null,
+        task.tty ? 1 : 0,
+        task.outputPath,
+        task.bytesWritten,
+        task.exitCode ?? null,
+        task.stalledReason ?? null,
+        task.startedAt,
+        task.endedAt ?? null,
+      );
+    return { ...task };
+  }
+
+  getTask(id: string): TaskRecord | null {
+    const row = this.db
+      .query<TaskRow, [string]>(`SELECT * FROM tasks WHERE id = ?`)
+      .get(id);
+    return row ? this.mapTaskRow(row) : null;
+  }
+
+  listTasks(filter: TaskFilter = {}): TaskRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter.sessionId !== undefined) {
+      clauses.push("session_id = ?");
+      params.push(filter.sessionId);
+    }
+    if (filter.kind !== undefined) {
+      clauses.push("kind = ?");
+      params.push(filter.kind);
+    }
+    if (filter.status !== undefined) {
+      clauses.push("status = ?");
+      params.push(filter.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limitSql =
+      filter.limit !== undefined && filter.limit > 0 ? "LIMIT ?" : "";
+    if (limitSql) {
+      params.push(Math.floor(filter.limit!));
+    }
+    const rows = this.db
+      .query<TaskRow, (string | number)[]>(
+        `SELECT * FROM tasks ${where} ORDER BY started_at DESC ${limitSql}`,
+      )
+      .all(...params);
+    return rows.map((row) => this.mapTaskRow(row));
+  }
+
+  deleteTask(id: string): boolean {
+    const res = this.db.query(`DELETE FROM tasks WHERE id = ?`).run(id);
+    return res.changes > 0;
+  }
+
+  private mapTaskRow(row: TaskRow): TaskRecord {
+    return {
+      id: row.id,
+      kind: row.kind,
+      sessionId: row.session_id,
+      title: row.title,
+      ...(row.command !== null ? { command: row.command } : {}),
+      ...(row.cwd !== null ? { cwd: row.cwd } : {}),
+      status: row.status,
+      ...(row.pid !== null ? { pid: row.pid } : {}),
+      ...(row.pgid !== null ? { pgid: row.pgid } : {}),
+      tty: row.tty === 1,
+      outputPath: row.output_path,
+      bytesWritten: row.bytes_written,
+      ...(row.exit_code !== null ? { exitCode: row.exit_code } : {}),
+      ...(row.stalled_reason !== null
+        ? { stalledReason: row.stalled_reason }
+        : {}),
+      startedAt: row.started_at,
+      ...(row.ended_at !== null ? { endedAt: row.ended_at } : {}),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Checkpoint Redo Stack (`checkpoint_redo_stack`)
+  // ---------------------------------------------------------------------------
+
+  pushCheckpointRedo(
+    sessionId: SessionId,
+    entry: {
+      headEntryId: string | null;
+      workspaceCommitHash: string | null;
+      checkpointId: string | null;
+    },
+    createdAt = Date.now(),
+  ): CheckpointRedoRecord {
+    const row = this.db
+      .query<
+        CheckpointRedoRow,
+        [string, string | null, string | null, string | null, number]
+      >(
+        `INSERT INTO checkpoint_redo_stack (
+           session_id, head_entry_id, workspace_commit_hash, checkpoint_id, created_at
+         ) VALUES (?, ?, ?, ?, ?)
+         RETURNING *`,
+      )
+      .get(
+        sessionId,
+        entry.headEntryId,
+        entry.workspaceCommitHash,
+        entry.checkpointId,
+        createdAt,
+      );
+    if (!row) {
+      throw new Error(`Failed to push checkpoint redo for session "${sessionId}"`);
+    }
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      headEntryId: row.head_entry_id,
+      workspaceCommitHash: row.workspace_commit_hash,
+      checkpointId: row.checkpoint_id,
+      createdAt: row.created_at,
+    };
+  }
+
+  popCheckpointRedo(sessionId: SessionId): CheckpointRedoRecord | null {
+    const run = this.db.transaction((): CheckpointRedoRecord | null => {
+      const row = this.db
+        .query<CheckpointRedoRow, [string]>(
+          `SELECT * FROM checkpoint_redo_stack
+           WHERE session_id = ?
+           ORDER BY id DESC
+           LIMIT 1`,
+        )
+        .get(sessionId);
+      if (!row) {
+        return null;
+      }
+      this.db
+        .query(`DELETE FROM checkpoint_redo_stack WHERE id = ?`)
+        .run(row.id);
+      return {
+        id: row.id,
+        sessionId: row.session_id,
+        headEntryId: row.head_entry_id,
+        workspaceCommitHash: row.workspace_commit_hash,
+        checkpointId: row.checkpoint_id,
+        createdAt: row.created_at,
+      };
+    });
+    return run.immediate();
+  }
+
+  getCheckpointRedoDepth(sessionId: SessionId): number {
+    const row = this.db
+      .query<{ cnt: number }, [string]>(
+        `SELECT COUNT(*) AS cnt FROM checkpoint_redo_stack WHERE session_id = ?`,
+      )
+      .get(sessionId);
+    return row?.cnt ?? 0;
+  }
+
+  clearCheckpointRedo(sessionId: SessionId): void {
+    this.db
+      .query(`DELETE FROM checkpoint_redo_stack WHERE session_id = ?`)
+      .run(sessionId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Session Worktrees (`session_worktrees`)
+  // ---------------------------------------------------------------------------
+
+  upsertSessionWorktree(
+    input: UpsertSessionWorktreeInput,
+  ): SessionWorktreeRecord {
+    const now = Date.now();
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? now;
+    const status = input.status ?? "active";
+    const row = this.db
+      .query<
+        SessionWorktreeRow,
+        [string, string, string, string | null, string, string, number, number]
+      >(
+        `INSERT INTO session_worktrees (
+           session_id, worktree_path, branch_name, base_branch, repo_root, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           worktree_path = excluded.worktree_path,
+           branch_name = excluded.branch_name,
+           base_branch = excluded.base_branch,
+           repo_root = excluded.repo_root,
+           status = excluded.status,
+           updated_at = excluded.updated_at
+         RETURNING *`,
+      )
+      .get(
+        input.sessionId,
+        input.worktreePath,
+        input.branchName,
+        input.baseBranch ?? null,
+        input.repoRoot,
+        status,
+        createdAt,
+        updatedAt,
+      );
+    if (!row) {
+      throw new Error(
+        `Failed to upsert session worktree for "${input.sessionId}"`,
+      );
+    }
+    return {
+      sessionId: row.session_id,
+      worktreePath: row.worktree_path,
+      branchName: row.branch_name,
+      baseBranch: row.base_branch,
+      repoRoot: row.repo_root,
+      status: row.status,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  getSessionWorktree(sessionId: SessionId): SessionWorktreeRecord | null {
+    const row = this.db
+      .query<SessionWorktreeRow, [string]>(
+        `SELECT * FROM session_worktrees WHERE session_id = ?`,
+      )
+      .get(sessionId);
+    if (!row) return null;
+    return {
+      sessionId: row.session_id,
+      worktreePath: row.worktree_path,
+      branchName: row.branch_name,
+      baseBranch: row.base_branch,
+      repoRoot: row.repo_root,
+      status: row.status,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listSessionWorktrees(
+    status?: "active" | "merged" | "removed",
+  ): SessionWorktreeRecord[] {
+    const rows = status
+      ? this.db
+          .query<SessionWorktreeRow, [string]>(
+            `SELECT * FROM session_worktrees WHERE status = ? ORDER BY updated_at DESC`,
+          )
+          .all(status)
+      : this.db
+          .query<SessionWorktreeRow, []>(
+            `SELECT * FROM session_worktrees ORDER BY updated_at DESC`,
+          )
+          .all();
+    return rows.map((row) => ({
+      sessionId: row.session_id,
+      worktreePath: row.worktree_path,
+      branchName: row.branch_name,
+      baseBranch: row.base_branch,
+      repoRoot: row.repo_root,
+      status: row.status,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  deleteSessionWorktree(sessionId: SessionId): boolean {
+    const res = this.db
+      .query(`DELETE FROM session_worktrees WHERE session_id = ?`)
+      .run(sessionId);
+    return res.changes > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cron Jobs (`cron_jobs`)
+  // ---------------------------------------------------------------------------
+
+  upsertCronJob(input: UpsertCronJobInput): CronJobRecord {
+    const now = Date.now();
+    const id = input.id ?? crypto.randomUUID();
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? now;
+    const row = this.db
+      .query<
+        CronJobRow,
+        [
+          string,
+          string,
+          string,
+          string,
+          string | null,
+          string | null,
+          number,
+          number | null,
+          number | null,
+          string | null,
+          number,
+          number,
+        ]
+      >(
+        `INSERT INTO cron_jobs (
+           id, name, schedule, prompt, session_id, workspace_dir,
+           enabled, last_run_at, next_run_at, metadata_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           schedule = excluded.schedule,
+           prompt = excluded.prompt,
+           session_id = excluded.session_id,
+           workspace_dir = excluded.workspace_dir,
+           enabled = excluded.enabled,
+           last_run_at = excluded.last_run_at,
+           next_run_at = excluded.next_run_at,
+           metadata_json = excluded.metadata_json,
+           updated_at = excluded.updated_at
+         RETURNING *`,
+      )
+      .get(
+        id,
+        input.name,
+        input.schedule,
+        input.prompt,
+        input.sessionId ?? null,
+        input.workspaceDir ?? null,
+        input.enabled === false ? 0 : 1,
+        input.lastRunAt ?? null,
+        input.nextRunAt ?? null,
+        input.metadata ? JSON.stringify(input.metadata) : null,
+        createdAt,
+        updatedAt,
+      );
+    if (!row) {
+      throw new Error(`Failed to upsert cron job "${id}"`);
+    }
+    return this.mapCronJobRow(row);
+  }
+
+  getCronJob(id: string): CronJobRecord | null {
+    const row = this.db
+      .query<CronJobRow, [string]>(`SELECT * FROM cron_jobs WHERE id = ?`)
+      .get(id);
+    return row ? this.mapCronJobRow(row) : null;
+  }
+
+  listCronJobs(enabledOnly = false): CronJobRecord[] {
+    const rows = enabledOnly
+      ? this.db
+          .query<CronJobRow, []>(
+            `SELECT * FROM cron_jobs WHERE enabled = 1 ORDER BY created_at ASC`,
+          )
+          .all()
+      : this.db
+          .query<CronJobRow, []>(
+            `SELECT * FROM cron_jobs ORDER BY created_at ASC`,
+          )
+          .all();
+    return rows.map((row) => this.mapCronJobRow(row));
+  }
+
+  deleteCronJob(id: string): boolean {
+    const res = this.db.query(`DELETE FROM cron_jobs WHERE id = ?`).run(id);
+    return res.changes > 0;
+  }
+
+  private mapCronJobRow(row: CronJobRow): CronJobRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      schedule: row.schedule,
+      prompt: row.prompt,
+      sessionId: row.session_id,
+      workspaceDir: row.workspace_dir,
+      enabled: row.enabled === 1,
+      lastRunAt: row.last_run_at,
+      nextRunAt: row.next_run_at,
+      metadata: parseMetadata(row.metadata_json),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Distributed & Cron Locks (`distributed_locks`)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Attempts to acquire (or renew if already owned or expired) an exclusive
+   * lease lock inside an `IMMEDIATE` SQLite transaction.
+   */
+  acquireDistributedLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now = Date.now(),
+  ): boolean {
+    const safeTtlMs =
+      Number.isFinite(ttlMs) && ttlMs > 0 ? Math.floor(ttlMs) : 1;
+    const expiresAt = now + safeTtlMs;
+    const run = this.db.transaction((): boolean => {
+      const existing = this.db
+        .query<{ owner_id: string; expires_at: number }, [string]>(
+          `SELECT owner_id, expires_at FROM distributed_locks WHERE lock_key = ?`,
+        )
+        .get(lockKey);
+      if (
+        existing &&
+        existing.expires_at > now &&
+        existing.owner_id !== ownerId
+      ) {
+        return false;
+      }
+      this.db
+        .query(
+          `INSERT INTO distributed_locks (lock_key, owner_id, expires_at, acquired_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(lock_key) DO UPDATE SET
+             owner_id = excluded.owner_id,
+             expires_at = excluded.expires_at,
+             acquired_at = excluded.acquired_at`,
+        )
+        .run(lockKey, ownerId, expiresAt, now);
+      return true;
+    });
+    return run.immediate();
+  }
+
+  /** Releases a distributed lock if currently held by `ownerId`. */
+  releaseDistributedLock(lockKey: string, ownerId: string): boolean {
+    const res = this.db
+      .query(
+        `DELETE FROM distributed_locks WHERE lock_key = ? AND owner_id = ?`,
+      )
+      .run(lockKey, ownerId);
+    return res.changes > 0;
+  }
+
+  /** Acquires an exclusive cron execution lock for `jobId`. */
+  tryAcquireCronLock(
+    jobId: string,
+    ownerId: string,
+    ttlMs: number,
+    now = Date.now(),
+  ): boolean {
+    return this.acquireDistributedLock(
+      `cron:${jobId}`,
+      ownerId,
+      ttlMs,
+      now,
+    );
   }
 
   /** Closes the underlying SQLite connection. */

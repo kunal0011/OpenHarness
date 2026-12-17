@@ -3,15 +3,17 @@ import type {
   EventBus,
   PermissionDecision,
   SessionId,
+  SharedArtifactManager,
 } from "@harness/core";
 import { clampPermission } from "@harness/sandbox";
+import type { FileLockManager } from "./file-lock";
 import type {
   SubagentHandle,
   SubagentOrchestrator,
   SubagentResult,
 } from "./subagent-orchestrator";
 import type { SwarmMailbox } from "./mailbox";
-import type { SharedTaskGraph } from "./task-graph";
+import { CyclicDependencyError, type SharedTaskGraph, type TaskNode } from "./task-graph";
 import type { WorktreeHandle, WorktreeManager } from "./worktree-manager";
 
 export interface WorkerPermissionRequest {
@@ -34,6 +36,8 @@ export interface CoordinatorWorkerContext {
   parentSessionId: SessionId;
   mailbox?: SwarmMailbox;
   taskGraph?: SharedTaskGraph;
+  fileLockManager?: FileLockManager;
+  sharedArtifactManager?: SharedArtifactManager;
   requestPermission: (request: {
     toolName: string;
     args: Record<string, unknown>;
@@ -47,6 +51,8 @@ export interface CoordinatorWorkerSpec {
   role: string;
   prompt: string;
   taskId?: string;
+  /** Optional intra-batch worker IDs or task IDs that must complete before this worker starts. */
+  dependsOn?: string[];
   /** When `true` and a `WorktreeManager` is provided, runs this worker in an isolated git worktree. */
   mutating?: boolean;
   permissionCeiling?: PermissionDecision;
@@ -63,6 +69,8 @@ export interface CoordinatorModeOptions {
   defaultPermissionCeiling?: PermissionDecision;
   mailbox?: SwarmMailbox;
   taskGraph?: SharedTaskGraph;
+  fileLockManager?: FileLockManager;
+  sharedArtifactManager?: SharedArtifactManager;
   onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
 }
 
@@ -79,6 +87,8 @@ export interface CoordinatorRunOptions {
   abortSignal?: AbortSignal;
   mailbox?: SwarmMailbox;
   taskGraph?: SharedTaskGraph;
+  fileLockManager?: FileLockManager;
+  sharedArtifactManager?: SharedArtifactManager;
   onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
 }
 
@@ -148,6 +158,8 @@ export class CoordinatorMode {
   private readonly defaultPermissionCeiling: PermissionDecision;
   readonly mailbox?: SwarmMailbox;
   readonly taskGraph?: SharedTaskGraph;
+  readonly fileLockManager?: FileLockManager;
+  readonly sharedArtifactManager?: SharedArtifactManager;
   readonly onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
 
   constructor(options: CoordinatorModeOptions) {
@@ -158,10 +170,12 @@ export class CoordinatorMode {
     this.defaultPermissionCeiling = options.defaultPermissionCeiling ?? "ask";
     this.mailbox = options.mailbox;
     this.taskGraph = options.taskGraph;
+    this.fileLockManager = options.fileLockManager;
+    this.sharedArtifactManager = options.sharedArtifactManager;
     this.onWorkerPermissionRequest = options.onWorkerPermissionRequest;
   }
 
-  /** Creates a worker coordination context bound to mailbox, task graph, and permission bubbling. */
+  /** Creates a worker coordination context bound to mailbox, task graph, file locks, shared artifacts, and permission bubbling. */
   createWorkerContext(
     workerId: string,
     role: string,
@@ -169,12 +183,17 @@ export class CoordinatorMode {
     overrides?: {
       mailbox?: SwarmMailbox;
       taskGraph?: SharedTaskGraph;
+      fileLockManager?: FileLockManager;
+      sharedArtifactManager?: SharedArtifactManager;
       permissionCeiling?: PermissionDecision;
       onWorkerPermissionRequest?: WorkerPermissionRequestHandler;
     },
   ): CoordinatorWorkerContext {
     const mailbox = overrides?.mailbox ?? this.mailbox;
     const taskGraph = overrides?.taskGraph ?? this.taskGraph;
+    const fileLockManager = overrides?.fileLockManager ?? this.fileLockManager;
+    const sharedArtifactManager =
+      overrides?.sharedArtifactManager ?? this.sharedArtifactManager;
     const handler =
       overrides?.onWorkerPermissionRequest ?? this.onWorkerPermissionRequest;
     const ceiling =
@@ -186,6 +205,8 @@ export class CoordinatorMode {
       parentSessionId,
       mailbox,
       taskGraph,
+      fileLockManager,
+      sharedArtifactManager,
       requestPermission: async (req) => {
         if (ceiling === "deny") {
           return "deny";
@@ -215,162 +236,424 @@ export class CoordinatorMode {
     const mergeWorktrees = options.mergeWorktrees ?? true;
     const activeMailbox = options.mailbox ?? this.mailbox;
     const activeTaskGraph = options.taskGraph ?? this.taskGraph;
+    const activeFileLockManager =
+      options.fileLockManager ?? this.fileLockManager;
+    const activeSharedArtifactManager =
+      options.sharedArtifactManager ?? this.sharedArtifactManager;
     const activePermissionHandler =
       options.onWorkerPermissionRequest ?? this.onWorkerPermissionRequest;
 
-    const createdWorktrees: Array<{
-      workerIndex: number;
-      workerId: string;
-      handle: WorktreeHandle;
-    }> = [];
-    const worktreeByWorkerIndex = new Map<number, WorktreeHandle>();
-    const spawnedHandles: Array<{
+    const activeTaskById = new Map<string, TaskNode>();
+    if (activeTaskGraph) {
+      const existingTasks = await activeTaskGraph.listTasks();
+      for (const task of existingTasks) {
+        activeTaskById.set(task.id, task);
+      }
+    }
+
+    // Build intra-batch dependency graph and partition workers into topological waves
+    const workerCount = options.workers.length;
+    const workerIds = options.workers.map(
+      (spec, i) => spec?.id ?? `worker-${i + 1}`,
+    );
+    const indexByWorkerId = new Map<string, number>();
+    const indexByTaskId = new Map<string, number>();
+    for (let i = 0; i < workerCount; i += 1) {
+      const spec = options.workers[i];
+      if (!spec) continue;
+      indexByWorkerId.set(workerIds[i]!, i);
+      if (spec.taskId) {
+        indexByTaskId.set(spec.taskId, i);
+      }
+    }
+
+    const upstreamIndicesByWorker = new Map<number, Set<number>>();
+    const dependentsByWorker = new Map<number, number[]>();
+    const inDegree = new Map<number, number>();
+    const activeIndices: number[] = [];
+
+    for (let i = 0; i < workerCount; i += 1) {
+      const spec = options.workers[i];
+      if (!spec) continue;
+      activeIndices.push(i);
+      upstreamIndicesByWorker.set(i, new Set());
+      dependentsByWorker.set(i, []);
+      inDegree.set(i, 0);
+    }
+
+    for (const i of activeIndices) {
+      const spec = options.workers[i]!;
+      const workerId = workerIds[i]!;
+      const upstreams = upstreamIndicesByWorker.get(i)!;
+
+      for (const rawDep of spec.dependsOn ?? []) {
+        const dep = rawDep.trim();
+        if (!dep) continue;
+        const depIdx = indexByWorkerId.get(dep) ?? indexByTaskId.get(dep);
+        if (depIdx === i) {
+          throw new CyclicDependencyError(workerId, [workerId, workerId]);
+        }
+        if (depIdx !== undefined) {
+          upstreams.add(depIdx);
+        }
+      }
+
+      if (spec.taskId) {
+        const taskNode = activeTaskById.get(spec.taskId);
+        if (taskNode) {
+          for (const depTaskId of taskNode.dependsOn) {
+            const depIdx = indexByTaskId.get(depTaskId);
+            if (depIdx === i) {
+              throw new CyclicDependencyError(workerId, [workerId, workerId]);
+            }
+            if (depIdx !== undefined) {
+              upstreams.add(depIdx);
+            }
+          }
+        }
+      }
+
+      for (const depIdx of upstreams) {
+        dependentsByWorker.get(depIdx)!.push(i);
+      }
+      inDegree.set(i, upstreams.size);
+    }
+
+    const waves: number[][] = [];
+    const remaining = new Set<number>(activeIndices);
+    while (remaining.size > 0) {
+      const wave: number[] = [];
+      for (const i of remaining) {
+        if ((inDegree.get(i) ?? 0) === 0) {
+          wave.push(i);
+        }
+      }
+      if (wave.length === 0) {
+        const firstIdx = remaining.values().next().value!;
+        throw new CyclicDependencyError(
+          workerIds[firstIdx]!,
+          Array.from(remaining).map((idx) => workerIds[idx]!),
+        );
+      }
+      waves.push(wave);
+      for (const i of wave) {
+        remaining.delete(i);
+        for (const dep of dependentsByWorker.get(i) ?? []) {
+          inDegree.set(dep, (inDegree.get(dep) ?? 1) - 1);
+        }
+      }
+    }
+
+    const pendingWorktrees = new Map<string, WorktreeHandle>();
+    const activeWaveHandles = new Set<{
       idx: number;
       workerId: string;
       spec: CoordinatorWorkerSpec;
       handle: SubagentHandle;
-      wt?: WorktreeHandle;
+      settled: boolean;
+    }>();
+    const allSpawnedWorkers: Array<{
+      workerId: string;
+      childSessionId: SessionId;
     }> = [];
-    let settledAll = false;
+    const outcomeByIndex = new Map<number, CoordinatorWorkerOutcome>();
+    const mergeConflicts: string[] = [];
+    let mergeFailed = false;
 
     try {
-      // 1. Provision isolated git worktrees for mutating workers
-      if (this.worktreeManager) {
-        for (let i = 0; i < options.workers.length; i += 1) {
-          const spec = options.workers[i];
-          if (!spec || !spec.mutating) continue;
-          const workerId = spec.id ?? `worker-${i + 1}`;
-          const wt = await this.worktreeManager.create({
-            name: `${workerId}-${spec.role}`,
-          });
-          createdWorktrees.push({ workerIndex: i, workerId, handle: wt });
-          worktreeByWorkerIndex.set(i, wt);
-        }
-      }
+      for (const wave of waves) {
+        const readyIndices: number[] = [];
 
-      // 2. Spawn workers incrementally so partial-spawn failures cancel & await prior workers
-      for (let idx = 0; idx < options.workers.length; idx += 1) {
-        const spec = options.workers[idx];
-        if (!spec) continue;
-        const workerId = spec.id ?? `worker-${idx + 1}`;
-        const wt = worktreeByWorkerIndex.get(idx);
-        const effectiveCeiling = clampPermission(
-          spec.permissionCeiling ?? parentCeiling,
-          parentCeiling,
-        );
-        const workerPermissionHandler =
-          spec.onPermissionRequest ?? activePermissionHandler;
-        const workerCtx = this.createWorkerContext(
-          workerId,
-          spec.role,
-          options.parentSessionId,
-          {
-            mailbox: activeMailbox,
-            taskGraph: activeTaskGraph,
-            permissionCeiling: effectiveCeiling,
-            onWorkerPermissionRequest: workerPermissionHandler,
-          },
-        );
-        if (spec.taskId && activeTaskGraph) {
-          const existingTasks = await activeTaskGraph.listTasks();
-          const target = existingTasks.find((t) => t.id === spec.taskId);
-          if (target && target.status === "pending") {
-            await activeTaskGraph.claimTask(spec.taskId, workerId);
-          }
-        }
-        const handle = this.orchestrator.spawn({
-          parentSessionId: options.parentSessionId,
-          role: spec.role,
-          prompt: spec.prompt,
-          workerId,
-          workspaceDir: wt?.path ?? spec.workspaceDir,
-          parentDepth,
-          parentPermissionCeiling: parentCeiling,
-          permissionCeiling: effectiveCeiling,
-          maxSteps: spec.maxSteps,
-          abortSignal: options.abortSignal,
-          eventBus: this.eventBus,
-          onPermissionRequest: workerPermissionHandler
-            ? (req) =>
-                workerCtx.requestPermission({
-                  toolName: req.toolName,
-                  args: req.args,
-                  reason: req.reason,
-                  childSessionId: req.childSessionId,
-                })
-            : undefined,
-        });
-        spawnedHandles.push({ idx, workerId, spec, handle, wt });
-      }
+        for (const idx of wave) {
+          const spec = options.workers[idx]!;
+          const workerId = workerIds[idx]!;
 
-      // 3. Collect all worker results
-      const settled = await Promise.all(
-        spawnedHandles.map(async (entry) => {
-          const result = await entry.handle.done;
-          if (entry.spec.taskId && activeTaskGraph) {
-            if (result.ok) {
-              await activeTaskGraph.completeTask(
-                entry.spec.taskId,
-                result.summary,
-              );
-            } else {
-              await activeTaskGraph.failTask(
-                entry.spec.taskId,
-                result.error ?? result.summary,
-              );
+          // Check whether any intra-batch or external task dependency failed
+          const failedUpstreamIds: string[] = [];
+          for (const upIdx of upstreamIndicesByWorker.get(idx) ?? []) {
+            const upOutcome = outcomeByIndex.get(upIdx);
+            if (!upOutcome || !upOutcome.result.ok) {
+              failedUpstreamIds.push(workerIds[upIdx]!);
             }
           }
-          return { ...entry, result };
-        }),
-      );
-      settledAll = true;
-
-      // 4. Sequentially merge successful mutating worktrees in deterministic order
-      const mergeConflicts: string[] = [];
-      let mergeFailed = false;
-      const outcomes: CoordinatorWorkerOutcome[] = [];
-
-      for (const item of settled) {
-        let wtInfo: CoordinatorWorkerWorktreeInfo | undefined;
-
-        if (item.wt && this.worktreeManager) {
-          if (mergeWorktrees && item.result.ok) {
-            const mergeRes = await this.worktreeManager.merge(item.wt, {
-              commitMessage: `feat(${item.spec.role}): ${item.workerId} changes`,
-              mergeMessage: `Merge worker ${item.workerId} (${item.spec.role})`,
-            });
-            wtInfo = {
-              id: item.wt.id,
-              branchName: item.wt.branchName,
-              path: item.wt.path,
-              merged: mergeRes.merged,
-              conflict: mergeRes.conflict,
-              mergeError: mergeRes.error,
-            };
-            if (!mergeRes.ok) {
-              mergeFailed = true;
-              if (mergeRes.conflict) {
-                mergeConflicts.push(item.workerId);
+          if (spec.taskId) {
+            const taskNode = activeTaskById.get(spec.taskId);
+            if (taskNode) {
+              for (const depTaskId of taskNode.dependsOn) {
+                if (
+                  !indexByTaskId.has(depTaskId) &&
+                  activeTaskById.get(depTaskId)?.status === "failed"
+                ) {
+                  failedUpstreamIds.push(depTaskId);
+                }
               }
             }
-          } else {
-            wtInfo = {
-              id: item.wt.id,
-              branchName: item.wt.branchName,
-              path: item.wt.path,
-              merged: false,
-              conflict: false,
-            };
           }
+
+          if (failedUpstreamIds.length > 0) {
+            const effectiveCeiling = clampPermission(
+              spec.permissionCeiling ?? parentCeiling,
+              parentCeiling,
+            );
+            const errorMsg = `Skipped due to failed upstream dependency: ${failedUpstreamIds.join(", ")}`;
+            outcomeByIndex.set(idx, {
+              workerId,
+              role: spec.role,
+              result: {
+                taskId: spec.taskId ?? `skipped-${workerId}`,
+                childSessionId: `skipped:${options.parentSessionId}:${workerId}`,
+                parentSessionId: options.parentSessionId,
+                role: spec.role,
+                status: "failed",
+                ok: false,
+                summary: errorMsg,
+                text: "",
+                steps: 0,
+                usage: {
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  cacheReadTokens: 0,
+                  cacheWriteTokens: 0,
+                },
+                depth: parentDepth + 1,
+                permissionCeiling: effectiveCeiling,
+                durationMs: 0,
+                error: errorMsg,
+                steeredInstructions: [],
+              },
+            });
+            continue;
+          }
+
+          readyIndices.push(idx);
         }
 
-        outcomes.push({
-          workerId: item.workerId,
-          role: item.spec.role,
-          result: item.result,
-          worktree: wtInfo,
-        });
+        if (readyIndices.length === 0) {
+          continue;
+        }
+
+        const worktreeByWorkerIndex = new Map<number, WorktreeHandle>();
+        const waveSpawned: Array<{
+          idx: number;
+          workerId: string;
+          spec: CoordinatorWorkerSpec;
+          handle: SubagentHandle;
+          wt?: WorktreeHandle;
+          settled: boolean;
+        }> = [];
+
+        try {
+          // 1. Provision isolated git worktrees for mutating workers in this wave
+          if (this.worktreeManager) {
+            for (const i of readyIndices) {
+              const spec = options.workers[i]!;
+              if (!spec.mutating) continue;
+              const workerId = workerIds[i]!;
+              const wt = await this.worktreeManager.create({
+                name: `${workerId}-${spec.role}`,
+              });
+              pendingWorktrees.set(wt.id, wt);
+              worktreeByWorkerIndex.set(i, wt);
+            }
+          }
+
+          // 2. Spawn workers in this wave incrementally so partial-spawn failures cancel & await prior workers
+          for (const idx of readyIndices) {
+            const spec = options.workers[idx]!;
+            const workerId = workerIds[idx]!;
+            const wt = worktreeByWorkerIndex.get(idx);
+            const effectiveCeiling = clampPermission(
+              spec.permissionCeiling ?? parentCeiling,
+              parentCeiling,
+            );
+            const workerPermissionHandler =
+              spec.onPermissionRequest ?? activePermissionHandler;
+            const workerCtx = this.createWorkerContext(
+              workerId,
+              spec.role,
+              options.parentSessionId,
+              {
+                mailbox: activeMailbox,
+                taskGraph: activeTaskGraph,
+                fileLockManager: activeFileLockManager,
+                sharedArtifactManager: activeSharedArtifactManager,
+                permissionCeiling: effectiveCeiling,
+                onWorkerPermissionRequest: workerPermissionHandler,
+              },
+            );
+            if (spec.taskId && activeTaskGraph) {
+              const target = activeTaskById.get(spec.taskId);
+              if (target && target.status === "pending") {
+                const claimed = await activeTaskGraph.claimTask(
+                  spec.taskId,
+                  workerId,
+                );
+                activeTaskById.set(spec.taskId, claimed);
+              }
+            }
+            const handle = this.orchestrator.spawn({
+              parentSessionId: options.parentSessionId,
+              role: spec.role,
+              prompt: spec.prompt,
+              workerId,
+              workspaceDir: wt?.path ?? spec.workspaceDir,
+              parentDepth,
+              parentPermissionCeiling: parentCeiling,
+              permissionCeiling: effectiveCeiling,
+              maxSteps: spec.maxSteps,
+              abortSignal: options.abortSignal,
+              eventBus: this.eventBus,
+              workerContext: workerCtx,
+              onPermissionRequest: workerPermissionHandler
+                ? (req) =>
+                    workerCtx.requestPermission({
+                      toolName: req.toolName,
+                      args: req.args,
+                      reason: req.reason,
+                      childSessionId: req.childSessionId,
+                    })
+                : undefined,
+            });
+            const entry = {
+              idx,
+              workerId,
+              spec,
+              handle,
+              wt,
+              settled: false,
+            };
+            waveSpawned.push(entry);
+            activeWaveHandles.add(entry);
+            allSpawnedWorkers.push({
+              workerId,
+              childSessionId: handle.childSessionId,
+            });
+          }
+
+          // 3. Collect all worker results in this wave
+          const settled = await Promise.all(
+            waveSpawned.map(async (entry) => {
+              const result = await entry.handle.done;
+              entry.settled = true;
+              activeWaveHandles.delete(entry);
+              if (entry.spec.taskId && activeTaskGraph) {
+                if (result.ok) {
+                  const updated = await activeTaskGraph.completeTask(
+                    entry.spec.taskId,
+                    result.summary,
+                  );
+                  activeTaskById.set(entry.spec.taskId, updated);
+                } else {
+                  const updated = await activeTaskGraph.failTask(
+                    entry.spec.taskId,
+                    result.error ?? result.summary,
+                  );
+                  activeTaskById.set(entry.spec.taskId, updated);
+                }
+              }
+              return { ...entry, result };
+            }),
+          );
+
+          // 4. Sequentially merge successful mutating worktrees in deterministic order
+          for (const item of settled) {
+            let wtInfo: CoordinatorWorkerWorktreeInfo | undefined;
+
+            if (item.wt && this.worktreeManager) {
+              if (mergeWorktrees && item.result.ok) {
+                try {
+                  const mergeRes = await this.worktreeManager.merge(item.wt, {
+                    commitMessage: `feat(${item.spec.role}): ${item.workerId} changes`,
+                    mergeMessage: `Merge worker ${item.workerId} (${item.spec.role})`,
+                  });
+                  wtInfo = {
+                    id: item.wt.id,
+                    branchName: item.wt.branchName,
+                    path: item.wt.path,
+                    merged: mergeRes.merged,
+                    conflict: mergeRes.conflict,
+                    mergeError: mergeRes.error,
+                  };
+                  if (!mergeRes.ok) {
+                    mergeFailed = true;
+                    if (mergeRes.conflict) {
+                      mergeConflicts.push(item.workerId);
+                    }
+                  }
+                } catch (err) {
+                  mergeFailed = true;
+                  wtInfo = {
+                    id: item.wt.id,
+                    branchName: item.wt.branchName,
+                    path: item.wt.path,
+                    merged: false,
+                    conflict: false,
+                    mergeError:
+                      err instanceof Error ? err.message : String(err),
+                  };
+                }
+              } else {
+                wtInfo = {
+                  id: item.wt.id,
+                  branchName: item.wt.branchName,
+                  path: item.wt.path,
+                  merged: false,
+                  conflict: false,
+                };
+              }
+            }
+
+            outcomeByIndex.set(item.idx, {
+              workerId: item.workerId,
+              role: item.spec.role,
+              result: item.result,
+              worktree: wtInfo,
+            });
+          }
+        } finally {
+          // Cancel and await any unsettled handles in this wave before worktree cleanup
+          const unsettled = waveSpawned.filter((entry) => !entry.settled);
+          if (unsettled.length > 0) {
+            for (const entry of unsettled) {
+              this.orchestrator.cancel(
+                entry.handle.taskId,
+                "Coordinator aborted before all workers settled",
+              );
+            }
+            await Promise.allSettled(
+              unsettled.map(async (entry) => {
+                await entry.handle.done;
+                entry.settled = true;
+                activeWaveHandles.delete(entry);
+              }),
+            );
+          }
+
+          if (this.worktreeManager && worktreeByWorkerIndex.size > 0) {
+            for (const wt of worktreeByWorkerIndex.values()) {
+              try {
+                await this.worktreeManager.remove(wt, {
+                  force: true,
+                  deleteBranch: true,
+                });
+              } catch {
+                // Guarded per-handle cleanup so partial failures do not strand sibling worktrees
+              } finally {
+                pendingWorktrees.delete(wt.id);
+              }
+            }
+            try {
+              await this.worktreeManager.prune();
+            } catch {
+              // Best-effort prune
+            }
+          }
+        }
       }
+
+      const outcomes: CoordinatorWorkerOutcome[] = activeIndices.map(
+        (idx) => outcomeByIndex.get(idx)!,
+      );
 
       // 5. Build final synthesis (optional LLM synthesis turn or deterministic summary)
       const structuredSummary = buildDeterministicSynthesis(
@@ -417,25 +700,40 @@ export class CoordinatorMode {
         mergeConflicts,
       };
     } finally {
-      if (!settledAll && spawnedHandles.length > 0) {
-        for (const entry of spawnedHandles) {
+      if (activeWaveHandles.size > 0) {
+        const leftover = Array.from(activeWaveHandles);
+        for (const entry of leftover) {
           this.orchestrator.cancel(
             entry.handle.taskId,
             "Coordinator aborted before all workers settled",
           );
         }
         await Promise.allSettled(
-          spawnedHandles.map((entry) => entry.handle.done),
+          leftover.map((entry) => entry.handle.done),
         );
       }
-      if (this.worktreeManager && createdWorktrees.length > 0) {
-        for (const entry of createdWorktrees) {
-          await this.worktreeManager.remove(entry.handle, {
-            force: true,
-            deleteBranch: true,
-          });
+      if (activeFileLockManager) {
+        for (const entry of allSpawnedWorkers) {
+          activeFileLockManager.releaseAll(entry.workerId);
+          activeFileLockManager.releaseAll(entry.childSessionId);
         }
-        await this.worktreeManager.prune();
+      }
+      if (this.worktreeManager && pendingWorktrees.size > 0) {
+        for (const wt of pendingWorktrees.values()) {
+          try {
+            await this.worktreeManager.remove(wt, {
+              force: true,
+              deleteBranch: true,
+            });
+          } catch {
+            // Guarded per-handle cleanup
+          }
+        }
+        try {
+          await this.worktreeManager.prune();
+        } catch {
+          // Best-effort prune
+        }
       }
     }
   }

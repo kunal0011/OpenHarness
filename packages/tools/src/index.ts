@@ -4,4 +4,8 @@ export * from "./streaming-executor";
 export * from "./result-offloader";
 export * from "./code-runner";
 export * from "./diff-utils";
+export * from "./stream-utils";
+export * from "./process/command-semantics";
+export * from "./process/output-store";
+export * from "./process/process-manager";
 export * from "./builtin/index";

@@ -6,6 +6,7 @@ import type {
   SessionId,
   ToolCallId,
   ToolContext,
+  ToolOutputEvent,
   TurnId,
 } from "@harness/core";
 import {
@@ -16,7 +17,9 @@ import {
 } from "./tool";
 
 const DEFAULT_MAX_CONCURRENCY = 10;
-const PREVIEW_LIMIT = 200;
+const PREVIEW_LIMIT = 4000;
+const OUTPUT_THROTTLE_MS = 100;
+const OUTPUT_THROTTLE_BYTES = 8 * 1024;
 
 const DECISION_RANK: Record<PermissionDecision, number> = {
   deny: 0,
@@ -33,6 +36,38 @@ function clampPermission(
 
 function isPermissionDecision(value: unknown): value is PermissionDecision {
   return value === "allow" || value === "ask" || value === "deny";
+}
+
+/**
+ * Explicit fatal error marker that intentionally aborts sibling parallel tools
+ * via `siblingAbortController`. Routine recoverable tool errors (`ENOENT`,
+ * `SyntaxError`, `StaleFileError`, `HashlineMismatchError`, Zod/permission denials)
+ * must NOT use this class.
+ */
+export class FatalToolError extends Error {
+  readonly fatal = true;
+
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "FatalToolError";
+  }
+}
+
+/**
+ * Returns `true` ONLY when `err` carries an explicit fatal abort marker
+ * (`FatalToolError`, `SiblingAbortError`, or `{ fatal: true }`).
+ * Routine recoverable errors (`ENOENT`, `EACCES`, `SyntaxError`,
+ * `HashlineMismatchError`, `StaleFileError`, Zod errors, etc.) return `false`
+ * so sibling parallel tools keep running cleanly.
+ */
+export function isFatalToolError(err: unknown): boolean {
+  if (err instanceof FatalToolError || err instanceof SiblingAbortError) {
+    return true;
+  }
+  if (typeof err === "object" && err !== null && "fatal" in err) {
+    return (err as { fatal?: unknown }).fatal === true;
+  }
+  return false;
 }
 
 /** Error reason passed to `siblingAbortController.abort()` when a sibling tool fails fatally. */
@@ -64,6 +99,8 @@ export interface ToolCallInput<TArgs = Record<string, unknown>> {
   args: TArgs;
   /** Optional direct tool instance; falls back to `registry.get(toolName)` when omitted. */
   tool?: AnyTool;
+  /** Optional Turn Items v2 item ID associated with this tool call (defaults to `toolCallId`). */
+  itemId?: string;
 }
 
 /** Ordered execution outcome returned by {@link StreamingToolExecutor.flushOrderedResults}. */
@@ -74,6 +111,7 @@ export interface ToolExecutionResult<TOutput = unknown> {
   output?: TOutput;
   error?: string;
   aborted: boolean;
+  denied?: boolean;
   fatal?: boolean;
   durationMs: number;
 }
@@ -92,6 +130,7 @@ export interface StreamingToolExecutorOptions {
   permissionCeiling?: PermissionDecision;
   agentDepth?: number;
   parentSessionId?: SessionId;
+  parentItemId?: string;
   eventBus?: EventBus;
   emit?: (event: HarnessEvent) => void;
   evaluatePermission?: (
@@ -127,6 +166,7 @@ export interface StreamingToolExecutorOptions {
         source?: string;
       };
   requestInteractiveApproval?: (req: {
+    requestId?: string;
     sessionId: SessionId;
     turnId: TurnId;
     toolCallId: ToolCallId;
@@ -139,6 +179,7 @@ export interface StreamingToolExecutorOptions {
     | { decision: PermissionDecision; reason?: string };
   runPreToolCallHook?: (ctx: {
     sessionId: SessionId;
+    toolCallId: ToolCallId;
     toolName: string;
     args: Record<string, unknown>;
   }) =>
@@ -155,6 +196,7 @@ export interface StreamingToolExecutorOptions {
     | void;
   runPostToolCallHook?: (ctx: {
     sessionId: SessionId;
+    toolCallId: ToolCallId;
     toolName: string;
     args: Record<string, unknown>;
     output?: unknown;
@@ -164,12 +206,19 @@ export interface StreamingToolExecutorOptions {
     | { output?: unknown; error?: string }
     | void;
   redactOutput?: <T>(value: T) => T;
+  /** Optional ordinal allocator for tool-emitted TurnItems (e.g. `render_canvas`). */
+  allocOrdinal?: () => number;
+  /** Current step index for tool-emitted TurnItems. */
+  stepIndex?: number;
+  /** Optional callback invoked when a tool emits a TurnItem (`item.started` / `item.completed`). */
+  onToolEmittedItem?: (item: Extract<HarnessEvent, { type: "item.completed" }>["item"]) => Promise<void> | void;
 }
 
 type EntryStatus = "queued" | "running" | "completed";
 
 interface TrackedTool {
   toolCallId: ToolCallId;
+  itemId: string;
   toolName: string;
   rawArgs: unknown;
   parsedArgs: unknown;
@@ -178,6 +227,7 @@ interface TrackedTool {
   isConcurrencySafe: boolean;
   interruptBehavior: InterruptBehavior;
   status: EntryStatus;
+  emittedStarted: boolean;
   abortController: AbortController;
   cleanupAbortListeners?: () => void;
   completionPromise?: Promise<void>;
@@ -204,6 +254,18 @@ function buildResultPreview(output: unknown): string | undefined {
   }
   if (typeof output === "string") {
     return output.slice(0, PREVIEW_LIMIT);
+  }
+  if (output && typeof output === "object" && !Array.isArray(output)) {
+    const rec = output as Record<string, unknown>;
+    if (typeof rec.stdout === "string" || typeof rec.stderr === "string") {
+      const parts: string[] = [];
+      if (typeof rec.stdout === "string" && rec.stdout) parts.push(rec.stdout);
+      if (typeof rec.stderr === "string" && rec.stderr) parts.push(rec.stderr);
+      const exitCode = typeof rec.exitCode === "number" ? rec.exitCode : 0;
+      if (exitCode !== 0) parts.push(`[exit ${exitCode}]`);
+      const text = parts.join("\n").trim();
+      return (text || `exitCode: ${exitCode}`).slice(0, PREVIEW_LIMIT);
+    }
   }
   try {
     const serialized = JSON.stringify(output);
@@ -234,21 +296,31 @@ function shouldAbortOnParentReason(
 
 function isExplicitFatalOutput(
   value: unknown,
-): value is { ok: false; fatal?: boolean; error?: string } {
+): value is { ok?: false; fatal: true; error?: string } {
   if (typeof value !== "object" || value === null) {
     return false;
   }
   const candidate = value as Record<string, unknown>;
-  return candidate.ok === false;
+  return candidate.fatal === true && candidate.ok !== true;
+}
+
+function isToolOutputEvent(
+  event: HarnessEvent | ToolOutputEvent,
+): event is ToolOutputEvent {
+  return (
+    event.type === "output" &&
+    typeof (event as ToolOutputEvent).chunk === "string"
+  );
 }
 
 /**
  * Executes streaming tool calls with fail-closed serial barriers:
  * - Consecutive `isConcurrencySafe: true` tools run in parallel up to `maxConcurrency`.
  * - Non-concurrent (`isConcurrencySafe: false`) tools act as serial barriers.
- * - Fatal errors abort `siblingAbortController` to cancel in-flight siblings without
- *   aborting the parent turn signal, while `flushOrderedResults()` returns all results
- *   in original `push` order.
+ * - Routine recoverable errors (`ENOENT`, `SyntaxError`, `HashlineMismatchError`,
+ *   `StaleFileError`, Zod/permission denials) fail ONLY that entry without aborting siblings.
+ * - Explicit fatal errors (`FatalToolError` / `{ fatal: true }`) abort `siblingAbortController`.
+ * - `tool.call_started` is ALWAYS emitted strictly before validation, approval, and completion.
  */
 export class StreamingToolExecutor {
   readonly siblingAbortController = new AbortController();
@@ -262,6 +334,7 @@ export class StreamingToolExecutor {
   private readonly permissionCeiling: PermissionDecision;
   private readonly agentDepth?: number;
   private readonly parentSessionId?: SessionId;
+  private readonly parentItemId?: string;
   private readonly eventBus?: EventBus;
   private readonly externalEmit?: (event: HarnessEvent) => void;
   private readonly evaluatePermission?: StreamingToolExecutorOptions["evaluatePermission"];
@@ -271,6 +344,10 @@ export class StreamingToolExecutor {
   private readonly runPreToolCallHook?: StreamingToolExecutorOptions["runPreToolCallHook"];
   private readonly runPostToolCallHook?: StreamingToolExecutorOptions["runPostToolCallHook"];
   private readonly redactOutput?: StreamingToolExecutorOptions["redactOutput"];
+  private readonly allocOrdinal?: StreamingToolExecutorOptions["allocOrdinal"];
+  private readonly stepIndex?: number;
+  private readonly onToolEmittedItem?: StreamingToolExecutorOptions["onToolEmittedItem"];
+  private fallbackItemOrdinal = 0;
 
   private readonly queue: TrackedTool[] = [];
 
@@ -287,6 +364,7 @@ export class StreamingToolExecutor {
     this.permissionCeiling = options.permissionCeiling ?? "ask";
     this.agentDepth = options.agentDepth;
     this.parentSessionId = options.parentSessionId;
+    this.parentItemId = options.parentItemId;
     this.eventBus = options.eventBus;
     this.externalEmit = options.emit;
     this.evaluatePermission = options.evaluatePermission;
@@ -296,6 +374,9 @@ export class StreamingToolExecutor {
     this.runPreToolCallHook = options.runPreToolCallHook;
     this.runPostToolCallHook = options.runPostToolCallHook;
     this.redactOutput = options.redactOutput;
+    this.allocOrdinal = options.allocOrdinal;
+    this.stepIndex = options.stepIndex;
+    this.onToolEmittedItem = options.onToolEmittedItem;
   }
 
   get pendingCount(): number {
@@ -338,6 +419,7 @@ export class StreamingToolExecutor {
 
     const entry: TrackedTool = {
       toolCallId: toolCall.toolCallId,
+      itemId: toolCall.itemId ?? toolCall.toolCallId,
       toolName: toolCall.toolName,
       rawArgs: toolCall.args,
       parsedArgs,
@@ -346,6 +428,7 @@ export class StreamingToolExecutor {
       isConcurrencySafe,
       interruptBehavior,
       status: "queued",
+      emittedStarted: false,
       abortController,
       cleanupAbortListeners,
     };
@@ -355,11 +438,25 @@ export class StreamingToolExecutor {
   }
 
   /**
-   * Abort all in-flight and queued sibling tools.
+   * Abort all in-flight and queued sibling tools and wait for in-flight entries to settle.
    */
-  abort(reason?: unknown): void {
+  abort(reason?: unknown): Promise<void> | void {
     if (!this.siblingAbortController.signal.aborted) {
       this.siblingAbortController.abort(reason ?? new Error("Executor aborted"));
+    }
+    return this.awaitSettledTools();
+  }
+
+  private async awaitSettledTools(): Promise<void> {
+    while (true) {
+      const pending = this.queue
+        .filter((e) => e.status !== "completed")
+        .map((e) => e.completionPromise)
+        .filter((p): p is Promise<void> => p !== undefined);
+      if (pending.length === 0) {
+        break;
+      }
+      await Promise.allSettled(pending);
     }
   }
 
@@ -484,8 +581,34 @@ export class StreamingToolExecutor {
     });
   }
 
+  private emitStartedOnce(
+    entry: TrackedTool,
+    args: Record<string, unknown>,
+  ): void {
+    if (entry.emittedStarted) {
+      return;
+    }
+    entry.emittedStarted = true;
+    this.emitEvent({
+      type: "tool.call_started",
+      sessionId: this.sessionId,
+      turnId: this.turnId,
+      toolCallId: entry.toolCallId,
+      itemId: entry.itemId,
+      ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
+      toolName: entry.toolName,
+      args,
+      timestamp: Date.now(),
+    });
+  }
+
   private async executeEntry(entry: TrackedTool): Promise<void> {
     const startedAt = Date.now();
+    const initialArgs = normalizeArgsRecord(entry.parsedArgs ?? entry.rawArgs);
+
+    // Emit tool.call_started strictly BEFORE abort, validation, authorization,
+    // hooks, or completion so tool.call_completed never fires for an unstarted call.
+    this.emitStartedOnce(entry, initialArgs);
 
     if (entry.abortController.signal.aborted) {
       this.failEntry(
@@ -511,7 +634,13 @@ export class StreamingToolExecutor {
 
     const auth = await this.authorizeEntry(entry, effectiveArgs);
     if (!auth.allowed) {
-      this.failEntry(entry, auth.reason, 0, Boolean(auth.aborted));
+      this.failEntry(
+        entry,
+        auth.reason,
+        0,
+        Boolean(auth.aborted),
+        !auth.aborted,
+      );
       return;
     }
 
@@ -530,6 +659,7 @@ export class StreamingToolExecutor {
       try {
         const preRes = await this.runPreToolCallHook({
           sessionId: this.sessionId,
+          toolCallId: entry.toolCallId,
           toolName: entry.toolName,
           args: effectiveArgs,
         });
@@ -538,6 +668,8 @@ export class StreamingToolExecutor {
             entry,
             preRes.reason ?? `Tool "${entry.toolName}" blocked by pre_tool_call hook`,
             0,
+            false,
+            true,
           );
           return;
         }
@@ -577,18 +709,86 @@ export class StreamingToolExecutor {
       return;
     }
 
-    // Step 6: Execute tool
-    this.emitEvent({
-      type: "tool.call_started",
-      sessionId: this.sessionId,
-      turnId: this.turnId,
-      toolCallId: entry.toolCallId,
-      toolName: entry.toolName,
-      args: effectiveArgs,
-      timestamp: Date.now(),
-    });
+    // Step 6: Execute tool with throttled ToolContext.emit -> item.delta (field="output")
+    let pendingOut = "";
+    let pendingStream: "stdout" | "stderr" | undefined;
+    let outTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const context: ToolContext = {
+    const flushOutputDelta = () => {
+      if (outTimer !== null) {
+        clearTimeout(outTimer);
+        outTimer = null;
+      }
+      if (pendingOut.length > 0) {
+        const delta = pendingOut;
+        const stream = pendingStream;
+        pendingOut = "";
+        this.emitEvent({
+          type: "item.delta",
+          sessionId: this.sessionId,
+          turnId: this.turnId,
+          itemId: entry.itemId,
+          ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
+          field: "output",
+          delta,
+          ...(stream ? { stream } : {}),
+          timestamp: Date.now(),
+        });
+      }
+    };
+
+    const handleToolEmit = (event: HarnessEvent | ToolOutputEvent) => {
+      if (isToolOutputEvent(event)) {
+        if (!event.chunk) {
+          return;
+        }
+        if (pendingOut.length > 0 && pendingStream !== event.stream) {
+          flushOutputDelta();
+        }
+        pendingStream = event.stream;
+        pendingOut += event.chunk;
+        if (Buffer.byteLength(pendingOut, "utf8") >= OUTPUT_THROTTLE_BYTES) {
+          flushOutputDelta();
+        } else if (outTimer === null) {
+          outTimer = setTimeout(flushOutputDelta, OUTPUT_THROTTLE_MS);
+        }
+        return;
+      }
+      if (event.type === "diff.proposed" && !event.toolCallId) {
+        this.emitEvent({
+          ...event,
+          toolCallId: entry.toolCallId,
+          itemId: entry.itemId,
+        });
+        return;
+      }
+      if (event.type === "item.completed" || event.type === "item.started") {
+        const nextOrdinal = this.allocOrdinal
+          ? this.allocOrdinal()
+          : event.item.ordinal > 0
+            ? event.item.ordinal
+            : this.fallbackItemOrdinal++;
+        const enrichedItem = {
+          ...event.item,
+          ordinal: nextOrdinal,
+          ...(this.stepIndex !== undefined ? { stepIndex: this.stepIndex } : {}),
+        };
+        if (event.type === "item.completed" && this.onToolEmittedItem) {
+          void Promise.resolve(this.onToolEmittedItem(enrichedItem)).catch(() => {});
+        }
+        this.emitEvent({
+          ...event,
+          item: enrichedItem,
+        } as HarnessEvent);
+        return;
+      }
+      this.emitEvent(event);
+    };
+
+    const context: ToolContext & {
+      allocOrdinal?: () => number;
+      stepIndex?: number;
+    } = {
       sessionId: this.sessionId,
       turnId: this.turnId,
       toolCallId: entry.toolCallId,
@@ -597,11 +797,15 @@ export class StreamingToolExecutor {
       permissionCeiling: this.permissionCeiling,
       agentDepth: this.agentDepth,
       parentSessionId: this.parentSessionId,
-      emit: (event) => this.emitEvent(event),
+      parentItemId: entry.itemId,
+      emit: handleToolEmit,
+      ...(this.allocOrdinal ? { allocOrdinal: this.allocOrdinal } : {}),
+      ...(this.stepIndex !== undefined ? { stepIndex: this.stepIndex } : {}),
     };
 
     try {
       const output = await entry.tool.execute(typedArgs, context);
+      flushOutputDelta();
       const durationMs = Date.now() - startedAt;
 
       if (entry.abortController.signal.aborted) {
@@ -616,7 +820,7 @@ export class StreamingToolExecutor {
           durationMs,
         };
       } else if (isExplicitFatalOutput(output)) {
-        const fatal = Boolean(output.fatal);
+        const fatal = output.fatal === true;
         if (fatal && !this.siblingAbortController.signal.aborted) {
           this.siblingAbortController.abort(
             new SiblingAbortError(
@@ -647,10 +851,12 @@ export class StreamingToolExecutor {
         };
       }
     } catch (err) {
+      flushOutputDelta();
       const durationMs = Date.now() - startedAt;
       const wasAborted = entry.abortController.signal.aborted;
+      const fatal = !wasAborted && isFatalToolError(err);
 
-      if (!wasAborted && !this.siblingAbortController.signal.aborted) {
+      if (fatal && !this.siblingAbortController.signal.aborted) {
         this.siblingAbortController.abort(
           new SiblingAbortError(entry.toolCallId, entry.toolName, err),
         );
@@ -662,9 +868,11 @@ export class StreamingToolExecutor {
         ok: false,
         error: formatError(err),
         aborted: wasAborted,
-        fatal: !wasAborted,
+        fatal,
         durationMs,
       };
+    } finally {
+      flushOutputDelta();
     }
 
     // Step 7: post_tool_call hook + redactOutput
@@ -672,6 +880,7 @@ export class StreamingToolExecutor {
       try {
         const postRes = await this.runPostToolCallHook({
           sessionId: this.sessionId,
+          toolCallId: entry.toolCallId,
           toolName: entry.toolName,
           args: effectiveArgs,
           output: entry.result.output,
@@ -771,7 +980,7 @@ export class StreamingToolExecutor {
               reason: `Permission denied for tool "${entry.toolName}": invalid permission.ask hook decision`,
             };
           }
-          decision = hookRes.decision === "deny" ? "deny" : hookRes.decision;
+          decision = clampPermission(hookRes.decision, this.permissionCeiling);
         }
       } catch (err) {
         return {
@@ -808,7 +1017,7 @@ export class StreamingToolExecutor {
       }
     }
 
-    // Step 4: Interactive approval when decision is "ask"
+    // Step 4: Interactive approval when decision is "ask" — generate ONE canonical requestId
     if (decision === "ask") {
       if (this.requestInteractiveApproval) {
         const requestId = randomUUID();
@@ -817,14 +1026,33 @@ export class StreamingToolExecutor {
           sessionId: this.sessionId,
           turnId: this.turnId,
           requestId,
+          toolCallId: entry.toolCallId,
+          itemId: entry.itemId,
+          ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
           toolName: entry.toolName,
           args,
           reason,
           timestamp: Date.now(),
         });
+        this.emitEvent({
+          type: "item.updated",
+          sessionId: this.sessionId,
+          turnId: this.turnId,
+          itemId: entry.itemId,
+          ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
+          patch: {
+            status: "awaiting_approval",
+            approval: {
+              requestId,
+              reason,
+            },
+          },
+          timestamp: Date.now(),
+        });
 
         try {
           const approval = await this.requestInteractiveApproval({
+            requestId,
             sessionId: this.sessionId,
             turnId: this.turnId,
             toolCallId: entry.toolCallId,
@@ -835,7 +1063,7 @@ export class StreamingToolExecutor {
           });
 
           if (entry.abortController.signal.aborted) {
-            this.emitPermissionResolved(requestId, "deny");
+            this.emitPermissionResolved(entry, requestId, "deny");
             return {
               allowed: false,
               aborted: true,
@@ -846,10 +1074,44 @@ export class StreamingToolExecutor {
           }
 
           if (approval?.decision === "allow") {
-            this.emitPermissionResolved(requestId, "allow");
+            this.emitPermissionResolved(entry, requestId, "allow");
+            this.emitEvent({
+              type: "item.updated",
+              sessionId: this.sessionId,
+              turnId: this.turnId,
+              itemId: entry.itemId,
+              ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
+              patch: {
+                status: "in_progress",
+                approval: {
+                  requestId,
+                  decision: "allow",
+                  reason: approval.reason ?? reason,
+                  resolvedAt: Date.now(),
+                },
+              },
+              timestamp: Date.now(),
+            });
             decision = "allow";
           } else {
-            this.emitPermissionResolved(requestId, "deny");
+            this.emitPermissionResolved(entry, requestId, "deny");
+            this.emitEvent({
+              type: "item.updated",
+              sessionId: this.sessionId,
+              turnId: this.turnId,
+              itemId: entry.itemId,
+              ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
+              patch: {
+                status: "rejected",
+                approval: {
+                  requestId,
+                  decision: "deny",
+                  reason: approval?.reason ?? reason,
+                  resolvedAt: Date.now(),
+                },
+              },
+              timestamp: Date.now(),
+            });
             return {
               allowed: false,
               reason:
@@ -859,7 +1121,7 @@ export class StreamingToolExecutor {
             };
           }
         } catch (err) {
-          this.emitPermissionResolved(requestId, "deny");
+          this.emitPermissionResolved(entry, requestId, "deny");
           if (entry.abortController.signal.aborted) {
             return {
               allowed: false,
@@ -874,7 +1136,7 @@ export class StreamingToolExecutor {
             reason: `Interactive approval failed for tool "${entry.toolName}": ${formatError(err)}`,
           };
         }
-      } else if (this.evaluatePermission !== undefined) {
+      } else {
         return {
           allowed: false,
           reason: `Permission denied for tool "${entry.toolName}": approval required ("ask") without interactive approval handler${reason ? ` (${reason})` : ""}`,
@@ -886,6 +1148,7 @@ export class StreamingToolExecutor {
   }
 
   private emitPermissionResolved(
+    entry: TrackedTool,
     requestId: string,
     decision: PermissionDecision,
   ): void {
@@ -894,6 +1157,9 @@ export class StreamingToolExecutor {
       sessionId: this.sessionId,
       turnId: this.turnId,
       requestId,
+      toolCallId: entry.toolCallId,
+      itemId: entry.itemId,
+      ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
       decision,
       timestamp: Date.now(),
     });
@@ -930,12 +1196,14 @@ export class StreamingToolExecutor {
     error: string,
     startedAt: number,
     aborted = false,
+    denied = false,
   ): void {
     const rawResult: ToolExecutionResult = {
       toolCallId: entry.toolCallId,
       toolName: entry.toolName,
       ok: false,
       aborted,
+      ...(denied ? { denied: true } : {}),
       error,
       durationMs: startedAt === 0 ? 0 : Date.now() - startedAt,
     };
@@ -944,11 +1212,20 @@ export class StreamingToolExecutor {
   }
 
   private emitCompleted(entry: TrackedTool, result: ToolExecutionResult): void {
+    // Enforce invariant: tool.call_started always precedes tool.call_completed
+    if (!entry.emittedStarted) {
+      this.emitStartedOnce(
+        entry,
+        normalizeArgsRecord(entry.parsedArgs ?? entry.rawArgs),
+      );
+    }
     this.emitEvent({
       type: "tool.call_completed",
       sessionId: this.sessionId,
       turnId: this.turnId,
       toolCallId: entry.toolCallId,
+      itemId: entry.itemId,
+      ...(this.parentItemId ? { parentItemId: this.parentItemId } : {}),
       toolName: entry.toolName,
       args: normalizeArgsRecord(entry.parsedArgs ?? entry.rawArgs),
       ok: result.ok,

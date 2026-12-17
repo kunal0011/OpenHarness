@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { Context, Hono } from "hono";
 import type { GatewayServer } from "@harness/gateway";
 
@@ -8,6 +9,8 @@ export interface WebUiOptions {
   defaultSessionId?: string;
   /** Optional base path prefix (default: ""). */
   basePath?: string;
+  /** Per-request CSP nonce applied to the inline script tag. */
+  scriptNonce?: string;
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -30,6 +33,7 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
     options.defaultSessionId ?? "web-default",
   );
   const basePath = (options.basePath ?? "").replace(/\/+$/, "");
+  const scriptNonce = options.scriptNonce ?? randomBytes(16).toString("base64");
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -232,6 +236,8 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
     <h1>${title}</h1>
     <div class="status">
       <label>Session: <input id="sessionId" value="${defaultSessionId}" /></label>
+      <label>Token: <input id="authToken" type="password" placeholder="Bearer token" /></label>
+      <button id="tokenPromptBtn" type="button">Token</button>
       <span><span id="sseDot" class="dot"></span>SSE</span>
       <span><span id="wsDot" class="dot"></span>WS</span>
     </div>
@@ -250,23 +256,79 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
     <textarea id="prompt" rows="2" placeholder="Send a prompt to Harness..."></textarea>
     <button id="sendBtn" class="primary">Send</button>
   </footer>
-  <script>
+  <script nonce="${escapeHtmlAttr(scriptNonce)}">
     (() => {
       const transcript = document.getElementById("transcript");
       const canvasPane = document.getElementById("canvasPane");
       const canvasList = document.getElementById("canvasList");
       const permissions = document.getElementById("permissions");
       const sessionInput = document.getElementById("sessionId");
+      const authTokenInput = document.getElementById("authToken");
+      const tokenPromptBtn = document.getElementById("tokenPromptBtn");
       const promptInput = document.getElementById("prompt");
       const sendBtn = document.getElementById("sendBtn");
       const sseDot = document.getElementById("sseDot");
       const wsDot = document.getElementById("wsDot");
 
+      const TOKEN_STORAGE_KEY = "harness_web_auth_token";
       let activeAssistantEl = null;
       let ws = null;
       let sse = null;
+      let sseFetchController = null;
       const canvasFrames = new Map();
       const hunkElements = new Map();
+
+      function extractAndScrubInitialToken() {
+        try {
+          const url = new URL(window.location.href);
+          let found = url.searchParams.get("token") || "";
+          let changed = false;
+          if (url.searchParams.has("token")) {
+            url.searchParams.delete("token");
+            changed = true;
+          }
+          if (!found && url.hash && url.hash.includes("token=")) {
+            const hashParams = new URLSearchParams(url.hash.replace(/^#/, ""));
+            const hashToken = hashParams.get("token") || "";
+            if (hashToken) {
+              found = hashToken;
+              hashParams.delete("token");
+              const nextHash = hashParams.toString();
+              url.hash = nextHash ? "#" + nextHash : "";
+              changed = true;
+            }
+          }
+          if (changed && window.history && typeof window.history.replaceState === "function") {
+            window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+          }
+          if (found) {
+            try { localStorage.setItem(TOKEN_STORAGE_KEY, found); } catch {}
+            return found;
+          }
+        } catch {}
+        try {
+          return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+        } catch {
+          return "";
+        }
+      }
+
+      function getAuthToken() {
+        return authTokenInput ? authTokenInput.value.trim() : "";
+      }
+
+      function setAuthToken(tok) {
+        const clean = String(tok || "").trim();
+        if (authTokenInput) authTokenInput.value = clean;
+        try {
+          if (clean) localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+          else localStorage.removeItem(TOKEN_STORAGE_KEY);
+        } catch {}
+      }
+
+      if (authTokenInput) {
+        authTokenInput.value = extractAndScrubInitialToken();
+      }
 
       function esc(str) {
         return String(str)
@@ -305,7 +367,8 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
           const joined = res.join(" ");
           parts.push("img-src " + joined, "media-src " + joined, "font-src " + joined);
         }
-        const conn = sanitizeCspDomains(meta.connectDomains);
+        // Never honor untrusted meta.connectDomains in srcdoc iframes (matching CanvasHost.tsx)
+        const conn = meta.trustConnectDomains === true ? sanitizeCspDomains(meta.connectDomains) : [];
         if (conn.length > 0) parts.push("connect-src " + conn.join(" "));
         const frm = sanitizeCspDomains(meta.frameDomains);
         if (frm.length > 0) parts.push("frame-src " + frm.join(" "));
@@ -315,14 +378,17 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
       }
 
       function buildCanvasSrcdoc(ev) {
-        const cspMeta = ev && ev.metadata && ev.metadata.ui ? ev.metadata.ui.csp : null;
+        const rawCspMeta = ev && ev.metadata && ev.metadata.ui ? ev.metadata.ui.csp : null;
+        const cspMeta = rawCspMeta && typeof rawCspMeta === "object"
+          ? { ...rawCspMeta, connectDomains: undefined, trustConnectDomains: false }
+          : null;
         const csp = buildCanvasSandboxCsp(cspMeta);
         const cspTag = '<meta http-equiv="Content-Security-Policy" content="' + escAttr(csp) + '">';
         const rawHtml = typeof ev.html === "string" && ev.html.trim().length > 0
           ? ev.html
           : "<div><h3>" + esc(ev.title || "MCP App") + "</h3><p>" + esc(ev.resourceUri || "") + "</p></div>";
-        if (/<head[^>]*>/i.test(rawHtml)) {
-          return rawHtml.replace(/<head([^>]*)>/i, "<head$1>" + cspTag);
+        if (/<head(?:\s[^>]*)?>/i.test(rawHtml)) {
+          return rawHtml.replace(/<head(?:\s[^>]*)?>/i, (match) => match + cspTag);
         }
         return "<!DOCTYPE html><html><head><meta charset=\\"utf-8\\">" + cspTag + "</head><body>" + rawHtml + "</body></html>";
       }
@@ -510,23 +576,74 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
         permissions.appendChild(card);
       }
 
+      let textStreamMode = "none";
+      const startedToolCallIds = new Set();
+      const completedToolCallIds = new Set();
+      function recordSeenId(set, id) {
+        if (!id) return true;
+        if (set.has(id)) return false;
+        if (set.size >= 1000) {
+          const oldest = set.values().next().value;
+          if (oldest !== undefined) set.delete(oldest);
+        }
+        set.add(id);
+        return true;
+      }
       function handleEvent(ev) {
         if (!ev || !ev.type) return;
         switch (ev.type) {
           case "turn.started":
+            textStreamMode = "none";
+            startedToolCallIds.clear();
+            completedToolCallIds.clear();
             activeAssistantEl = appendMessage("assistant", "", false);
             break;
           case "text.delta":
+            if (textStreamMode === "v2") break;
+            textStreamMode = "legacy";
             if (!activeAssistantEl) {
               activeAssistantEl = appendMessage("assistant", "", false);
             }
             activeAssistantEl.textContent += ev.delta || "";
             transcript.scrollTop = transcript.scrollHeight;
             break;
+          case "item.delta":
+            if (ev.field === "text") {
+              if (textStreamMode === "legacy") break;
+              textStreamMode = "v2";
+              if (!activeAssistantEl) {
+                activeAssistantEl = appendMessage("assistant", "", false);
+              }
+              activeAssistantEl.textContent += ev.delta || "";
+              transcript.scrollTop = transcript.scrollHeight;
+            }
+            break;
+          case "item.started":
+            if (ev.item && ev.item.kind === "tool_call") {
+              const tcId = ev.item.toolCallId || ev.item.id;
+              if (!recordSeenId(startedToolCallIds, tcId)) break;
+              appendMessage("tool", "[tool] " + ev.item.toolName + " " + JSON.stringify(ev.item.args || {}), false);
+            }
+            break;
+          case "item.completed":
+            if (ev.item && ev.item.kind === "tool_call") {
+              const tcId = ev.item.toolCallId || ev.item.id;
+              if (!recordSeenId(completedToolCallIds, tcId)) break;
+              const raw = ev.item.resultPreview !== undefined ? ev.item.resultPreview : ev.item.output;
+              const out = typeof raw === "string" ? raw : JSON.stringify(raw || "");
+              const looksLikeDiff = out.includes("@@") && (out.includes("\\n+") || out.includes("\\n-"));
+              appendMessage("tool", "[done] " + ev.item.toolName + (ev.item.status === "completed" ? "" : " (failed)") + "\\n" + out, looksLikeDiff);
+              if (ev.item.diff && ev.item.diff.unifiedDiff) {
+                appendMessage("tool", "[diff] " + ev.item.diff.path + "\\n" + ev.item.diff.unifiedDiff, true);
+              }
+            }
+            break;
           case "tool.call_started":
+            if (!recordSeenId(startedToolCallIds, ev.toolCallId)) break;
             appendMessage("tool", "[tool] " + ev.toolName + " " + JSON.stringify(ev.args || {}), false);
             break;
           case "tool.call_completed": {
+            if (!recordSeenId(completedToolCallIds, ev.toolCallId)) break;
             const raw = ev.resultPreview !== undefined ? ev.resultPreview : ev.output;
             const out = typeof raw === "string" ? raw : JSON.stringify(raw || "");
             const looksLikeDiff = out.includes("@@") && (out.includes("\\n+") || out.includes("\\n-"));
@@ -582,6 +699,14 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
         "turn.started",
         "text.delta",
         "thinking.delta",
+        "item.started",
+        "item.delta",
+        "item.updated",
+        "item.completed",
+        "step.started",
+        "step.retrying",
+        "turn.plan_updated",
+        "turn.diff_updated",
         "tool.call_started",
         "tool.call_completed",
         "permission.requested",
@@ -598,25 +723,84 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
       ];
 
       function connectSse() {
-        if (sse) sse.close();
-        const sid = encodeURIComponent(sessionInput.value.trim());
-        sse = new EventSource(BASE_PATH + "/event" + (sid ? "?sessionId=" + sid : ""));
-        sse.onopen = () => { sseDot.className = "dot ok"; };
-        sse.onerror = () => { sseDot.className = "dot err"; };
-        const onSseEvent = (msg) => {
-          try { handleEvent(JSON.parse(msg.data)); } catch {}
-        };
-        sse.onmessage = onSseEvent;
-        for (const eventType of SSE_EVENT_TYPES) {
-          sse.addEventListener(eventType, onSseEvent);
+        if (sse) {
+          sse.close();
+          sse = null;
         }
+        if (sseFetchController) {
+          sseFetchController.abort();
+          sseFetchController = null;
+        }
+        const sid = encodeURIComponent(sessionInput.value.trim());
+        const sseUrl = BASE_PATH + "/event" + (sid ? "?sessionId=" + sid : "");
+        const token = getAuthToken();
+
+        if (!token) {
+          sse = new EventSource(sseUrl);
+          sse.onopen = () => { sseDot.className = "dot ok"; };
+          sse.onerror = () => { sseDot.className = "dot err"; };
+          const onSseEvent = (msg) => {
+            try { handleEvent(JSON.parse(msg.data)); } catch {}
+          };
+          sse.onmessage = onSseEvent;
+          for (const eventType of SSE_EVENT_TYPES) {
+            sse.addEventListener(eventType, onSseEvent);
+          }
+          return;
+        }
+
+        const controller = new AbortController();
+        sseFetchController = controller;
+        void (async () => {
+          try {
+            const res = await fetch(sseUrl, {
+              headers: { Authorization: "Bearer " + token },
+              signal: controller.signal,
+            });
+            if (!res.ok || !res.body) {
+              sseDot.className = "dot err";
+              return;
+            }
+            sseDot.className = "dot ok";
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            while (!controller.signal.aborted) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              buf += decoder.decode(chunk.value, { stream: true });
+              const blocks = buf.split("\\n\\n");
+              buf = blocks.pop() || "";
+              for (const block of blocks) {
+                const lines = block.split("\\n");
+                const dataLines = [];
+                for (const line of lines) {
+                  if (line.startsWith("data:")) {
+                    dataLines.push(line.slice(5).trim());
+                  }
+                }
+                if (dataLines.length > 0) {
+                  try { handleEvent(JSON.parse(dataLines.join("\\n"))); } catch {}
+                }
+              }
+            }
+          } catch {
+            if (!controller.signal.aborted) {
+              sseDot.className = "dot err";
+            }
+          }
+        })();
       }
 
       function connectWs() {
         if (ws) ws.close();
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
         const sid = encodeURIComponent(sessionInput.value.trim());
-        ws = new WebSocket(proto + "//" + location.host + BASE_PATH + "/ws" + (sid ? "?sessionId=" + sid : ""));
+        const wsUrl = proto + "//" + location.host + BASE_PATH + "/ws" + (sid ? "?sessionId=" + sid : "");
+        const token = getAuthToken();
+        ws = token
+          ? new WebSocket(wsUrl, ["harness-v1", "bearer." + token])
+          : new WebSocket(wsUrl);
         ws.onopen = () => { wsDot.className = "dot ok"; };
         ws.onclose = () => { wsDot.className = "dot err"; };
         ws.onmessage = (msg) => {
@@ -624,7 +808,7 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
             const frame = JSON.parse(msg.data);
             if (frame.type === "permission.request") {
               renderPermissionPrompt(frame);
-            } else if (frame.type === "canvas.rpc.response" && frame.canvasId) {
+            } else if (frame.type === "canvas.rpc_result" && frame.canvasId) {
               const entry = canvasFrames.get(frame.canvasId);
               if (entry && entry.iframe && entry.iframe.contentWindow) {
                 entry.iframe.contentWindow.postMessage(frame.response || frame.frame || {}, "*");
@@ -643,9 +827,14 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "turn.submit", sessionId, input, channel: "web" }));
         } else {
+          const headers = { "content-type": "application/json" };
+          const token = getAuthToken();
+          if (token) {
+            headers["Authorization"] = "Bearer " + token;
+          }
           await fetch(BASE_PATH + "/api/sessions/" + encodeURIComponent(sessionId) + "/turns", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers,
             body: JSON.stringify({ input, channel: "web" }),
           });
         }
@@ -661,6 +850,25 @@ export function renderWebUiHtml(options: WebUiOptions = {}): string {
         connectSse();
         connectWs();
       });
+      if (authTokenInput) {
+        authTokenInput.addEventListener("change", () => {
+          setAuthToken(authTokenInput.value);
+          connectSse();
+          connectWs();
+        });
+      }
+      if (tokenPromptBtn) {
+        tokenPromptBtn.addEventListener("click", () => {
+          const entered = typeof window.prompt === "function"
+            ? window.prompt("Enter Harness Bearer token:", getAuthToken())
+            : null;
+          if (entered !== null) {
+            setAuthToken(entered);
+            connectSse();
+            connectWs();
+          }
+        });
+      }
 
       connectSse();
       connectWs();
@@ -678,13 +886,14 @@ export function mountWebUi(
   options: WebUiOptions = {},
 ): void {
   const app = "app" in target ? target.app : target;
-  const html = renderWebUiHtml(options);
   const basePath = (options.basePath ?? "").replace(/\/+$/, "");
 
   const handler = (c: Context) => {
+    const nonce = randomBytes(16).toString("base64");
+    const html = renderWebUiHtml({ ...options, scriptNonce: nonce });
     c.header(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:;",
+      `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'`,
     );
     return c.html(html, 200);
   };

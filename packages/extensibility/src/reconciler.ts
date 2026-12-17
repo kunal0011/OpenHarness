@@ -306,12 +306,14 @@ export function loadMarketplaceManifestFromDir(
     } else {
       candidates.push(
         join(resolvedSub, ".harness-plugin", "marketplace.json"),
+        join(resolvedSub, ".claude-plugin", "marketplace.json"),
         join(resolvedSub, "marketplace.json"),
       );
     }
   } else {
     candidates.push(
       join(rootDir, ".harness-plugin", "marketplace.json"),
+      join(rootDir, ".claude-plugin", "marketplace.json"),
       join(rootDir, "marketplace.json"),
     );
   }
@@ -328,13 +330,14 @@ export function loadMarketplaceManifestFromDir(
   );
 }
 
-/** Reads and validates optional `plugin.json` or `.harness-plugin/plugin.json` from `pluginDir`. */
+/** Reads and validates optional `plugin.json`, `.harness-plugin/plugin.json`, or `.claude-plugin/plugin.json` from `pluginDir`. */
 export function loadPluginManifestFromDir(
   pluginDir: string,
 ): PluginManifest | undefined {
   const candidates = [
     join(pluginDir, ".harness-plugin", "plugin.json"),
     join(pluginDir, "plugin.json"),
+    join(pluginDir, ".claude-plugin", "plugin.json"),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate) && statSync(candidate).isFile()) {

@@ -6,11 +6,18 @@ import {
   type CompactionBudget,
   type CompactionResult,
   type EventBus,
+  type MaybePromise,
   type RewindScope,
   type SessionId,
   type SessionStoreLike,
   type TranscriptTreeLike,
 } from "@harness/core";
+import {
+  SECRET_ENV_KEY_PATTERN,
+  isDangerousInjectionEnvKey,
+  isSecretEnvKey,
+  readStreamHeadTail,
+} from "@harness/sandbox";
 import type {
   CheckpointRecord,
   CreateCheckpointInput,
@@ -23,7 +30,7 @@ import type {
 /** Structural interface matching `@harness/storage` `CheckpointManager`. */
 export interface CheckpointManagerLike {
   createCheckpoint?(input: CreateCheckpointInput): Promise<CheckpointRecord>;
-  listCheckpoints(sessionId: SessionId): CheckpointRecord[];
+  listCheckpoints(sessionId: SessionId): MaybePromise<CheckpointRecord[]>;
   rewind(
     sessionId: SessionId,
     targetCheckpointId: string,
@@ -114,6 +121,17 @@ export type SlashCommandName =
   | "/exit"
   | "/quit";
 
+/** Result returned when executing a direct `!cmd` user shell command. */
+export interface UserShellExecResult {
+  ok: boolean;
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut?: boolean;
+}
+
 /** Shared execution context for slash commands in TUI and JSON-RPC modes. */
 export interface SlashCommandContext {
   sessionId: SessionId;
@@ -123,13 +141,15 @@ export interface SlashCommandContext {
   marketplaceManager?: MarketplaceManagerLike;
   store?: SessionStoreLike;
   tree?: TranscriptTreeLike;
-  getTree?: (sessionId: SessionId) => TranscriptTreeLike;
+  getTree?: (sessionId: SessionId) => MaybePromise<TranscriptTreeLike>;
   compaction?: CompactionPipeline;
   eventBus?: EventBus;
   contextBudget?: CompactionBudget;
   currentMode?: ApprovalMode;
   currentModelId?: string;
-  onSessionChange?: (newSessionId: SessionId) => void;
+  /** Maximum retained bytes per stream for `!cmd` shell execution (default: 256 KiB). */
+  maxShellOutputBytes?: number;
+  onSessionChange?: (newSessionId: SessionId) => MaybePromise<void>;
   onModeChange?: (
     mode: ApprovalMode,
   ) =>
@@ -142,6 +162,8 @@ export interface SlashCommandContext {
     | Promise<void | { ok: boolean; message?: string; modelId?: string }>
     | void
     | { ok: boolean; message?: string; modelId?: string };
+  /** Optional delegate for `!cmd` direct shell execution (e.g. via Gateway `/exec-user`). */
+  onExecUserCommand?: (command: string) => Promise<UserShellExecResult>;
 }
 
 /** Structured outcome returned by {@link executeSlashCommand}. */
@@ -162,6 +184,7 @@ export interface SlashCommandResult {
   plugins?: InstalledPluginListItem[];
   marketplaces?: MarketplaceListItem[];
   searchResults?: CatalogSearchItem[];
+  shellExec?: UserShellExecResult;
   shouldExit?: boolean;
   shouldClear?: boolean;
 }
@@ -241,33 +264,165 @@ export function isSlashCommand(input: string): boolean {
   return KNOWN_COMMANDS.has(token);
 }
 
-function resolveSessionTree(
+/** Returns true when `input` is a direct `!cmd` shell escape. */
+export function isDirectShellCommand(input: string): boolean {
+  const trimmed = input.trim();
+  return trimmed.startsWith("!") && trimmed.slice(1).trim().length > 0;
+}
+
+export const MAX_USER_SHELL_OUTPUT_BYTES = 256 * 1024;
+
+export const SENSITIVE_SHELL_ENV_RE = new RegExp(
+  `${SECRET_ENV_KEY_PATTERN.source}|^(?:GCP_SA_KEY_JSON|GOOGLE_APPLICATION_CREDENTIALS|DATABASE_URL|REDIS_URL|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|HARNESS_DAEMON_TOKEN|HARNESS_UI_CAP_TOKEN|HARNESS_TOKEN_VAULT_KEY|HARNESS_JWT_SECRET)$`,
+  "i",
+);
+
+function buildCleanUserShellEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (
+      isSecretEnvKey(k) ||
+      isDangerousInjectionEnvKey(k) ||
+      SENSITIVE_SHELL_ENV_RE.test(k)
+    ) {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function capTextBytes(text: string, maxBytes: number): string {
+  if (!text || maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  const headBytes = Math.floor(maxBytes / 2);
+  const tailBytes = Math.max(0, maxBytes - headBytes);
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const headText = decoder.decode(buf.subarray(0, headBytes));
+  const tailText = decoder.decode(buf.subarray(buf.byteLength - tailBytes));
+  const dropped = buf.byteLength - headBytes - tailBytes;
+  return `${headText}\n... [truncated ${dropped} bytes] ...\n${tailText}`;
+}
+
+/**
+ * Executes a direct `!cmd` user shell command in `ctx.workspaceDir` using a
+ * secret-stripped environment (or delegates to `ctx.onExecUserCommand`).
+ */
+export async function executeUserShellCommand(
+  rawInput: string,
+  ctx: SlashCommandContext,
+): Promise<SlashCommandResult> {
+  const trimmed = rawInput.trim();
+  const command = trimmed.startsWith("!") ? trimmed.slice(1).trim() : trimmed;
+  if (!command) {
+    return {
+      handled: true,
+      command: "!",
+      ok: false,
+      message: "Usage: !<command>",
+    };
+  }
+
+  const maxOutputBytes = Math.max(
+    64,
+    ctx.maxShellOutputBytes ?? MAX_USER_SHELL_OUTPUT_BYTES,
+  );
+
+  let execResult: UserShellExecResult;
+  if (ctx.onExecUserCommand) {
+    const raw = await ctx.onExecUserCommand(command);
+    execResult = {
+      ...raw,
+      stdout: capTextBytes(raw.stdout, maxOutputBytes),
+      stderr: capTextBytes(raw.stderr, maxOutputBytes),
+    };
+  } else {
+    const startedAt = Date.now();
+    const argv =
+      process.platform === "win32"
+        ? ["powershell.exe", "-NoProfile", "-Command", command]
+        : ["/bin/sh", "-c", command];
+    const proc = Bun.spawn(argv, {
+      cwd: ctx.workspaceDir,
+      env: buildCleanUserShellEnv(),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill();
+      } catch {
+        // Ignore
+      }
+    }, 30_000);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      readStreamHeadTail(
+        proc.stdout as ReadableStream<Uint8Array> | null,
+        maxOutputBytes,
+      ),
+      readStreamHeadTail(
+        proc.stderr as ReadableStream<Uint8Array> | null,
+        maxOutputBytes,
+      ),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    execResult = {
+      ok: !timedOut && exitCode === 0,
+      command,
+      exitCode: timedOut ? 124 : exitCode,
+      stdout,
+      stderr,
+      durationMs: Date.now() - startedAt,
+      timedOut,
+    };
+  }
+
+  const combined = [execResult.stdout.trimEnd(), execResult.stderr.trimEnd()]
+    .filter(Boolean)
+    .join("\n");
+  const header = `$ ${command} (exit ${execResult.exitCode}, ${execResult.durationMs}ms)`;
+  return {
+    handled: true,
+    command: "!",
+    ok: execResult.ok,
+    message: combined ? `${header}\n${combined}` : header,
+    shellExec: execResult,
+  };
+}
+
+async function resolveSessionTree(
   ctx: SlashCommandContext,
   sessionId: SessionId,
-): TranscriptTreeLike | undefined {
+): Promise<TranscriptTreeLike | undefined> {
   if (ctx.getTree) {
-    return ctx.getTree(sessionId);
+    return await ctx.getTree(sessionId);
   }
   return ctx.tree;
 }
 
 interface TreeWithLeaves extends TranscriptTreeLike {
-  getLeaves?: () => Array<{ id: string }>;
+  getLeaves?: () => MaybePromise<Array<{ id: string }>>;
 }
 
-function loadSessionBranch(
+async function loadSessionBranch(
   ctx: SlashCommandContext,
   sessionId: SessionId,
-): {
+): Promise<{
   tree: TranscriptTreeLike | undefined;
   headEntryId: string | null;
   messages: ModelMessage[];
-} {
-  const tree = resolveSessionTree(ctx, sessionId);
-  let headEntryId = ctx.store?.getSession(sessionId)?.headEntryId ?? null;
+}> {
+  const tree = await resolveSessionTree(ctx, sessionId);
+  const sessionRecord = ctx.store ? await ctx.store.getSession(sessionId) : null;
+  let headEntryId = sessionRecord?.headEntryId ?? null;
 
   if (!headEntryId && tree) {
-    const maybeLeaves = (tree as TreeWithLeaves).getLeaves?.();
+    const maybeLeaves = await (tree as TreeWithLeaves).getLeaves?.();
     if (maybeLeaves && maybeLeaves.length > 0) {
       headEntryId = maybeLeaves[maybeLeaves.length - 1]?.id ?? null;
     }
@@ -277,7 +432,7 @@ function loadSessionBranch(
     return { tree, headEntryId, messages: [] };
   }
 
-  const branch = tree.getBranch(headEntryId);
+  const branch = await tree.getBranch(headEntryId);
   let startIndex = 0;
   let messages: ModelMessage[] = [];
 
@@ -307,17 +462,17 @@ function loadSessionBranch(
   return { tree, headEntryId, messages };
 }
 
-function persistCompactionEntry(
+async function persistCompactionEntry(
   ctx: SlashCommandContext,
   sessionId: SessionId,
   tree: TranscriptTreeLike | undefined,
   headEntryId: string | null,
   result: CompactionResult,
-): string | null {
+): Promise<string | null> {
   if (!tree) {
     return headEntryId;
   }
-  const entry = tree.appendEntry(headEntryId, {
+  const entry = await tree.appendEntry(headEntryId, {
     type: "compaction",
     tier: result.tier,
     tokensBefore: result.tokensBefore,
@@ -325,9 +480,9 @@ function persistCompactionEntry(
     handoffSummary: result.handoffSummary,
     messages: result.messages,
   });
-  ctx.store?.updateSession(sessionId, { headEntryId: entry.id });
+  await ctx.store?.updateSession(sessionId, { headEntryId: entry.id });
   if (result.handoffSummary) {
-    ctx.store?.indexMessage({
+    await ctx.store?.indexMessage({
       sessionId,
       entryId: entry.id,
       role: "system",
@@ -393,7 +548,8 @@ export async function recordPostTurnCheckpoint(params: {
   if (!checkpointManager?.createCheckpoint) {
     return null;
   }
-  const entryId = store?.getSession(sessionId)?.headEntryId;
+  const session = store ? await store.getSession(sessionId) : null;
+  const entryId = session?.headEntryId;
   if (!entryId) {
     return null;
   }
@@ -418,6 +574,9 @@ export async function executeSlashCommand(
   ctx: SlashCommandContext,
 ): Promise<SlashCommandResult> {
   const trimmed = rawInput.trim();
+  if (trimmed.startsWith("!")) {
+    return executeUserShellCommand(trimmed, ctx);
+  }
   const cmd = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
 
   if (!cmd.startsWith("/")) {
@@ -436,6 +595,7 @@ export async function executeSlashCommand(
         ok: true,
         message: [
           "Available commands:",
+          "  !<cmd>    Execute a shell command directly in the workspace (sanitized env)",
           "  /undo     Restore workspace to previous ShadowGit snapshot",
           "  /redo     Re-apply undone ShadowGit snapshot",
           "  /rewind   List checkpoints or rewind to <id> [both|conversation|workspace] / redo",
@@ -545,7 +705,7 @@ export async function executeSlashCommand(
 
       const args = trimmed.slice(cmd.length).trim();
       if (!args) {
-        const checkpoints = ctx.checkpointManager.listCheckpoints(ctx.sessionId);
+        const checkpoints = await ctx.checkpointManager.listCheckpoints(ctx.sessionId);
         if (checkpoints.length === 0) {
           return {
             handled: true,
@@ -668,7 +828,7 @@ export async function executeSlashCommand(
           targetCheckpointId,
           newTitle,
         );
-        ctx.onSessionChange?.(res.newSessionId);
+        await ctx.onSessionChange?.(res.newSessionId);
         return {
           handled: true,
           command: "/fork",
@@ -688,7 +848,7 @@ export async function executeSlashCommand(
     }
 
     case "/compact": {
-      const { tree, headEntryId, messages } = loadSessionBranch(ctx, ctx.sessionId);
+      const { tree, headEntryId, messages } = await loadSessionBranch(ctx, ctx.sessionId);
       if (messages.length === 0) {
         return {
           handled: true,
@@ -711,7 +871,7 @@ export async function executeSlashCommand(
         ? await compaction.compactIfNeeded(messages, budget)
         : await CompactionPipeline.compactIfNeeded(messages, budget);
 
-      persistCompactionEntry(ctx, ctx.sessionId, tree, headEntryId, result);
+      await persistCompactionEntry(ctx, ctx.sessionId, tree, headEntryId, result);
       if (result.tier !== "none") {
         ctx.eventBus?.emit({
           type: "compaction.triggered",
@@ -733,7 +893,7 @@ export async function executeSlashCommand(
     }
 
     case "/handoff": {
-      const { tree, headEntryId, messages } = loadSessionBranch(ctx, ctx.sessionId);
+      const { tree, headEntryId, messages } = await loadSessionBranch(ctx, ctx.sessionId);
       const compaction = ctx.compaction;
       const result: CompactionResult =
         messages.length === 0
@@ -768,7 +928,7 @@ export async function executeSlashCommand(
       const handoffSummary =
         result.handoffSummary ?? "Fresh session handoff: continue from prior context.";
 
-      persistCompactionEntry(ctx, ctx.sessionId, tree, headEntryId, result);
+      await persistCompactionEntry(ctx, ctx.sessionId, tree, headEntryId, result);
       ctx.eventBus?.emit({
         type: "compaction.triggered",
         sessionId: ctx.sessionId,
@@ -779,11 +939,11 @@ export async function executeSlashCommand(
       });
 
       const newSessionId = crypto.randomUUID();
-      const newTree = resolveSessionTree(ctx, newSessionId);
+      const newTree = await resolveSessionTree(ctx, newSessionId);
       let newHeadId: string | null = null;
 
-      if (ctx.store && !ctx.store.getSession(newSessionId)) {
-        ctx.store.createSession({
+      if (ctx.store && !(await ctx.store.getSession(newSessionId))) {
+        await ctx.store.createSession({
           id: newSessionId,
           workspaceDir: ctx.workspaceDir,
           channel: "cli",
@@ -795,14 +955,14 @@ export async function executeSlashCommand(
           role: "user",
           content: `[Session Handoff Summary]\n${handoffSummary}`,
         };
-        const entry = newTree.appendEntry(null, {
+        const entry = await newTree.appendEntry(null, {
           type: "message",
           role: "user",
           message: seedMsg,
         });
         newHeadId = entry.id;
-        ctx.store?.updateSession(newSessionId, { headEntryId: newHeadId });
-        ctx.store?.indexMessage({
+        await ctx.store?.updateSession(newSessionId, { headEntryId: newHeadId });
+        await ctx.store?.indexMessage({
           sessionId: newSessionId,
           entryId: entry.id,
           role: "user",
@@ -811,7 +971,7 @@ export async function executeSlashCommand(
         });
       }
 
-      ctx.onSessionChange?.(newSessionId);
+      await ctx.onSessionChange?.(newSessionId);
 
       return {
         handled: true,

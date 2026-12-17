@@ -16,6 +16,7 @@ import {
   ModelRegistry,
   SpendCapExceededError,
   buildWorkspaceSnapshot,
+  capLinesAndBytes,
   formatToolOutputForModel,
   isSmallLocalModel,
   repairToolCallArgs,
@@ -59,14 +60,14 @@ function usageV3(input = 10, output = 5) {
 }
 
 describe("MemoryManager", () => {
-  test("(e) loads MEMORY.md, USER.md, AGENTS.md and freezes snapshot per session for KV-cache stability", () => {
+  test("(e) loads MEMORY.md, USER.md, AGENTS.md and freezes snapshot per session for KV-cache stability", async () => {
     const workspace = createTempDir("harness-mem-");
     try {
       writeFileSync(join(workspace, "MEMORY.md"), "Remember: prefer Bun.");
       writeFileSync(join(workspace, "USER.md"), "User: Kunal.");
       writeFileSync(join(workspace, "AGENTS.md"), "Agent rules: strict TS.");
 
-      const staticSnapshot = MemoryManager.loadFrozenSnapshot(workspace);
+      const staticSnapshot = await MemoryManager.loadFrozenSnapshot(workspace);
       expect(staticSnapshot.files["MEMORY.md"]).toBe("Remember: prefer Bun.");
       expect(staticSnapshot.files["USER.md"]).toBe("User: Kunal.");
       expect(staticSnapshot.files["AGENTS.md"]).toBe("Agent rules: strict TS.");
@@ -75,18 +76,18 @@ describe("MemoryManager", () => {
       expect(staticSnapshot.systemPromptPrefix).toContain("Agent rules: strict TS.");
 
       const manager = new MemoryManager();
-      const first = manager.getOrLoadSessionSnapshot("sess-1", workspace);
+      const first = await manager.getOrLoadSessionSnapshot("sess-1", workspace);
 
       // Mutate MEMORY.md on disk mid-session
       writeFileSync(join(workspace, "MEMORY.md"), "MUTATED MID-SESSION");
-      const second = manager.getOrLoadSessionSnapshot("sess-1", workspace);
+      const second = await manager.getOrLoadSessionSnapshot("sess-1", workspace);
 
       // Frozen snapshot for sess-1 must remain byte-for-byte identical
       expect(second.systemPromptPrefix).toBe(first.systemPromptPrefix);
       expect(second.contentHash).toBe(first.contentHash);
 
       // A new session sees the updated file
-      const freshSession = manager.getOrLoadSessionSnapshot("sess-2", workspace);
+      const freshSession = await manager.getOrLoadSessionSnapshot("sess-2", workspace);
       expect(freshSession.systemPromptPrefix).toContain("MUTATED MID-SESSION");
       expect(freshSession.contentHash).not.toBe(first.contentHash);
     } finally {
@@ -94,14 +95,14 @@ describe("MemoryManager", () => {
     }
   });
 
-  test("redacts accidental secret tokens from memory files (Zero-Secret Context)", () => {
+  test("redacts accidental secret tokens from memory files (Zero-Secret Context)", async () => {
     const workspace = createTempDir("harness-mem-sec-");
     try {
       writeFileSync(
         join(workspace, "MEMORY.md"),
         "API key was sk-1234567890abcdefghijklmnop and ghp_1234567890abcdefghijklmnop",
       );
-      const snapshot = MemoryManager.loadFrozenSnapshot(workspace);
+      const snapshot = await MemoryManager.loadFrozenSnapshot(workspace);
       expect(snapshot.systemPromptPrefix).not.toContain(
         "sk-1234567890abcdefghijklmnop",
       );
@@ -444,6 +445,7 @@ describe("AgentEngine", () => {
             sessionId: opts.sessionId,
             turnId: opts.turnId,
             workspaceDir: opts.workspaceDir,
+            permissionCeiling: opts.permissionCeiling,
             registry,
           }),
       });
@@ -935,9 +937,13 @@ describe("AgentEngine", () => {
     engine.setModel("anthropic/claude-haiku-4-5", "sess-dyn");
     engine.setApprovalMode("agent_auto", "sess-dyn");
 
-    expect(engine.getModelId()).toBe("anthropic/claude-haiku-4-5");
-    expect(engine.getEffortLevel()).toBe("high");
-    expect(engine.getApprovalMode()).toBe("agent_auto");
+    expect(engine.getModelId("sess-dyn")).toBe("anthropic/claude-haiku-4-5");
+    expect(engine.getEffortLevel("sess-dyn")).toBe("high");
+    expect(engine.getApprovalMode("sess-dyn")).toBe("agent_auto");
+    // Engine-wide defaults remain isolated from session-scoped updates
+    expect(engine.getModelId()).toBe("anthropic/claude-opus-4-6");
+    expect(engine.getEffortLevel()).toBe("max");
+    expect(engine.getApprovalMode()).toBe("manual");
 
     const turn2 = await engine.runTurn("sess-dyn", "Turn 2");
     expect(turn2.text).toBe("from:claude-haiku-4-5-20251001");
@@ -1394,6 +1400,7 @@ describe("AgentEngine", () => {
       "grep",
       "hashline_edit",
       "read",
+      "spawn_subagent",
       "write",
     ]);
   });
@@ -1789,5 +1796,593 @@ describe("AgentEngine", () => {
       pattern: "**/*.ts",
     });
     expect(repairToolCallArgs("read", {})).toEqual({});
+  });
+});
+
+describe("V4 M7: Fail-Closed Inline Fallback, Non-Zero Output, Session Budget, KV-Cache & Compaction", () => {
+  test("V4-E01-S01: createInlineFallbackExecutor fails closed on 'ask' without handler, validates Zod inputs, respects approvalMode, and clamps hooks/redacts secrets", async () => {
+    let askExecuted = 0;
+    let allowExecuted = 0;
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "ask_bash",
+        description: "Requires approval",
+        inputSchema: z.object({ cmd: z.string(), count: z.number().optional() }),
+        permission: "ask",
+        execute: async ({ cmd }) => {
+          askExecuted += 1;
+          return `ran:${cmd}`;
+        },
+      }),
+    );
+    registry.register(
+      defineTool({
+        name: "safe_echo",
+        description: "Allowed echo",
+        inputSchema: z.object({ msg: z.string() }),
+        permission: "allow",
+        execute: async ({ msg }) => {
+          allowExecuted += 1;
+          return `secret=${msg} sk-1234567890abcdefghijklmnop`;
+        },
+      }),
+    );
+
+    // 1. Headless "ask" tool without requestInteractiveApproval MUST fail closed
+    let step1 = 0;
+    const model1 = new MockLanguageModelV3({
+      doStream: async () => {
+        step1 += 1;
+        if (step1 === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-ask-headless",
+                toolName: "ask_bash",
+                input: JSON.stringify({ cmd: "whoami" }),
+              },
+              {
+                type: "tool-call",
+                toolCallId: "tc-bad-args",
+                toolName: "safe_echo",
+                input: JSON.stringify({ msg: 12345 }),
+              },
+              {
+                type: "tool-call",
+                toolCallId: "tc-ok-echo",
+                toolName: "safe_echo",
+                input: JSON.stringify({ msg: "hi" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "done" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine1 = new AgentEngine({
+      model: model1,
+      toolRegistry: registry,
+    });
+    const res1 = await engine1.runTurn("sess-inline-failclosed", "Test inline");
+    expect(askExecuted).toBe(0);
+    expect(allowExecuted).toBe(1);
+    const toolMsgs1 = JSON.stringify(res1.messages.filter((m) => m.role === "tool"));
+    expect(toolMsgs1).toContain("fail-closed");
+    expect(toolMsgs1).toContain("Invalid arguments");
+    expect(toolMsgs1).toContain("[REDACTED]");
+    expect(toolMsgs1).not.toContain("sk-1234567890abcdefghijklmnop");
+
+    // 2. permission.ask hook returning "allow" CANNOT escalate past permissionCeiling: "ask"
+    let step2 = 0;
+    const model2 = new MockLanguageModelV3({
+      doStream: async () => {
+        step2 += 1;
+        if (step2 === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-hook-clamp",
+                toolName: "safe_echo",
+                input: JSON.stringify({ msg: "test" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "clamped" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+    const engine2 = new AgentEngine({
+      model: model2,
+      toolRegistry: registry,
+      permissionCeiling: "ask",
+      approvalMode: "full_auto",
+      runPermissionAskHook: async () => ({ decision: "allow" }),
+    });
+    const res2 = await engine2.runTurn("sess-hook-clamp", "Run");
+    expect(allowExecuted).toBe(1); // still blocked because ceiling is "ask" without handler
+    expect(JSON.stringify(res2.messages)).toContain("fail-closed");
+
+    // 3. full_auto under permissionCeiling: "allow" runs "ask" tool without handler
+    let step3 = 0;
+    const model3 = new MockLanguageModelV3({
+      doStream: async () => {
+        step3 += 1;
+        if (step3 === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-full-auto",
+                toolName: "ask_bash",
+                input: JSON.stringify({ cmd: "echo ok" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "auto-ok" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+    const engine3 = new AgentEngine({
+      model: model3,
+      toolRegistry: registry,
+      permissionCeiling: "allow",
+      approvalMode: "full_auto",
+    });
+    const res3 = await engine3.runTurn("sess-full-auto", "Run");
+    expect(askExecuted).toBe(1);
+    expect(res3.text).toBe("auto-ok");
+  });
+
+  test("V4-E01-S03: AgentEngine.executeTurn forwards non-zero bash stdout/stderr/exitCode output when res.ok === false", async () => {
+    const registry = new ToolRegistry();
+    registry.register(
+      defineTool({
+        name: "bash",
+        description: "Runs shell",
+        inputSchema: z.object({ command: z.string() }),
+        permission: "allow",
+        execute: async () => ({
+          ok: false,
+          exitCode: 2,
+          stdout: "compiling step 1\n",
+          stderr: "TypeError: missing semicolon\n",
+          error: "Command exited with code 2",
+        }),
+      }),
+    );
+
+    let step = 0;
+    const seenToolPrompts: unknown[] = [];
+    const model = new MockLanguageModelV3({
+      doStream: async (opts) => {
+        step += 1;
+        seenToolPrompts.push(opts.prompt);
+        if (step === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-bash-fail",
+                toolName: "bash",
+                input: JSON.stringify({ command: "bun test" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "Saw exit code 2." },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model,
+      toolRegistry: registry,
+    });
+    const res = await engine.runTurn("sess-bash-nonzero", "Run tests");
+    expect(res.text).toBe("Saw exit code 2.");
+    const step2Str = JSON.stringify(seenToolPrompts[1]);
+    expect(step2Str).toContain("compiling step 1");
+    expect(step2Str).toContain("TypeError: missing semicolon");
+    expect(step2Str).toContain("exitCode");
+    const toolMsg = res.messages.find((m) => m.role === "tool");
+    const firstPart = Array.isArray(toolMsg?.content)
+      ? (toolMsg.content[0] as { output?: { value?: string } })
+      : undefined;
+    expect(firstPart?.output?.value).toContain('"exitCode":2');
+    expect(firstPart?.output?.value).toContain("compiling step 1");
+    expect(firstPart?.output?.value).toContain("TypeError: missing semicolon");
+  });
+
+  test("V4-E05-S02: dynamic session contextBudgetTokens (4K model) & compactNow via LaneScheduler", async () => {
+    const dir = createTempDir("harness-dyn-budget-");
+    const store = new SqliteStore(join(dir, "state.db"));
+    try {
+      const tree = new JsonlTree(join(dir, "transcript.jsonl"));
+      const laneScheduler = new LaneScheduler();
+      const registry = new ModelRegistry({
+        customModels: [
+          {
+            id: "ollama/small-4k:4b",
+            provider: "openai-compatible",
+            modelName: "small-4k:4b",
+            contextWindow: 4_096,
+            maxOutputTokens: 1_024,
+            supportsReasoning: false,
+            supportsVision: false,
+            supportsPromptCaching: false,
+            inputCostPer1M: 0,
+            outputCostPer1M: 0,
+          },
+        ],
+        providerFactories: {
+          "openai-compatible": (modelName) =>
+            new MockLanguageModelV3({
+              modelId: modelName,
+              doStream: async () => ({
+                stream: makeTextStream([
+                  { type: "stream-start", warnings: [] },
+                  { type: "text-start", id: "t1" },
+                  { type: "text-delta", id: "t1", delta: "4k ok" },
+                  { type: "text-end", id: "t1" },
+                  {
+                    type: "finish",
+                    finishReason: { unified: "stop", raw: "stop" },
+                    usage: usageV3(),
+                  },
+                ]),
+              }),
+            }),
+        },
+      });
+
+      const engine = new AgentEngine({
+        modelRegistry: registry,
+        modelId: "anthropic/claude-sonnet-4-6",
+        laneScheduler,
+        store,
+        tree,
+        workspaceDir: dir,
+        contextBudget: {
+          maxTokens: 128_000,
+          maxOutputTokens: 8_192,
+          keepRecentMessages: 2,
+          summarize: async () => "Session summary",
+        },
+      });
+
+      // Switching session to 4K model updates session contextBudgetTokens to 4096
+      engine.setModel("ollama/small-4k:4b", "sess-4k");
+      expect(engine.getSessionRuntimeRegistry().get("sess-4k")?.contextBudgetTokens).toBe(4_096);
+
+      // History of ~4500 tokens is well under 128K default, but OVER 4096 session budget!
+      const longMessages: ModelMessage[] = Array.from({ length: 8 }, (_, idx) => ({
+        role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        content: `Msg ${idx}: ${"token ".repeat(400)}`,
+      }));
+
+      const turnRes = await engine.runTurn("sess-4k", "Continue", {
+        messages: longMessages,
+      });
+      expect(turnRes.compacted).toBe(true);
+      expect(turnRes.text).toBe("4k ok");
+
+      // compactNow routes through LaneScheduler and uses session budget (4096)
+      let laneEnqueued = 0;
+      const origEnqueue = laneScheduler.enqueue.bind(laneScheduler);
+      laneScheduler.enqueue = ((sid, fn, lane, meta) => {
+        laneEnqueued += 1;
+        return origEnqueue(sid, fn, lane, meta);
+      }) as typeof laneScheduler.enqueue;
+
+      // Seed uncompacted messages into tree/store for compactNow
+      const sess = store.getSession("sess-4k")!;
+      let head = sess.headEntryId;
+      for (let i = 0; i < 6; i += 1) {
+        const entry = tree.appendEntry(head, {
+          type: "message",
+          role: i % 2 === 0 ? "user" : "assistant",
+          message: {
+            role: i % 2 === 0 ? "user" : "assistant",
+            content: `Extra ${i}: ${"word ".repeat(300)}`,
+          },
+        });
+        head = entry.id;
+      }
+      store.updateSession("sess-4k", { headEntryId: head });
+
+      const compactRes = await engine.compactNow("sess-4k");
+      expect(laneEnqueued).toBe(1);
+      expect(compactRes.compacted).toBe(true);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("V4-E05-S03: Anthropic cacheControl on SystemModelMessage, static tools tail, and penultimate message; qwen3-coder:480b keeps full tools", async () => {
+    const capturedCalls: Array<{
+      prompt: unknown[];
+      tools: unknown[];
+    }> = [];
+
+    const registry = new ToolRegistry();
+    for (const name of ["read", "glob", "execute_code", "web_search", "ToolSearch"]) {
+      registry.register(
+        defineTool({
+          name,
+          description: `${name} tool`,
+          inputSchema: z.object({ q: z.string().optional() }),
+          isReadOnly: true,
+          permission: "allow",
+          execute: async () => {
+            if (name === "ToolSearch") {
+              registry.activate(["mcp_late"], "sess-anth");
+            }
+            return "ok";
+          },
+        }),
+      );
+    }
+    registry.register(
+      defineTool({
+        name: "mcp_late",
+        description: "Deferred tool",
+        inputSchema: z.object({}),
+        deferred: true,
+        isReadOnly: true,
+        permission: "allow",
+        execute: async () => "late-ok",
+      }),
+    );
+
+    let step = 0;
+    const anthModel = new MockLanguageModelV3({
+      modelId: "claude-sonnet-4-6",
+      doStream: async (opts) => {
+        step += 1;
+        capturedCalls.push({
+          prompt: opts.prompt as unknown[],
+          tools: (opts.tools ?? []) as unknown[],
+        });
+        if (step === 1) {
+          return {
+            stream: makeTextStream([
+              { type: "stream-start", warnings: [] },
+              {
+                type: "tool-call",
+                toolCallId: "tc-ts",
+                toolName: "ToolSearch",
+                input: JSON.stringify({ q: "late" }),
+              },
+              {
+                type: "finish",
+                finishReason: { unified: "tool-calls", raw: "tool_calls" },
+                usage: usageV3(),
+              },
+            ]),
+          };
+        }
+        return {
+          stream: makeTextStream([
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "cached-done" },
+            { type: "text-end", id: "t1" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: usageV3(),
+            },
+          ]),
+        };
+      },
+    });
+
+    const engine = new AgentEngine({
+      model: anthModel,
+      modelId: "anthropic/claude-sonnet-4-6",
+      toolRegistry: registry,
+      systemPrompt: "Frozen Anthropic system prompt.",
+    });
+
+    const res = await engine.runTurn("sess-anth", "Find late tool", {
+      messages: [
+        { role: "user", content: "Prior user" },
+        { role: "assistant", content: "Prior assistant" },
+      ],
+    });
+    expect(res.text).toBe("cached-done");
+
+    // Step 1 call: system + penultimate message + static tail tool ("ToolSearch") carry cacheControl
+    const call1 = capturedCalls[0]!;
+    const sys1 = call1.prompt[0] as {
+      role: string;
+      providerOptions?: { anthropic?: { cacheControl?: unknown } };
+    };
+    expect(sys1.role).toBe("system");
+    expect(sys1.providerOptions?.anthropic?.cacheControl).toEqual({
+      type: "ephemeral",
+    });
+
+    // Non-system messages in step 1: [Prior user, Prior assistant, "Find late tool"] -> penultimate is "Prior assistant" (index 2 in prompt)
+    const penultimate1 = call1.prompt[call1.prompt.length - 2] as {
+      providerOptions?: { anthropic?: { cacheControl?: unknown } };
+    };
+    const last1 = call1.prompt[call1.prompt.length - 1] as {
+      providerOptions?: { anthropic?: { cacheControl?: unknown } };
+    };
+    expect(penultimate1.providerOptions?.anthropic?.cacheControl).toEqual({
+      type: "ephemeral",
+    });
+    expect(last1.providerOptions?.anthropic?.cacheControl).toBeUndefined();
+
+    // Static tail tool in step 1 & step 2 stays on "ToolSearch" even after "mcp_late" is appended
+    const call2 = capturedCalls[1]!;
+    const toolSearchDef2 = (call2.tools as Array<{ name: string; providerOptions?: { anthropic?: { cacheControl?: unknown } } }>).find(
+      (t) => t.name === "ToolSearch",
+    );
+    const mcpLateDef2 = (call2.tools as Array<{ name: string; providerOptions?: { anthropic?: { cacheControl?: unknown } } }>).find(
+      (t) => t.name === "mcp_late",
+    );
+    expect(toolSearchDef2?.providerOptions?.anthropic?.cacheControl).toEqual({
+      type: "ephemeral",
+    });
+    expect(mcpLateDef2?.providerOptions?.anthropic?.cacheControl).toBeUndefined();
+
+    // Model capability classification: qwen3-coder:480b is NOT treated as small local model
+    expect(isSmallLocalModel("ollama/qwen3-coder:480b")).toBe(false);
+    expect(isSmallLocalModel("ollama/qwen3:8b", { contextWindow: 32_768 })).toBe(false);
+    expect(isSmallLocalModel("ollama/custom-tag", { contextWindow: 8_192 })).toBe(true);
+  });
+
+  test("V4-E05-S03: CompactionPipeline non-mutating cache mode, splitIdx===0 guard, user-first alternation, and UTF-8 safe capLinesAndBytes", async () => {
+    // 1. preservePromptCachePrefix skips Tier 1 micro-pruning so cached tool outputs stay intact
+    const messages: ModelMessage[] = [
+      { role: "system", content: "Sys." },
+      { role: "user", content: "Step 1" },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc-1", toolName: "read", input: { path: "a.ts" } }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "tc-1", toolName: "read", output: { type: "text", value: "X".repeat(2000) } }],
+      },
+      { role: "user", content: "Step 2" },
+      { role: "assistant", content: "Answer 2" },
+    ];
+    const cachedResult = await CompactionPipeline.compactIfNeeded(messages, {
+      maxTokens: 400,
+      keepRecentMessages: 2,
+      preservePromptCachePrefix: true,
+      summarize: async () => "Summary.",
+    });
+    expect(cachedResult.tier).not.toBe("micro");
+
+    // 2. splitIdx === 0 retains recent turn safely without wiping via handoff
+    const singleTurnToolMsgs: ModelMessage[] = [
+      { role: "system", content: "Sys." },
+      { role: "user", content: "Inspect big file" },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "tc-big", toolName: "read", input: { path: "big.ts" } }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "tc-big", toolName: "read", output: { type: "text", value: "Y".repeat(2500) } }],
+      },
+    ];
+    const guarded = await CompactionPipeline.compactIfNeeded(singleTurnToolMsgs, {
+      maxTokens: 200,
+      keepRecentMessages: 4,
+      preservePromptCachePrefix: true,
+    });
+    expect(guarded.tier).not.toBe("handoff");
+    expect(guarded.messages.length).toBe(4);
+    expect(JSON.stringify(guarded.messages)).toContain("tc-big");
+
+    // 3. Tier 2 auto-summary enforces strict user-first alternation (no orphaned role:"assistant" summary)
+    const longHistory: ModelMessage[] = [
+      { role: "system", content: "Sys." },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        content: `Turn ${i}: ${"detail ".repeat(40)}`,
+      })),
+    ];
+    const autoRes = await CompactionPipeline.compactIfNeeded(longHistory, {
+      maxTokens: 350,
+      keepRecentMessages: 2,
+      summarize: async () => "Summary of 0..7",
+    });
+    expect(autoRes.tier).toBe("auto");
+    const nonSys = autoRes.messages.filter((m) => m.role !== "system");
+    expect(nonSys[0]?.role).toBe("user");
+    for (let i = 1; i < nonSys.length; i += 1) {
+      if (nonSys[i]?.role === "user" || nonSys[i]?.role === "assistant") {
+        expect(nonSys[i]?.role).not.toBe(nonSys[i - 1]?.role);
+      }
+    }
+
+    // 4. MemoryManager capLinesAndBytes never emits U+FFFD and respects total byte cap including notice
+    const emojiInput = "🚀日本語テスト".repeat(200);
+    const capped = capLinesAndBytes(emojiInput, 200, 100);
+    expect(capped.truncated).toBe(true);
+    expect(capped.text).not.toContain("\uFFFD");
+    expect(Buffer.byteLength(capped.text, "utf8")).toBeLessThanOrEqual(100);
   });
 });

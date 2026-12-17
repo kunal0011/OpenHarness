@@ -58,7 +58,7 @@ describe("Core Builtin Tools", () => {
     await rm(offloadDir, { recursive: true, force: true });
   });
 
-  test("enforces fail-closed security metadata across all 11 builtin tools", () => {
+  test("enforces fail-closed security metadata across all 19 builtin tools", () => {
     const tools = createBuiltinTools({
       registry,
       fileTime,
@@ -68,6 +68,7 @@ describe("Core Builtin Tools", () => {
 
     const expectedNames = [
       "read",
+      "edit",
       "hashline_edit",
       "write",
       "bash",
@@ -78,6 +79,13 @@ describe("Core Builtin Tools", () => {
       "ToolSearch",
       "execute_code",
       "update_plan",
+      "session_search",
+      "render_canvas",
+      "lsp_diagnostics",
+      "task_output",
+      "task_input",
+      "task_stop",
+      "task_list",
     ];
     expect(tools.map((t) => t.name).sort()).toEqual([...expectedNames].sort());
 
@@ -88,6 +96,11 @@ describe("Core Builtin Tools", () => {
       "read_tool_result",
       "ToolSearch",
       "update_plan",
+      "session_search",
+      "render_canvas",
+      "lsp_diagnostics",
+      "task_output",
+      "task_list",
     ];
     for (const name of readOnlySafe) {
       const tool = registry.get(name)!;
@@ -100,7 +113,15 @@ describe("Core Builtin Tools", () => {
     expect(webSearch.isConcurrencySafe).toBe(true);
     expect(webSearch.permission).toBe("ask");
 
-    const mutatingOrExec = ["hashline_edit", "write", "bash", "execute_code"];
+    const mutatingOrExec = [
+      "edit",
+      "hashline_edit",
+      "write",
+      "bash",
+      "execute_code",
+      "task_input",
+      "task_stop",
+    ];
     for (const name of mutatingOrExec) {
       const tool = registry.get(name)!;
       expect(tool.isReadOnly).toBe(false);
@@ -490,7 +511,12 @@ describe("Core Builtin Tools", () => {
       await writeFile(join(workspaceDir, "a.txt"), "10\n", "utf8");
       await writeFile(join(workspaceDir, "b.txt"), "32\n", "utf8");
 
-      const tools = createBuiltinTools({ registry, fileTime, resultOffloader });
+      const tools = createBuiltinTools({
+        registry,
+        fileTime,
+        resultOffloader,
+        canInvokeToolInCode: () => true,
+      });
       registry.registerAll(tools);
       const executeCode = registry.get("execute_code")!;
 
@@ -526,6 +552,21 @@ describe("Core Builtin Tools", () => {
         "write",
       ]);
       expect(await readFile(join(workspaceDir, "sum.txt"), "utf8")).toBe("42\n");
+
+      // Fail-closed check: omitting policy pipeline / canInvokeTool denies "ask" tools even under ceiling="allow"
+      const failClosedRegistry = new ToolRegistry();
+      failClosedRegistry.registerAll(
+        createBuiltinTools({ registry: failClosedRegistry, fileTime, resultOffloader }),
+      );
+      const failClosedExec = failClosedRegistry.get("execute_code")!;
+      const failClosedRes = (await failClosedExec.execute(
+        {
+          code: `await tools.write({ path: "blocked.txt", content: "x" });`,
+        },
+        makeContext(workspaceDir, { permissionCeiling: "allow" }),
+      )) as { ok: boolean; error?: string };
+      expect(failClosedRes.ok).toBe(false);
+      expect(failClosedRes.error).toMatch(/fail-closed|approval handler/i);
     });
 
     test("blocks recursive execute_code and disallowed tools over UDS RPC", async () => {
@@ -572,6 +613,7 @@ describe("Core Builtin Tools", () => {
         description: "Echoes text after ToolSearch activation",
         inputSchema: z.object({ text: z.string() }),
         deferred: true,
+        permission: "allow",
         isReadOnly: true,
         isConcurrencySafe: true,
         execute: async ({ text }) => ({ echoed: text }),
@@ -821,7 +863,8 @@ describe("Core Builtin Tools", () => {
       expect(runnerCalls[0]!.cmd[1]).toBe("run");
       expect(runnerCalls[0]!.cwd).toBe(workspaceDir);
       expect(runnerCalls[0]!.timeoutMs).toBe(2500);
-      expect(runnerCalls[0]!.env?.HARNESS_RPC_SOCKET).toBeString();
+      expect(runnerCalls[0]!.env?.HARNESS_RPC_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(runnerCalls[0]!.env?.HARNESS_RPC_TOKEN).toBeString();
       expect(res.ok).toBe(true);
       expect(res.stdout.trim()).toBe("from-sandbox");
       expect(res.returnValue).toBe("sandbox-world");
@@ -979,6 +1022,7 @@ describe("Core Builtin Tools", () => {
         workspaceDir,
         registry,
         permissionCeiling: "allow",
+        requestInteractiveApproval: async () => ({ decision: "allow" }),
       });
 
       executor.push({
@@ -1021,6 +1065,7 @@ describe("Core Builtin Tools", () => {
         workspaceDir,
         registry,
         permissionCeiling: "allow",
+        requestInteractiveApproval: async () => ({ decision: "allow" }),
       });
 
       executor.push({

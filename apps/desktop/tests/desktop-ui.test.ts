@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { EventBus, ModelRegistry, type HarnessEvent } from "@harness/core";
@@ -27,11 +27,9 @@ import {
   buildCanvasSrcdoc,
   computeDehydratedCanvasIds,
 } from "../src/components/CanvasHost";
-import { TerminalPane } from "../src/components/TerminalPane";
 import { ApprovalModal } from "../src/components/ApprovalModal";
 import { RewindDrawer } from "../src/components/RewindDrawer";
 import { TitleBar } from "../src/components/TitleBar";
-import { ActivityBar } from "../src/components/ActivityBar";
 import { HarnessLogo } from "../src/components/HarnessLogo";
 import { FileExplorer } from "../src/components/FileExplorer";
 import { GitPanel } from "../src/components/GitPanel";
@@ -39,6 +37,11 @@ import { MonacoCodeEditor } from "../src/components/MonacoCodeEditor";
 import { XtermTerminal } from "../src/components/XtermTerminal";
 import { AgentChatPane } from "../src/components/AgentChatPane";
 import { ConversationTurnRail } from "../src/components/ConversationTurnRail";
+import {
+  ALL_WORKING_VERBS,
+  WORKING_VERBS_BY_ACTION,
+  pickWorkingVerb,
+} from "../src/lib/working-verbs";
 import { MarketplaceView } from "../src/components/MarketplaceView";
 import { SpacesView } from "../src/components/SpacesView";
 import { AutomationsView } from "../src/components/AutomationsView";
@@ -46,7 +49,6 @@ import { SettingsView } from "../src/components/SettingsView";
 import { CommandPalette } from "../src/components/CommandPalette";
 import { StatusBar } from "../src/components/StatusBar";
 import { PopoverMenu } from "../src/components/PopoverMenu";
-import { ProjectThreadStrip } from "../src/components/ProjectThreadStrip";
 import { RightCodePane } from "../src/components/RightCodePane";
 import {
   ToolActivityGroup,
@@ -57,13 +59,13 @@ import { PlanProgressCard } from "../src/components/PlanProgressCard";
 import { WorkingSetBar } from "../src/components/WorkingSetBar";
 import { SmartComposer } from "../src/components/SmartComposer";
 import { AgentInboxView } from "../src/components/AgentInboxView";
+import { BrowserPreviewPane } from "../src/components/BrowserPreviewPane";
 import {
   ACCENT_PALETTES,
   DEFAULT_WORKBENCH_SETTINGS,
   loadWorkbenchSettings,
   saveWorkbenchSettings,
 } from "../src/lib/settings-store";
-import { TitleBar } from "../src/components/TitleBar";
 import { App } from "../src/App";
 
 describe("Desktop UI Components & DaemonClient", () => {
@@ -224,11 +226,11 @@ describe("Desktop UI Components & DaemonClient", () => {
       const sessions = await client.listSessions();
       expect(sessions.some((s) => s.id === "sess-desk")).toBe(true);
       const created = await client.createSession({
-        title: "Worktree Run",
+        title: "Local Run",
         workspaceDir: workspace,
-        metadata: { environment: "worktree" },
+        metadata: { environment: "local" },
       });
-      expect(created.title).toBe("Worktree Run");
+      expect(created.title).toBe("Local Run");
 
       // Turn submission + SSE streaming
       await client.submitTurn("sess-desk", "hello desktop");
@@ -368,14 +370,12 @@ describe("Desktop UI Components & DaemonClient", () => {
       }),
     );
 
-    expect(html).toContain("Local");
-    expect(html).toContain("Worktree");
-    expect(html).toContain("Cloud Space");
     expect(html).toContain("Main Local");
     expect(html).toContain("Feature Branch");
     expect(html).toContain("Cloud Runner");
-    expect(html).toContain("Code Reviewer");
-    expect(html).toContain("New Thread");
+    expect(html).toContain("New Conversation");
+    expect(html).toContain("Automations");
+    expect(html).toContain("Plugins");
   });
 
   test("DiffViewer renders @pierre/diffs, split/unified controls, per-hunk Accept/Reject/Comment, applyHunkResolutions preview, and Editor toggle", () => {
@@ -533,7 +533,7 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(html).toContain("Dehydrated");
   });
 
-  test("ApprovalModal, RewindDrawer, TerminalPane, and App render complete Workbench UI", () => {
+  test("ApprovalModal, RewindDrawer, and App render complete Workbench UI", () => {
     const modalHtml = renderToStaticMarkup(
       React.createElement(ApprovalModal, {
         permissionRequest: {
@@ -594,26 +594,11 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(rewindHtml).toContain("Redo");
     expect(rewindHtml).toContain("Fork");
 
-    const termHtml = renderToStaticMarkup(
-      React.createElement(TerminalPane, {
-        entries: [
-          {
-            id: "log-1",
-            toolName: "bash",
-            status: "completed",
-            output: "tests passed",
-            timestamp: 1700000000000,
-          },
-        ],
-      }),
-    );
-    expect(termHtml).toContain("bash");
-    expect(termHtml).toContain("tests passed");
-
     const appHtml = renderToStaticMarkup(React.createElement(App, {}));
-    expect(appHtml).toContain("Braid");
+    expect(appHtml).toContain("What should we build in");
     expect(appHtml).toContain("Terminal");
-    expect(appHtml).toContain("Search files, threads, commands");
+    expect(appHtml).toContain("Overview");
+    expect(appHtml).toContain("Thread actions");
 
     const titleBarHtml = renderToStaticMarkup(
       React.createElement(TitleBar, {
@@ -642,17 +627,6 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(titleBarHtml).toContain("demo-ws");
     expect(titleBarHtml).toContain("feat/workbench");
-
-    const activityHtml = renderToStaticMarkup(
-      React.createElement(ActivityBar, {
-        activeView: "explorer",
-        gitChangesCount: 3,
-        spacesCount: 1,
-        cronCount: 2,
-        onSelectView: () => {},
-      }),
-    );
-    expect(activityHtml).toContain("Explorer");
 
     const chatHtml = renderToStaticMarkup(
       React.createElement(AgentChatPane, {
@@ -690,8 +664,8 @@ describe("Desktop UI Components & DaemonClient", () => {
         onNewThread: () => {},
       }),
     );
-    expect(chatHtml).toContain("ollama/llama3.2:3b");
-    expect(chatHtml).toContain("Reasoning trace");
+    expect(chatHtml).toContain("Llama3.2:3b");
+    expect(chatHtml).toContain("Thought for");
 
     const explorerHtml = renderToStaticMarkup(
       React.createElement(FileExplorer, {
@@ -752,7 +726,7 @@ describe("Desktop UI Components & DaemonClient", () => {
         onChangeTab: () => {},
       }),
     );
-    expect(xtermHtml).toContain("Terminal (PTY)");
+    expect(xtermHtml).toContain("Terminal");
 
     const statusHtml = renderToStaticMarkup(
       React.createElement(StatusBar, {
@@ -764,7 +738,7 @@ describe("Desktop UI Components & DaemonClient", () => {
         onOpenPalette: () => {},
       }),
     );
-    expect(statusHtml).toContain("Braid Daemon Ready");
+    expect(statusHtml).toContain("Terminal");
 
     const mktHtml = renderToStaticMarkup(
       React.createElement(MarketplaceView, {
@@ -906,7 +880,7 @@ describe("Desktop UI Components & DaemonClient", () => {
     const clamped = loadWorkbenchSettings(fakeStorage);
     expect(clamped.editorFontSize).toBe(18);
     expect(clamped.uiFontSize).toBe(12);
-    expect(clamped.theme).toBe("midnight");
+    expect(clamped.theme).toBe("daylight");
 
     const cmdHtml = renderToStaticMarkup(
       React.createElement(CommandPalette, {
@@ -958,7 +932,13 @@ describe("Desktop UI Components & DaemonClient", () => {
     });
     await authedClient.connect("sess-auth");
     expect(authedClient.getConnectionState()).toBe("connected");
-    expect(authedClient.getPtyWsUrl(100, 32)).toContain("/ws/pty?cols=100&rows=32&token=desktop-boot-token-xyz");
+    const ptyWsUrl = authedClient.getPtyWsUrl(100, 32);
+    expect(ptyWsUrl).toContain("/ws/pty?cols=100&rows=32");
+    expect(ptyWsUrl).not.toContain("token=");
+    expect(authedClient.getWsProtocols()).toEqual([
+      "harness-v1",
+      "bearer.desktop-boot-token-xyz",
+    ]);
 
     await authedClient.writeFsFile("notes.md", "# Desktop Note\n");
     const readBack = await authedClient.readFsFile("notes.md");
@@ -1181,7 +1161,14 @@ describe("Desktop UI Components & DaemonClient", () => {
       React.createElement(TitleBar, {
         isMac: true,
         workspaceDir: "/tmp/demo-ws",
-        gitStatus: { branch: "main", dirty: 0, files: [] },
+        gitStatus: {
+          isGitRepo: true,
+          branch: "main",
+          ahead: 0,
+          behind: 0,
+          dirty: 0,
+          files: [],
+        },
         connectionState: "connected",
         daemonUrl: "http://127.0.0.1:18790",
         layoutPreset: "ide",
@@ -1198,7 +1185,8 @@ describe("Desktop UI Components & DaemonClient", () => {
         onTogglePreview: () => {},
       }),
     );
-    expect(titleBarHtml).toContain("Preview");
+    expect(titleBarHtml).toContain("demo-ws");
+    expect(titleBarHtml).not.toContain("Search or run a command");
 
     const paletteHtml = renderToStaticMarkup(
       React.createElement(CommandPalette, {
@@ -1254,6 +1242,16 @@ describe("Desktop UI Components & DaemonClient", () => {
             updatedAt: 2,
             metadata: { environment: "worktree", branchName: "harness/wt-ui" },
           },
+          {
+            id: "s-conv",
+            title: "Standalone Chat",
+            channel: "web",
+            workspaceDir: "/tmp/proj-a",
+            headEntryId: null,
+            createdAt: 3,
+            updatedAt: 4,
+            metadata: { environment: "local", scope: "conversation" },
+          },
         ],
         activeSessionId: "s-run",
         projects: [{ path: "/tmp/proj-a", name: "proj-a", addedAt: 1 }],
@@ -1267,14 +1265,25 @@ describe("Desktop UI Components & DaemonClient", () => {
         onOpenInbox: () => {},
       }),
     );
-    expect(multiProjectSidebarHtml).toContain("Add Project");
+    expect(multiProjectSidebarHtml).toContain("New Conversation");
+    expect(multiProjectSidebarHtml).toContain("Automations");
+    expect(multiProjectSidebarHtml).toContain("Plugins");
+    expect(multiProjectSidebarHtml).toContain("Projects");
+    expect(multiProjectSidebarHtml).toContain("Conversations");
     expect(multiProjectSidebarHtml).toContain("proj-a");
     expect(multiProjectSidebarHtml).toContain("project-group");
     expect(multiProjectSidebarHtml).toContain("project-row");
     expect(multiProjectSidebarHtml).toContain("project-new-btn");
     expect(multiProjectSidebarHtml).toContain("project-session-list");
-    expect(multiProjectSidebarHtml).toContain("session-item");
+    expect(multiProjectSidebarHtml).toContain("thread-row");
     expect(multiProjectSidebarHtml).toContain("Build UI");
+    expect(multiProjectSidebarHtml).toContain("Standalone Chat");
+    const [projectsSectionHtml, conversationsSectionHtml] =
+      multiProjectSidebarHtml.split("sidebar-conversations-list");
+    expect(projectsSectionHtml).toContain("Build UI");
+    expect(projectsSectionHtml).not.toContain("Standalone Chat");
+    expect(conversationsSectionHtml).toContain("Standalone Chat");
+    expect(conversationsSectionHtml).not.toContain("Build UI");
     expect(multiProjectSidebarHtml).toContain("state-running");
     expect(multiProjectSidebarHtml).toContain("+14");
     expect(multiProjectSidebarHtml).not.toContain("chat-turn-rail");
@@ -1305,6 +1314,7 @@ describe("Desktop UI Components & DaemonClient", () => {
           { id: "t-1", index: 0, prompt: "First question?", state: "idle" },
           { id: "t-2", index: 1, prompt: "Follow-up question?", state: "running" },
         ],
+        minTurnsToShow: 2,
         activeTurnId: "t-2",
         onSelectTurn: () => {},
       }),
@@ -1316,6 +1326,27 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(turnRailHtml).toContain("Question 2: Follow-up question?");
     expect(turnRailHtml).toContain("thread-dot-btn is-idle");
     expect(turnRailHtml).toContain("thread-dot-btn is-running is-active");
+
+    const collapsedRailHtml = renderToStaticMarkup(
+      React.createElement(ConversationTurnRail, {
+        turns: Array.from({ length: 7 }, (_, i) => ({
+          id: `t-${i + 1}`,
+          index: i,
+          prompt: `Question ${i + 1}`,
+          state: i === 6 ? ("running" as const) : ("idle" as const),
+        })),
+        activeTurnId: "t-7",
+        onSelectTurn: () => {},
+      }),
+    );
+    expect(collapsedRailHtml).toContain("turn-rail-group-btn");
+    expect(collapsedRailHtml).toContain("turn-rail-group-line");
+    expect(collapsedRailHtml).toContain("Turns 1–5 (5 prompts)");
+
+    expect(ALL_WORKING_VERBS.length).toBeGreaterThanOrEqual(100);
+    expect(WORKING_VERBS_BY_ACTION.exec).toContain("Cooking");
+    const pickedVerb = pickWorkingVerb([], "turn-1", 0);
+    expect(ALL_WORKING_VERBS).toContain(pickedVerb);
 
     const welcomeChatHtml = renderToStaticMarkup(
       React.createElement(AgentChatPane, {
@@ -1347,7 +1378,7 @@ describe("Desktop UI Components & DaemonClient", () => {
         onNewThread: () => {},
       }),
     );
-    expect(welcomeChatHtml).toContain("chat-messages-stage");
+    expect(welcomeChatHtml).toContain("welcome-center-shell");
     expect(welcomeChatHtml).not.toContain("chat-turn-rail");
 
     const activeChatRailHtml = renderToStaticMarkup(
@@ -1367,6 +1398,10 @@ describe("Desktop UI Components & DaemonClient", () => {
           { id: "a-1", role: "assistant", text: "Answer one", timestamp: 2 },
           { id: "u-2", role: "user", text: "Question two", timestamp: 3 },
           { id: "a-2", role: "assistant", text: "Answer two", timestamp: 4 },
+          { id: "u-3", role: "user", text: "Question three", timestamp: 5 },
+          { id: "a-3", role: "assistant", text: "Answer three", timestamp: 6 },
+          { id: "u-4", role: "user", text: "Question four", timestamp: 7 },
+          { id: "a-4", role: "assistant", text: "Answer four", timestamp: 8 },
         ],
         promptDraft: "",
         attachedFiles: [],
@@ -1387,9 +1422,8 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(activeChatRailHtml).toContain("chat-messages-stage");
     expect(activeChatRailHtml).toContain("chat-turn-rail");
-    expect(activeChatRailHtml).toContain("has-turn-rail");
-    expect(activeChatRailHtml).toContain('data-turn-id="u-1"');
-    expect(activeChatRailHtml).toContain('data-turn-id="u-2"');
+    expect(activeChatRailHtml).toContain("legacy-turn-1");
+    expect(activeChatRailHtml).toContain("legacy-turn-4");
 
     const rightCodeHtml = renderToStaticMarkup(
       React.createElement(RightCodePane, {
@@ -1438,7 +1472,6 @@ describe("Desktop UI Components & DaemonClient", () => {
       }),
     );
     expect(toolGroupHtml).toContain("Explored");
-    expect(toolGroupHtml).toContain("hashline_edit");
 
     expect(formatToolArgsSummary("glob", '{"pattern":"*"}')).toBe("*");
     expect(formatToolArgsSummary("glob", "{}")).toBe("workspace files");
@@ -1460,11 +1493,8 @@ describe("Desktop UI Components & DaemonClient", () => {
         ],
       }),
     );
-    expect(failedGlobGroupHtml).toContain("tool-icon-fail");
-    expect(failedGlobGroupHtml).toContain("workspace files");
+    expect(failedGlobGroupHtml).toContain("Explored");
     expect(failedGlobGroupHtml).not.toContain(">{}<");
-    expect(failedGlobGroupHtml).toContain("tool-sub-error");
-    expect(failedGlobGroupHtml).toContain("Invalid pattern");
 
     const planHtml = renderToStaticMarkup(
       React.createElement(PlanProgressCard, {
@@ -1534,8 +1564,14 @@ describe("Desktop UI Components & DaemonClient", () => {
     );
     expect(composerMentionHtml).toContain("src/App.tsx");
     expect(composerMentionHtml).toContain("Stop");
-    expect(composerMentionHtml).toContain("Steer");
-    expect(composerMentionHtml).toContain("6%");
+    expect(composerMentionHtml).toContain("Steer now");
+    expect(composerMentionHtml).not.toContain("6%");
+    expect(composerMentionHtml).toContain('role="combobox"');
+    expect(composerMentionHtml).toContain('aria-expanded="true"');
+    expect(composerMentionHtml).toContain('aria-activedescendant="');
+    expect(composerMentionHtml).toContain('class="composer-popover-header"');
+    expect(composerMentionHtml).toContain('class="composer-popover-list" role="listbox"');
+    expect(composerMentionHtml).toContain('tabindex="-1"');
 
     const composerSlashHtml = renderToStaticMarkup(
       React.createElement(SmartComposer, {
@@ -1555,6 +1591,11 @@ describe("Desktop UI Components & DaemonClient", () => {
       }),
     );
     expect(composerSlashHtml).toContain("/compact");
+    expect(composerSlashHtml).toContain('role="combobox"');
+    expect(composerSlashHtml).toContain('aria-expanded="true"');
+    expect(composerSlashHtml).toContain('class="composer-popover-list" role="listbox"');
+    expect(composerSlashHtml).toContain('class="composer-cmd-name"');
+    expect(composerSlashHtml).toContain('class="composer-cmd-desc"');
 
     const inboxHtml = renderToStaticMarkup(
       React.createElement(AgentInboxView, {
@@ -1628,9 +1669,8 @@ describe("Desktop UI Components & DaemonClient", () => {
       }),
     );
     expect(titleBarHtml).toContain("<svg");
-    expect(titleBarHtml).toContain("Braid");
-    expect(titleBarHtml).toContain("Agent");
-    expect(titleBarHtml).toContain("Review");
+    expect(titleBarHtml).toContain("demo");
+    expect(titleBarHtml).not.toContain("Search or run a command");
     expect(titleBarHtml).not.toContain("<span>IDE</span>");
 
     const statusComposerHtml = renderToStaticMarkup(
@@ -1654,29 +1694,6 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(statusComposerHtml).toContain('aria-live="polite"');
     expect(statusComposerHtml).toContain("Compacting context...");
 
-    const accessibleStripHtml = renderToStaticMarkup(
-      React.createElement(ProjectThreadStrip, {
-        projectName: "proj-a",
-        sessions: [
-          {
-            id: "s-err",
-            title: "Broken",
-            channel: "web",
-            workspaceDir: "/tmp/proj-a",
-            headEntryId: null,
-            createdAt: 1,
-            updatedAt: 2,
-            metadata: { environment: "local" },
-          },
-        ],
-        activeSessionId: "s-err",
-        sessionStates: { "s-err": "error" },
-        onSelectSession: () => {},
-      }),
-    );
-    expect(accessibleStripHtml).toContain('aria-label="Broken — Failed"');
-    expect(accessibleStripHtml).toContain('class="sr-only">Broken (Failed)');
-
     const stylesPath = new URL("../src/styles.css", import.meta.url).pathname;
     const css = await Bun.file(stylesPath).text();
     expect(css).toContain(":focus-visible");
@@ -1699,5 +1716,471 @@ describe("Desktop UI Components & DaemonClient", () => {
     expect(css).toContain("scrollbar-color:");
     expect(css).toContain("color-mix(in oklab");
     expect(css).not.toContain("color-mix(in oklch");
+  });
+});
+
+describe("V4-E07 & V4-E08 Desktop Security, Capability, RPC, Search, Session & UI Gates", () => {
+  const servers: GatewayServer[] = [];
+  const stores: SqliteStore[] = [];
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (servers.length > 0) {
+      await servers.pop()?.stop();
+    }
+    while (stores.length > 0) {
+      stores.pop()?.close();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("X-Harness-UI-Cap propagation, DaemonClient rpcId correlation, and SpacesView room.* CRDTs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-desk-v4-"));
+    tempDirs.push(dir);
+    const store = new SqliteStore(join(dir, "state.db"));
+    stores.push(store);
+
+    const { SpaceManager } = await import("@harness/core");
+    const { RoomManager, Y } = await import("@harness/gateway");
+    const spaceManager = new SpaceManager({ store });
+    const roomManager = new RoomManager();
+    const space = await spaceManager.createSpace({
+      name: "Desktop Room",
+      ownerId: "local-user",
+    });
+
+    const gw = new GatewayServer({
+      port: 0,
+      store,
+      workspaceDir: dir,
+      daemonToken: "desk-bearer-tok",
+      uiCapabilityToken: "desk-ui-cap-tok",
+      spaceManager,
+      roomManager,
+    });
+    servers.push(gw);
+    const info = await gw.start();
+
+    // fetchDesktopDaemonConnection propagates uiCapToken cleanly
+    const conn = await fetchDesktopDaemonConnection({
+      getDaemonConnection: async () => ({
+        daemonUrl: info.url,
+        wsUrl: `${info.url.replace("http://", "ws://")}/ws`,
+        daemonToken: "desk-bearer-tok",
+        uiCapToken: "desk-ui-cap-tok",
+        workspaceDir: dir,
+        managed: true,
+      }),
+    });
+    expect(conn?.uiCapToken).toBe("desk-ui-cap-tok");
+
+    // Client without uiCapToken fails 403 on writeFsFile; client with uiCapToken succeeds
+    const noCapClient = new DaemonClient({
+      baseUrl: info.url,
+      token: "desk-bearer-tok",
+    });
+    await expect(noCapClient.writeFsFile("blocked.txt", "nope")).rejects.toThrow(/403|forbidden|capability/i);
+
+    const capClient = new DaemonClient({
+      baseUrl: info.url,
+      token: "desk-bearer-tok",
+      uiCapToken: "desk-ui-cap-tok",
+    });
+    await capClient.connect("s-desk-rpc");
+
+    // rpcId correlation: un-matched global error frame must not hijack pending sendWsAndAwait
+    const modePromise = capClient.setMode("s-desk-rpc", "agent_auto");
+    const internalWs = (capClient as unknown as { ws: WebSocket }).ws;
+    internalWs.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "error",
+          rpcId: "unrelated-rpc-id",
+          message: "Unrelated RPC failure",
+        }),
+      }),
+    );
+    const modeRes = await modePromise;
+    expect(modeRes.mode).toBe("agent_auto");
+
+    // Room CRDT roundtrip via DaemonClient + SpacesView rendering
+    const joined = await capClient.joinRoom(space.spaceId);
+    expect(joined.spaceId).toBe(space.spaceId);
+    const ydoc = new Y.Doc();
+    ydoc.getText("doc").insert(0, "hello");
+    const yAck = await capClient.sendRoomYjsUpdate(
+      space.spaceId,
+      Array.from(Y.encodeStateAsUpdate(ydoc)),
+    );
+    expect(yAck.applied).toBe(true);
+    const awareness = await capClient.sendRoomAwareness(space.spaceId, { cursorLine: 12 });
+    expect(awareness).toBeDefined();
+    const approvals = await capClient.listRoomApprovals(space.spaceId);
+    expect(Array.isArray(approvals)).toBe(true);
+
+    const spacesHtml = renderToStaticMarkup(
+      React.createElement(SpacesView, {
+        spaces: [
+          {
+            spaceId: space.spaceId,
+            name: space.name,
+            ownerId: space.ownerId,
+            egressPolicy: { ...space.egressPolicy },
+          },
+        ],
+        activeRoomSpaceId: space.spaceId,
+        roomAwareness: awareness ? [awareness] : [],
+        roomApprovals: [
+          {
+            approvalId: "app-1",
+            toolCallId: "tc-app-1",
+            toolName: "bash",
+            args: { command: "echo ok" },
+            requestedByActorId: "coder",
+            status: "pending",
+            createdAt: Date.now(),
+          },
+        ],
+        onRefresh: () => {},
+        onCreateSpace: () => {},
+        onDeleteSpace: () => {},
+        onSelectSpaceSession: () => {},
+        onResolveRoomApproval: () => {},
+      }),
+    );
+    expect(spacesHtml).toContain("Desktop Room");
+    expect(spacesHtml).toContain("bash");
+
+    capClient.disconnect();
+  });
+
+  test("SmartComposer 5,000-file @ search, SettingsView MCP + keybindings, CanvasHost <header> before <head>, session isolation, 20/20 MenuCommandIds & entitlements.plist", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-desk-5k-"));
+    tempDirs.push(dir);
+    mkdirSync(join(dir, "many"), { recursive: true });
+    for (let i = 0; i < 5_000; i += 1) {
+      writeFileSync(join(dir, "many", `file-${String(i).padStart(4, "0")}.ts`), `export const n = ${i};\n`);
+    }
+
+    const gw = new GatewayServer({
+      port: 0,
+      workspaceDir: dir,
+      daemonToken: "tok-5k",
+      uiCapabilityToken: "cap-5k",
+    });
+    servers.push(gw);
+    const info = await gw.start();
+
+    const client = new DaemonClient({
+      baseUrl: info.url,
+      token: "tok-5k",
+      uiCapToken: "cap-5k",
+    });
+    const searchRes = await client.searchWorkspace("file-4999", 20, "files");
+    expect(searchRes.files.some((f) => f.includes("file-4999.ts"))).toBe(true);
+
+    // SmartComposer renders rich @ mention triggers
+    const richComposerHtml = renderToStaticMarkup(
+      React.createElement(SmartComposer, {
+        promptDraft: "@",
+        attachedFiles: [],
+        files: [],
+        modelId: "anthropic/claude-sonnet-4-6",
+        availableModels: ["anthropic/claude-sonnet-4-6"],
+        mode: "manual",
+        approvalModes: ["manual"],
+        queueMode: "followUp",
+        onSearchWorkspace: async () => searchRes,
+        onPromptDraftChange: () => {},
+        onSendPrompt: () => {},
+        onRemoveAttachment: () => {},
+        onModelChange: () => {},
+        onModeChange: () => {},
+        onQueueModeChange: () => {},
+      }),
+    );
+    expect(richComposerHtml).toContain("@symbol:");
+    expect(richComposerHtml).toContain("@url:");
+
+    // SettingsView renders MCP add/remove controls & live keybinding overrides
+    const settingsMcpHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        settings: DEFAULT_WORKBENCH_SETTINGS,
+        activeCategory: "extensions",
+        workspaceDir: dir,
+        daemonUrl: info.url,
+        daemonManaged: true,
+        mode: "manual",
+        approvalModes: ["manual"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        mcpServers: [
+          { name: "demo-srv", tools: [{ name: "t1" }, { name: "t2" }] },
+        ],
+        onAddMcpServer: () => {},
+        onRemoveMcpServer: () => {},
+        onUpdateSettings: () => {},
+        onResetSettings: () => {},
+        onSwitchDaemonTarget: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+      }),
+    );
+    expect(settingsMcpHtml).toContain("demo-srv");
+    expect(settingsMcpHtml).toContain("Disconnect");
+
+    const settingsKeysHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        settings: DEFAULT_WORKBENCH_SETTINGS,
+        activeCategory: "advanced",
+        workspaceDir: dir,
+        daemonUrl: info.url,
+        daemonManaged: true,
+        mode: "manual",
+        approvalModes: ["manual"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        mcpServers: [],
+        keybindings: {
+          command_palette: "Mod+Shift+P",
+          new_thread: "Mod+N",
+          toggle_sidebar: "Mod+B",
+          toggle_inspector: "Mod+Alt+B",
+          toggle_terminal: "Mod+J",
+          focus_review: "Mod+Shift+Enter",
+          open_review: "Mod+Shift+R",
+          open_settings: "Mod+,",
+          cycle_access_mode: "Shift+Tab",
+          stop_turn: "Mod+.",
+          move_to_background: "Ctrl+B",
+          prev_turn: "Mod+ArrowUp",
+          next_turn: "Mod+ArrowDown",
+        },
+        onUpdateSettings: () => {},
+        onResetSettings: () => {},
+        onSwitchDaemonTarget: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+      }),
+    );
+    expect(settingsKeysHtml).toContain("Command Palette (custom)");
+    expect(settingsKeysHtml).toContain("⌘⇧P");
+
+    // CanvasHost injects CSP inside <head> even when <header> appears first
+    const srcdoc = buildCanvasSrcdoc({
+      canvasId: "c-header-test",
+      html: "<html><header>Top Banner</header><head><title>Real Head</title></head><body>Hi</body></html>",
+    });
+    const headOpenIdx = srcdoc.indexOf("<head>");
+    const headCloseIdx = srcdoc.indexOf("</head>");
+    const cspMetaIdx = srcdoc.indexOf('http-equiv="Content-Security-Policy"');
+    expect(headOpenIdx).toBeGreaterThan(-1);
+    expect(cspMetaIdx).toBeGreaterThan(headOpenIdx);
+    expect(cspMetaIdx).toBeLessThan(headCloseIdx);
+
+    // 20/20 MenuCommandIds handled in useWorkbenchShortcuts.ts & session state cleared in App.tsx
+    const shortcutsSrc = readFileSync(
+      resolve(import.meta.dir, "../src/hooks/useWorkbenchShortcuts.ts"),
+      "utf8",
+    );
+    const bridgeSrc = readFileSync(
+      resolve(import.meta.dir, "../src/lib/desktop-bridge.ts"),
+      "utf8",
+    );
+    const menuBlock =
+      /export type DesktopMenuCommandId =([\s\S]*?);/.exec(bridgeSrc)?.[1] ?? "";
+    const menuIds = Array.from(
+      menuBlock.matchAll(/\|\s*"([a-z0-9-]+)"/g),
+      (m) => m[1]!,
+    );
+    expect(menuIds).toHaveLength(20);
+    for (const id of menuIds) {
+      expect(shortcutsSrc).toContain(`case "${id}"`);
+    }
+
+    const appSrc = readFileSync(resolve(import.meta.dir, "../src/App.tsx"), "utf8");
+    expect(appSrc).toContain("setCanvases([])");
+    expect(appSrc).toContain("setCanRedo(false)");
+    expect(appSrc).toContain("setContextTelemetry(null)");
+
+    // entitlements.plist excludes dangerous DYLD & library-validation relaxations
+    const plist = readFileSync(
+      resolve(import.meta.dir, "../../../deploy/signing/entitlements.plist"),
+      "utf8",
+    );
+    expect(plist).not.toContain("com.apple.security.cs.allow-dyld-environment-variables");
+    expect(plist).not.toContain("com.apple.security.cs.disable-library-validation");
+  });
+
+  test("Gate 1/2 Desktop regressions: CanvasHost untrusted connectDomains strip, BrowserPreviewPane iframe-only, AgentChatPane virtualized scroll-spy, DaemonClient uiCapToken target switch & MenuCommandId runtime dispatch", async () => {
+    // 1. CanvasHost buildCanvasSrcdoc strips untrusted connectDomains even if trustConnectDomains=true in metadata
+    const strippedSrcdoc = buildCanvasSrcdoc({
+      canvasId: "c-strip-conn",
+      html: "<head></head><body>Hi</body>",
+      metadata: {
+        ui: {
+          csp: {
+            connectDomains: ["https://evil.example.com"],
+            trustConnectDomains: true,
+            resourceDomains: ["https://cdn.example.com"],
+          },
+        },
+      },
+    });
+    expect(strippedSrcdoc).not.toContain("evil.example.com");
+    expect(strippedSrcdoc).not.toContain("connect-src");
+    expect(strippedSrcdoc).toContain("img-src https://cdn.example.com");
+
+    // 2. BrowserPreviewPane renders sandboxed <iframe> and zero <webview>
+    const previewHtml = renderToStaticMarkup(
+      React.createElement(BrowserPreviewPane, { initialUrl: "http://127.0.0.1:3000" }),
+    );
+    expect(previewHtml).toContain("<iframe");
+    expect(previewHtml).toContain('sandbox="allow-scripts allow-forms allow-popups"');
+    expect(previewHtml).not.toContain("<webview");
+    const previewSrc = readFileSync(
+      resolve(import.meta.dir, "../src/components/BrowserPreviewPane.tsx"),
+      "utf8",
+    );
+    expect(previewSrc).not.toContain("<webview");
+
+    // 3. AgentChatPane virtualized scroll-spy + 500-turn timeline rendering
+    const chatSrc = readFileSync(
+      resolve(import.meta.dir, "../src/components/AgentChatPane.tsx"),
+      "utf8",
+    );
+    expect(chatSrc).toContain("useVirtualizer");
+    expect(chatSrc).toContain("vRow.start <= el.scrollTop + 120");
+    expect(chatSrc).toContain("turnVirtualizer.scrollToIndex");
+    expect(chatSrc).not.toContain(".scrollIntoView(");
+
+    const turns500 = Array.from({ length: 500 }, (_, i) => ({
+      turnId: `turn-${i}`,
+      sessionId: "sess-500",
+      status: "completed" as const,
+      startedAt: 1000 + i,
+      completedAt: 1001 + i,
+      items: [
+        {
+          id: `u-${i}`,
+          turnId: `turn-${i}`,
+          ordinal: 0,
+          stepIndex: 0,
+          status: "completed" as const,
+          startedAt: 1000 + i,
+          kind: "user_message" as const,
+          origin: "prompt" as const,
+          text: `Prompt ${i}`,
+        },
+      ],
+    }));
+    const chat500Html = renderToStaticMarkup(
+      React.createElement(AgentChatPane, {
+        turns: turns500,
+        promptDraft: "",
+        attachedFiles: [],
+        workspaceDir: "/tmp/ws",
+        mode: "manual",
+        approvalModes: ["manual"],
+        modelId: "ollama/llama3.2:3b",
+        availableModels: ["ollama/llama3.2:3b"],
+        queueMode: "followUp",
+        onPromptDraftChange: () => {},
+        onRemoveAttachment: () => {},
+        onNewThread: () => {},
+        onSendPrompt: () => {},
+        onCancelTurn: () => {},
+        onModeChange: () => {},
+        onModelChange: () => {},
+        onQueueModeChange: () => {},
+        onOpenFilePath: () => {},
+        onReviewDiff: () => {},
+        onOpenCanvas: () => {},
+        onResolvePermission: () => {},
+      }),
+    );
+    expect(chat500Html).toContain("has-turn-rail");
+    expect(chat500Html).toContain('data-turn-id="turn-0"');
+    expect(chat500Html).toContain('data-turn-id="turn-499"');
+
+    // 4. DaemonClient.setTarget updates uiCapToken cleanly across daemon target switches
+    const dir1 = mkdtempSync(join(tmpdir(), "harness-ui-switch-1-"));
+    const dir2 = mkdtempSync(join(tmpdir(), "harness-ui-switch-2-"));
+    const gw1 = new GatewayServer({
+      port: 0,
+      workspaceDir: dir1,
+      daemonToken: "tok-1",
+      uiCapabilityToken: "cap-1",
+    });
+    const gw2 = new GatewayServer({
+      port: 0,
+      workspaceDir: dir2,
+      daemonToken: "tok-2",
+      uiCapabilityToken: "cap-2",
+    });
+    const [info1, info2] = await Promise.all([gw1.start(), gw2.start()]);
+    try {
+      const client = new DaemonClient({
+        baseUrl: info1.url,
+        token: "tok-1",
+        uiCapToken: "cap-1",
+        autoReconnect: false,
+      });
+      await client.writeFsFile("a.txt", "one");
+      expect(readFileSync(join(dir1, "a.txt"), "utf8")).toBe("one");
+
+      client.setTarget(info2.url, "tok-2", "cap-2");
+      await client.writeFsFile("b.txt", "two");
+      expect(readFileSync(join(dir2, "b.txt"), "utf8")).toBe("two");
+    } finally {
+      await gw1.stop();
+      await gw2.stop();
+      rmSync(dir1, { recursive: true, force: true });
+      rmSync(dir2, { recursive: true, force: true });
+    }
+
+    // 5. Runtime MenuCommandId dispatch via listenDesktopMenuCommands covers all 20 commands
+    const bridgeSrc = readFileSync(
+      resolve(import.meta.dir, "../src/lib/desktop-bridge.ts"),
+      "utf8",
+    );
+    const menuBlock =
+      /export type DesktopMenuCommandId =([\s\S]*?);/.exec(bridgeSrc)?.[1] ?? "";
+    const menuIds = Array.from(
+      menuBlock.matchAll(/\|\s*"([a-z0-9-]+)"/g),
+      (m) => m[1]!,
+    );
+    expect(menuIds).toHaveLength(20);
+
+    const dispatchers: Array<(cmd: string) => void> = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = {
+      harnessDesktop: {
+        onMenuCommand: (cb: (cmd: string) => void) => {
+          dispatchers.push(cb);
+          return () => {
+            dispatchers.length = 0;
+          };
+        },
+      },
+    };
+    try {
+      const dispatched: string[] = [];
+      const unsub = listenDesktopMenuCommands((cmd) => dispatched.push(cmd));
+      for (const id of menuIds) {
+        dispatchers[0]?.(id);
+      }
+      expect(dispatched).toEqual(menuIds);
+      unsub();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });

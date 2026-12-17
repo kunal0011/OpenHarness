@@ -111,12 +111,12 @@ describe("AuthMiddleware and RBAC ∩ ReBAC", () => {
   test("AuthMiddleware rejects invalid/expired JWT (401) and non-members (403)", async () => {
     const { store, spaceManager } = createSpaceMgr();
     try {
-      const space = spaceManager.createSpace({
+      const space = await spaceManager.createSpace({
         spaceId: "space-auth-1",
         name: "Auth Space",
         ownerId: "user-owner",
       });
-      spaceManager.addMember(space.spaceId, "user-editor", "editor");
+      await spaceManager.addMember(space.spaceId, "user-editor", "editor");
 
       const auth = new AuthMiddleware({
         spaceManager,
@@ -365,7 +365,7 @@ describe("RoomActor", () => {
       unifiedDiff: "@@ -1 +1 @@\n-a\n+b",
       hunks: [],
     });
-    expect(applied).toEqual({ status: "applied", newRevision: 2 });
+    expect(applied).toEqual({ status: "applied", newRevision: 2, content: "b\n" });
 
     const conflict = room.submitStagedPatch({
       actor: editorB,
@@ -434,13 +434,16 @@ describe("GatewayServer WebSocket multiplayer room integration", () => {
     }
   });
 
-  function openWs(url: string): Promise<{
+  function openWs(
+    url: string,
+    protocols?: string | string[],
+  ): Promise<{
     ws: WebSocket;
     nextMessage: () => Promise<Record<string, unknown>>;
     close: () => void;
   }> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
+      const ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
       const queue: Array<Record<string, unknown>> = [];
       const waiters: Array<(msg: Record<string, unknown>) => void> = [];
 
@@ -475,13 +478,13 @@ describe("GatewayServer WebSocket multiplayer room integration", () => {
     tempDirs.push(dir);
     const store = new SqliteStore(join(dir, "gw.db"));
     const spaceManager = new SpaceManager({ store });
-    const space = spaceManager.createSpace({
+    const space = await spaceManager.createSpace({
       spaceId: "room-space-1",
       name: "Multiplayer Room",
       ownerId: "user-owner",
     });
-    spaceManager.addMember(space.spaceId, "user-editor", "editor");
-    spaceManager.addMember(space.spaceId, "user-viewer", "viewer");
+    await spaceManager.addMember(space.spaceId, "user-editor", "editor");
+    await spaceManager.addMember(space.spaceId, "user-viewer", "viewer");
 
     const authMiddleware = new AuthMiddleware({
       spaceManager,
@@ -512,33 +515,27 @@ describe("GatewayServer WebSocket multiplayer room integration", () => {
     const info = await gw.start();
     const wsUrl = info.url.replace("http://", "ws://") + "/ws";
 
-    const clientBad = await openWs(wsUrl);
-    expect((await clientBad.nextMessage()).type).toBe("connected");
-    clientBad.ws.send(
-      JSON.stringify({
-        type: "room.join",
-        spaceId: space.spaceId,
-        token: "invalid",
-      }),
-    );
-    const err401 = await clientBad.nextMessage();
-    expect(err401.type).toBe("error");
-    expect(err401.status).toBe(401);
+    // Unauthenticated /ws upgrade MUST be rejected when AuthMiddleware is configured
+    await expect(openWs(wsUrl)).rejects.toThrow();
+    await expect(openWs(wsUrl, ["bearer.invalid"])).rejects.toThrow();
 
-    clientBad.ws.send(
+    // Valid JWT for non-member upgrades /ws, but room.join fails closed (403)
+    const clientOutsider = await openWs(wsUrl, ["bearer.tok-outsider"]);
+    expect((await clientOutsider.nextMessage()).type).toBe("connected");
+    clientOutsider.ws.send(
       JSON.stringify({
         type: "room.join",
         spaceId: space.spaceId,
         token: "tok-outsider",
       }),
     );
-    const err403 = await clientBad.nextMessage();
+    const err403 = await clientOutsider.nextMessage();
     expect(err403.type).toBe("error");
     expect(err403.status).toBe(403);
-    clientBad.close();
+    clientOutsider.close();
 
-    const editorClient = await openWs(wsUrl);
-    const viewerClient = await openWs(wsUrl);
+    const editorClient = await openWs(wsUrl, ["bearer.tok-editor"]);
+    const viewerClient = await openWs(wsUrl, ["bearer.tok-viewer"]);
     await editorClient.nextMessage(); // connected
     await viewerClient.nextMessage(); // connected
 
@@ -645,6 +642,112 @@ describe("GatewayServer WebSocket multiplayer room integration", () => {
 
     editorClient.close();
     viewerClient.close();
+    store.close();
+  });
+
+  test("cloudMode room.join rejects unauthenticated requests when AuthMiddleware is absent (V4-E02-S03)", async () => {
+    const roomManager = new RoomManager();
+    const gw = new GatewayServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      cloudMode: true,
+      roomManager,
+    });
+    servers.push(gw);
+    const info = await gw.start();
+    const wsUrl = info.url.replace("http://", "ws://") + "/ws";
+
+    const client = await openWs(wsUrl);
+    expect((await client.nextMessage()).type).toBe("connected");
+    client.ws.send(
+      JSON.stringify({
+        type: "room.join",
+        spaceId: "room-spoof",
+        actor: {
+          actorId: "spoofed",
+          userId: "spoofed",
+          spaceRole: "owner",
+        },
+      }),
+    );
+    const err = await client.nextMessage();
+    expect(err.type).toBe("error");
+    expect(err.status).toBe(401);
+    client.close();
+  });
+
+  test("concurrent RoomManager.getOrCreateRoomAsync returns the exact same RoomActor instance and rejects viewer room.approval_enqueue (403)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-gw-room-race-"));
+    tempDirs.push(dir);
+    const store = new SqliteStore(join(dir, "gw.db"));
+    const spaceManager = new SpaceManager({ store });
+    const space = await spaceManager.createSpace({
+      spaceId: "room-race-space",
+      name: "Race Room",
+      ownerId: "user-owner",
+    });
+    await spaceManager.addMember(space.spaceId, "user-viewer", "viewer");
+
+    const gate = { resolve: () => {} };
+    const delayedStore = {
+      upsertSharedArtifact: store.upsertSharedArtifact.bind(store),
+      getSharedArtifact: async (
+        sId: string,
+        path: string,
+        acls?: string[],
+      ) => {
+        await new Promise<void>((res) => {
+          gate.resolve = res;
+        });
+        return store.getSharedArtifact(sId, path, acls as never);
+      },
+    };
+
+    const roomManager = new RoomManager({ stateStore: delayedStore });
+    const p1 = roomManager.getOrCreateRoomAsync(space.spaceId);
+    const p2 = roomManager.getOrCreateRoomAsync(space.spaceId);
+    await Bun.sleep(10);
+    gate.resolve();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBe(r2);
+
+    const authMiddleware = new AuthMiddleware({
+      spaceManager,
+      verifyJwt: async (token) => {
+        if (token === "tok-viewer") return { sub: "user-viewer" };
+        throw new Error("bad token");
+      },
+    });
+    const gw = new GatewayServer({
+      port: 0,
+      store,
+      spaceManager,
+      roomManager,
+      authMiddleware,
+    });
+    servers.push(gw);
+    const info = await gw.start();
+    const wsUrl = info.url.replace("http://", "ws://") + "/ws";
+
+    const viewerWs = await openWs(wsUrl, ["harness-v1", "bearer.tok-viewer"]);
+    expect((await viewerWs.nextMessage()).type).toBe("connected");
+    viewerWs.ws.send(JSON.stringify({ type: "room.join", spaceId: space.spaceId }));
+    expect((await viewerWs.nextMessage()).type).toBe("room.joined");
+
+    viewerWs.ws.send(
+      JSON.stringify({
+        type: "room.approval_enqueue",
+        spaceId: space.spaceId,
+        toolCallId: "tc-viewer-bad",
+        toolName: "bash",
+        args: { command: "rm -rf /" },
+      }),
+    );
+    const err = await viewerWs.nextMessage();
+    expect(err.type).toBe("error");
+    expect(err.status).toBe(403);
+
+    viewerWs.close();
     store.close();
   });
 });

@@ -88,6 +88,8 @@ export interface DiffViewerProps {
   activePath?: string;
   viewMode?: "split" | "unified";
   editorOpen?: boolean;
+  autoSaveFiles?: boolean;
+  themeType?: "dark" | "light";
   onSelectPath?: (path: string) => void;
   onViewModeChange?: (mode: "split" | "unified") => void;
   onToggleEditor?: (open: boolean) => void;
@@ -98,7 +100,8 @@ export interface DiffViewerProps {
     resolution: "accepted" | "rejected",
     comment?: string,
   ) => void;
-  onSaveFileEdit?: (path: string, content: string) => void;
+  onSaveFileEdit?: (path: string, content: string) => void | Promise<boolean | void>;
+  onCommentToSteer?: (path: string, line: number, comment: string) => void;
 }
 
 export function DiffViewer({
@@ -106,16 +109,19 @@ export function DiffViewer({
   activePath,
   viewMode: controlledViewMode,
   editorOpen: controlledEditorOpen,
+  autoSaveFiles = false,
+  themeType = "dark",
   onSelectPath,
   onViewModeChange,
   onToggleEditor,
   onOpenSource,
   onResolveHunk,
   onSaveFileEdit,
+  onCommentToSteer,
 }: DiffViewerProps): React.JSX.Element {
   const [internalPath, setInternalPath] = useState<string>(diffs[0]?.path ?? "");
   const [internalViewMode, setInternalViewMode] = useState<"split" | "unified">(
-    "split",
+    "unified",
   );
   const [internalEditorOpen, setInternalEditorOpen] = useState(false);
   const [openCommentHunkId, setOpenCommentHunkId] = useState<string | null>(
@@ -124,6 +130,10 @@ export function DiffViewer({
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>(
     {},
   );
+  const [steerHunkId, setSteerHunkId] = useState<string | null>(null);
+  const [steerDraft, setSteerDraft] = useState("");
+  const [savedDraft, setSavedDraft] = useState<string>("");
+  const [isSaving, setIsSaving] = useState(false);
 
   const selectedPath = activePath ?? (diffs.some((d) => d.path === internalPath) ? internalPath : diffs[0]?.path ?? "");
   const viewMode = controlledViewMode ?? internalViewMode;
@@ -143,7 +153,33 @@ export function DiffViewer({
 
   useEffect(() => {
     setEditorDraft(resolvedPreview);
+    setSavedDraft(resolvedPreview);
   }, [resolvedPreview, activeDiff?.path]);
+
+  const isEditorDirty = editorDraft !== savedDraft;
+
+  const triggerSave = async (path: string, content: string) => {
+    if (!onSaveFileEdit) return;
+    setIsSaving(true);
+    try {
+      const ok = await onSaveFileEdit(path, content);
+      if (ok !== false) {
+        setSavedDraft(content);
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!autoSaveFiles || !editorOpen || !activeDiff || !isEditorDirty || !onSaveFileEdit) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void triggerSave(activeDiff.path, editorDraft);
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [autoSaveFiles, editorOpen, activeDiff?.path, editorDraft, isEditorDirty]);
 
   const setViewMode = (mode: "split" | "unified") => {
     if (onViewModeChange) {
@@ -247,7 +283,11 @@ export function DiffViewer({
       {editorOpen ? (
         <div className="diff-editor-panel">
           <div className="diff-editor-bar">
-            <span>Editing {activeDiff.path}</span>
+            <span>
+              Editing {activeDiff.path}
+              {isEditorDirty ? " ●" : ""}
+              {autoSaveFiles ? " · Auto-save on" : ""}
+            </span>
             <div className="diff-toolbar-actions">
               <button
                 type="button"
@@ -260,9 +300,10 @@ export function DiffViewer({
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  onClick={() => onSaveFileEdit(activeDiff.path, editorDraft)}
+                  disabled={isSaving}
+                  onClick={() => void triggerSave(activeDiff.path, editorDraft)}
                 >
-                  Save File
+                  {isSaving ? "Saving…" : "Save File"}
                 </button>
               )}
             </div>
@@ -288,6 +329,7 @@ export function DiffViewer({
             options={{
               diffStyle: viewMode,
               theme: { dark: "pierre-dark", light: "pierre-light" },
+              themeType,
             }}
           />
         </div>
@@ -348,8 +390,59 @@ export function DiffViewer({
                   >
                     Comment
                   </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => {
+                      setSteerHunkId(steerHunkId === hunk.id ? null : hunk.id);
+                      setSteerDraft("");
+                    }}
+                    title="Ask Braid to change this hunk"
+                  >
+                    Ask Braid to change this
+                  </button>
                 </div>
               </div>
+
+              {steerHunkId === hunk.id && (
+                <div className="comment-steer-row">
+                  <input
+                    type="text"
+                    className="comment-steer-input"
+                    value={steerDraft}
+                    onChange={(e) => setSteerDraft(e.target.value)}
+                    placeholder={`Ask Braid about ${activeDiff.path}:${hunk.newStart}…`}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && steerDraft.trim()) {
+                        onCommentToSteer?.(
+                          activeDiff.path,
+                          hunk.newStart,
+                          steerDraft.trim(),
+                        );
+                        setSteerHunkId(null);
+                        setSteerDraft("");
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={!steerDraft.trim()}
+                    onClick={() => {
+                      if (!steerDraft.trim()) return;
+                      onCommentToSteer?.(
+                        activeDiff.path,
+                        hunk.newStart,
+                        steerDraft.trim(),
+                      );
+                      setSteerHunkId(null);
+                      setSteerDraft("");
+                    }}
+                  >
+                    Send
+                  </button>
+                </div>
+              )}
 
               <pre className="hunk-lines">
                 {hunk.lines.map((line, idx) => {

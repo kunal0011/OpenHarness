@@ -19,10 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
@@ -38,10 +38,17 @@ jobs:
       - name: Run monorepo typecheck
         run: bun run typecheck
 
+      - name: Lint Desktop CSS tokens
+        run: bun run --cwd apps/desktop lint:css
+
       - name: Typecheck & build Desktop workbench
         run: |
           bun run --cwd apps/desktop typecheck
           bun run --cwd apps/desktop build
+
+      - name: Electron packaging smoke check (--dir)
+        run: |
+          (cd apps/desktop && bunx --bun electron-builder --config electron-builder.yml --dir --publish never)
 
       - name: Typecheck & build Launch Website
         run: |
@@ -54,20 +61,31 @@ jobs:
           chmod +x /tmp/harness-ci
           /tmp/harness-ci --version
 
-  rust-and-scripts:
-    name: Rust Sidecar Tests & Deploy Scripts
+  infra-and-scripts:
+    name: Terraform, Docker & Deploy Script Checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_wrapper: false
 
-      - name: Run sidecar.rs unit tests
+      - name: Validate Terraform configuration
         run: |
-          rustc --test apps/desktop/src-tauri/src/sidecar.rs -o /tmp/sidecar_test
-          /tmp/sidecar_test
+          terraform -chdir=deploy/terraform init -backend=false
+          terraform -chdir=deploy/terraform validate
 
       - name: Syntax check deploy and install scripts
         run: bash -n deploy/gcloud/bootstrap.sh deploy/sandbox/netns-ebpf.sh apps/web/public/install.sh
+
+      - name: Smoke build Gateway & Space Sandbox Docker images
+        run: |
+          if [ -f deploy/docker/gateway.Dockerfile ]; then
+            docker build -f deploy/docker/gateway.Dockerfile -t harness-gateway:ci .
+          fi
+          if [ -f deploy/docker/space-sandbox.Dockerfile ]; then
+            docker build -f deploy/docker/space-sandbox.Dockerfile -t harness-space-sandbox:ci .
+          fi

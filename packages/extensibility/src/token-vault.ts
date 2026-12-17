@@ -4,6 +4,7 @@ import {
   createDecipheriv,
   createHash,
   randomBytes,
+  scryptSync,
 } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -13,7 +14,7 @@ import { dirname, join } from "node:path";
 export interface TokenVaultOptions {
   /** SQLite database path, or `":memory:"`. Defaults to `~/.harness/vault.db`. */
   dbPath?: string;
-  /** Optional secret passphrase used to AES-256-GCM encrypt token values at rest. */
+  /** Required non-empty secret passphrase used to derive the AES-256-GCM key via scrypt. */
   encryptionKey?: string;
 }
 
@@ -62,7 +63,226 @@ interface TokenRow {
   updated_at: number;
 }
 
-const ENCRYPTED_PREFIX = "enc:v1:";
+const ENCRYPTED_PREFIX_V1 = "enc:v1:";
+const ENCRYPTED_PREFIX_V2 = "enc:v2:";
+const SCRYPT_N = 16384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 32;
+const SALT_BYTES = 32;
+
+interface RedactionMatch {
+  start: number;
+  end: number;
+  len: number;
+  replacement: string;
+}
+
+/**
+ * Compiled Aho-Corasick automaton for single-pass `O(text)` secret redaction.
+ */
+class AhoCorasickRedactor {
+  private readonly next: Array<Map<number, number>> = [new Map()];
+  private readonly fail: Int32Array;
+  private readonly out: Array<Array<{ len: number; replacement: string }>> = [[]];
+  private readonly hasPatterns: boolean;
+
+  constructor(entries: Array<{ secret: string; replacement: string }>) {
+    const seen = new Set<string>();
+    let count = 0;
+
+    for (const { secret, replacement } of entries) {
+      if (!secret || seen.has(secret)) {
+        continue;
+      }
+      seen.add(secret);
+      count += 1;
+      let state = 0;
+      for (let i = 0; i < secret.length; i++) {
+        const ch = secret.charCodeAt(i);
+        let nxt = this.next[state]!.get(ch);
+        if (nxt === undefined) {
+          nxt = this.next.length;
+          this.next[state]!.set(ch, nxt);
+          this.next.push(new Map());
+          this.out.push([]);
+        }
+        state = nxt;
+      }
+      this.out[state]!.push({ len: secret.length, replacement });
+    }
+
+    this.hasPatterns = count > 0;
+    this.fail = new Int32Array(this.next.length);
+
+    if (!this.hasPatterns) {
+      return;
+    }
+
+    const queue: number[] = [];
+    for (const [, nxt] of this.next[0]!) {
+      this.fail[nxt] = 0;
+      queue.push(nxt);
+    }
+
+    let head = 0;
+    while (head < queue.length) {
+      const curr = queue[head++]!;
+      for (const [ch, nxt] of this.next[curr]!) {
+        let f = this.fail[curr]!;
+        while (f !== 0 && !this.next[f]!.has(ch)) {
+          f = this.fail[f]!;
+        }
+        const failTarget = this.next[f]!.get(ch) ?? 0;
+        this.fail[nxt] = failTarget;
+        const failOut = this.out[failTarget]!;
+        if (failOut.length > 0) {
+          for (let i = 0; i < failOut.length; i++) {
+            this.out[nxt]!.push(failOut[i]!);
+          }
+        }
+        queue.push(nxt);
+      }
+    }
+  }
+
+  redact(text: string): string {
+    if (!text || !this.hasPatterns) {
+      return text;
+    }
+
+    let state = 0;
+    const matches: RedactionMatch[] = [];
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      while (state !== 0 && !this.next[state]!.has(ch)) {
+        state = this.fail[state]!;
+      }
+      state = this.next[state]!.get(ch) ?? 0;
+      const outs = this.out[state]!;
+      if (outs.length > 0) {
+        for (let j = 0; j < outs.length; j++) {
+          const m = outs[j]!;
+          matches.push({
+            start: i - m.len + 1,
+            end: i + 1,
+            len: m.len,
+            replacement: m.replacement,
+          });
+        }
+      }
+    }
+
+    if (matches.length === 0) {
+      return text;
+    }
+
+    if (matches.length === 1) {
+      const m = matches[0]!;
+      return text.slice(0, m.start) + m.replacement + text.slice(m.end);
+    }
+
+    // Longer matches take precedence over shorter overlapping matches; tie-break leftmost
+    matches.sort((a, b) => b.len - a.len || a.start - b.start);
+
+    const chosen: RedactionMatch[] = [];
+    if (matches.length > 32 && text.length <= 1_048_576) {
+      const occupied = new Uint8Array(text.length);
+      for (let i = 0; i < matches.length; i++) {
+        const m = matches[i]!;
+        let overlaps = false;
+        for (let k = m.start; k < m.end; k++) {
+          if (occupied[k] === 1) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          for (let k = m.start; k < m.end; k++) {
+            occupied[k] = 1;
+          }
+          chosen.push(m);
+        }
+      }
+    } else {
+      for (let i = 0; i < matches.length; i++) {
+        const m = matches[i]!;
+        let overlaps = false;
+        for (let j = 0; j < chosen.length; j++) {
+          const c = chosen[j]!;
+          if (m.start < c.end && m.end > c.start) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          chosen.push(m);
+        }
+      }
+    }
+
+    chosen.sort((a, b) => a.start - b.start);
+
+    let output = "";
+    let pos = 0;
+    for (let i = 0; i < chosen.length; i++) {
+      const m = chosen[i]!;
+      if (m.start > pos) {
+        output += text.slice(pos, m.start);
+      }
+      output += m.replacement;
+      pos = m.end;
+    }
+    if (pos < text.length) {
+      output += text.slice(pos);
+    }
+    return output;
+  }
+}
+
+function parsePositiveInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : fallback;
+}
+
+function decryptPayloadWithKey(
+  stored: string,
+  prefix: string,
+  keyBuffer: Buffer,
+): string {
+  const payload = stored.slice(prefix.length);
+  const parts = payload.split(":");
+  if (parts.length !== 3) {
+    throw new Error("Corrupted encrypted token payload");
+  }
+  const [ivB64, tagB64, dataB64] = parts;
+  if (!ivB64 || !tagB64 || !dataB64) {
+    throw new Error("Corrupted encrypted token payload");
+  }
+  const iv = Buffer.from(ivB64, "base64");
+  const tag = Buffer.from(tagB64, "base64");
+  const data = Buffer.from(dataB64, "base64");
+  const decipher = createDecipheriv("aes-256-gcm", keyBuffer, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+}
+
+function encryptPayloadWithKey(
+  plaintext: string,
+  prefix: string,
+  keyBuffer: Buffer,
+): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", keyBuffer, iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(plaintext, "utf8"),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return `${prefix}${iv.toString("base64")}:${tag.toString("base64")}:${ciphertext.toString("base64")}`;
+}
 
 /**
  * Host-side SQLite credential store enforcing Zero-Secret Context:
@@ -71,10 +291,21 @@ const ENCRYPTED_PREFIX = "enc:v1:";
  */
 export class TokenVault {
   private readonly db: Database;
-  private readonly keyBuffer: Buffer | null;
+  private readonly keyBuffer: Buffer;
+  private redactionCache: AhoCorasickRedactor | null = null;
   private closed = false;
 
   constructor(options: TokenVaultOptions = {}) {
+    if (
+      typeof options.encryptionKey !== "string" ||
+      options.encryptionKey.trim().length === 0
+    ) {
+      throw new Error(
+        "TokenVault requires a non-empty encryptionKey (plaintext fallback is disabled)",
+      );
+    }
+
+    const encryptionKey = options.encryptionKey;
     const dbPath =
       options.dbPath ?? join(homedir(), ".harness", "vault.db");
 
@@ -84,10 +315,6 @@ export class TokenVault {
         mkdirSync(parentDir, { recursive: true, mode: 0o700 });
       }
     }
-
-    this.keyBuffer = options.encryptionKey
-      ? createHash("sha256").update(options.encryptionKey).digest()
-      : null;
 
     this.db = new Database(dbPath, { create: true });
 
@@ -112,44 +339,225 @@ export class TokenVault {
         PRIMARY KEY (connector_id, user_id)
       )
     `);
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS vault_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `);
+
+    this.keyBuffer = this.initializeKeyAndMigrateLegacy(encryptionKey);
+  }
+
+  private getMeta(key: string): string | null {
+    const row = this.db
+      .prepare(`SELECT value FROM vault_meta WHERE key = ?1`)
+      .get(key) as { value: string } | null;
+    return row ? row.value : null;
+  }
+
+  private initializeKeyAndMigrateLegacy(encryptionKey: string): Buffer {
+    const existingSaltHex = this.getMeta("kdf_salt");
+    const existingAlg = this.getMeta("kdf_alg");
+
+    if (existingSaltHex !== null) {
+      if (existingAlg !== null && existingAlg !== "scrypt") {
+        throw new Error(`Unsupported TokenVault KDF algorithm: ${existingAlg}`);
+      }
+      const salt = Buffer.from(existingSaltHex, "hex");
+      if (salt.length < 16 || existingSaltHex.length !== salt.length * 2) {
+        throw new Error("Corrupted TokenVault kdf_salt metadata");
+      }
+
+      let n = SCRYPT_N;
+      let r = SCRYPT_R;
+      let p = SCRYPT_P;
+      let keylen = SCRYPT_KEYLEN;
+      const paramsRaw = this.getMeta("kdf_params");
+      if (paramsRaw !== null) {
+        try {
+          const parsed = JSON.parse(paramsRaw) as Record<string, unknown>;
+          n = parsePositiveInt(parsed.N, SCRYPT_N);
+          r = parsePositiveInt(parsed.r, SCRYPT_R);
+          p = parsePositiveInt(parsed.p, SCRYPT_P);
+          keylen = parsePositiveInt(parsed.keylen, SCRYPT_KEYLEN);
+        } catch {
+          throw new Error("Corrupted TokenVault kdf_params metadata");
+        }
+      }
+
+      return scryptSync(encryptionKey, salt, keylen, { N: n, r, p });
+    }
+
+    // No kdf_salt in vault_meta: either a brand-new vault or a pre-scrypt legacy vault
+    const salt = randomBytes(SALT_BYTES);
+    const derivedKey = scryptSync(encryptionKey, salt, SCRYPT_KEYLEN, {
+      N: SCRYPT_N,
+      r: SCRYPT_R,
+      p: SCRYPT_P,
+    });
+    const kdfParamsJson = JSON.stringify({
+      N: SCRYPT_N,
+      r: SCRYPT_R,
+      p: SCRYPT_P,
+      keylen: SCRYPT_KEYLEN,
+    });
+
+    const legacyRows = this.db
+      .prepare(
+        `SELECT connector_id, user_id, access_token, refresh_token FROM tokens`,
+      )
+      .all() as Array<{
+      connector_id: string;
+      user_id: string;
+      access_token: string;
+      refresh_token: string | null;
+    }>;
+
+    const migratedRows: Array<{
+      connectorId: string;
+      userId: string;
+      accessToken: string;
+      refreshToken: string | null;
+    }> = [];
+
+    if (legacyRows.length > 0) {
+      const legacySha256Key = createHash("sha256")
+        .update(encryptionKey)
+        .digest();
+
+      for (const row of legacyRows) {
+        let plainAccess: string;
+        if (row.access_token.startsWith(ENCRYPTED_PREFIX_V1)) {
+          plainAccess = decryptPayloadWithKey(
+            row.access_token,
+            ENCRYPTED_PREFIX_V1,
+            legacySha256Key,
+          );
+        } else if (row.access_token.startsWith(ENCRYPTED_PREFIX_V2)) {
+          plainAccess = decryptPayloadWithKey(
+            row.access_token,
+            ENCRYPTED_PREFIX_V2,
+            derivedKey,
+          );
+        } else {
+          // Legacy unencrypted row written prior to removing plaintext fallback
+          plainAccess = row.access_token;
+        }
+
+        let plainRefresh: string | null = null;
+        if (row.refresh_token !== null) {
+          if (row.refresh_token.startsWith(ENCRYPTED_PREFIX_V1)) {
+            plainRefresh = decryptPayloadWithKey(
+              row.refresh_token,
+              ENCRYPTED_PREFIX_V1,
+              legacySha256Key,
+            );
+          } else if (row.refresh_token.startsWith(ENCRYPTED_PREFIX_V2)) {
+            plainRefresh = decryptPayloadWithKey(
+              row.refresh_token,
+              ENCRYPTED_PREFIX_V2,
+              derivedKey,
+            );
+          } else {
+            plainRefresh = row.refresh_token;
+          }
+        }
+
+        migratedRows.push({
+          connectorId: row.connector_id,
+          userId: row.user_id,
+          accessToken: encryptPayloadWithKey(
+            plainAccess,
+            ENCRYPTED_PREFIX_V2,
+            derivedKey,
+          ),
+          refreshToken:
+            plainRefresh !== null
+              ? encryptPayloadWithKey(
+                  plainRefresh,
+                  ENCRYPTED_PREFIX_V2,
+                  derivedKey,
+                )
+              : null,
+        });
+      }
+    }
+
+    const commitSetup = this.db.transaction(() => {
+      if (migratedRows.length > 0) {
+        const updateStmt = this.db.prepare(`
+          UPDATE tokens
+          SET access_token = ?1, refresh_token = ?2
+          WHERE connector_id = ?3 AND user_id = ?4
+        `);
+        for (const m of migratedRows) {
+          updateStmt.run(m.accessToken, m.refreshToken, m.connectorId, m.userId);
+        }
+      }
+
+      const metaStmt = this.db.prepare(`
+        INSERT INTO vault_meta (key, value)
+        VALUES (?1, ?2)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `);
+      metaStmt.run("kdf_alg", "scrypt");
+      metaStmt.run("kdf_salt", salt.toString("hex"));
+      metaStmt.run("kdf_params", kdfParamsJson);
+    });
+    commitSetup();
+
+    return derivedKey;
   }
 
   private encrypt(plaintext: string): string {
-    if (!this.keyBuffer) {
-      return plaintext;
-    }
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.keyBuffer, iv);
-    const ciphertext = Buffer.concat([
-      cipher.update(plaintext, "utf8"),
-      cipher.final(),
-    ]);
-    const tag = cipher.getAuthTag();
-    return `${ENCRYPTED_PREFIX}${iv.toString("base64")}:${tag.toString("base64")}:${ciphertext.toString("base64")}`;
+    return encryptPayloadWithKey(plaintext, ENCRYPTED_PREFIX_V2, this.keyBuffer);
   }
 
   private decrypt(stored: string): string {
-    if (!stored.startsWith(ENCRYPTED_PREFIX)) {
-      return stored;
+    if (!stored.startsWith(ENCRYPTED_PREFIX_V2)) {
+      throw new Error("Corrupted or unencrypted token payload");
     }
-    if (!this.keyBuffer) {
-      throw new Error("TokenVault encryptionKey is required to decrypt stored token");
+    return decryptPayloadWithKey(stored, ENCRYPTED_PREFIX_V2, this.keyBuffer);
+  }
+
+  private invalidateRedactionCache(): void {
+    this.redactionCache = null;
+  }
+
+  private getRedactionCache(): AhoCorasickRedactor {
+    if (this.redactionCache !== null) {
+      return this.redactionCache;
     }
-    const payload = stored.slice(ENCRYPTED_PREFIX.length);
-    const parts = payload.split(":");
-    if (parts.length !== 3) {
-      throw new Error("Corrupted encrypted token payload");
+
+    const rows = this.db
+      .prepare(
+        `SELECT connector_id, access_token, refresh_token FROM tokens ORDER BY connector_id ASC, user_id ASC`,
+      )
+      .all() as Array<{
+      connector_id: string;
+      access_token: string;
+      refresh_token: string | null;
+    }>;
+
+    const entries: Array<{ secret: string; replacement: string }> = [];
+    for (const row of rows) {
+      const replacement = `[REDACTED:${row.connector_id}]`;
+      const access = this.decrypt(row.access_token);
+      if (access.length > 0) {
+        entries.push({ secret: access, replacement });
+      }
+      if (row.refresh_token !== null) {
+        const refresh = this.decrypt(row.refresh_token);
+        if (refresh.length > 0) {
+          entries.push({ secret: refresh, replacement });
+        }
+      }
     }
-    const [ivB64, tagB64, dataB64] = parts;
-    if (!ivB64 || !tagB64 || !dataB64) {
-      throw new Error("Corrupted encrypted token payload");
-    }
-    const iv = Buffer.from(ivB64, "base64");
-    const tag = Buffer.from(tagB64, "base64");
-    const data = Buffer.from(dataB64, "base64");
-    const decipher = createDecipheriv("aes-256-gcm", this.keyBuffer, iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+
+    this.redactionCache = new AhoCorasickRedactor(entries);
+    return this.redactionCache;
   }
 
   storeToken(input: StoreTokenInput): void {
@@ -179,6 +587,7 @@ export class TokenVault {
       input.expiresAt ?? null,
       now,
     );
+    this.invalidateRedactionCache();
   }
 
   getScopedToken(connectorId: string, userId: string): StoredToken | null {
@@ -265,50 +674,25 @@ export class TokenVault {
       DELETE FROM tokens WHERE connector_id = ?1 AND user_id = ?2
     `);
     const result = stmt.run(connectorId, userId);
-    return result.changes > 0;
+    if (result.changes > 0) {
+      this.invalidateRedactionCache();
+      return true;
+    }
+    return false;
   }
 
   /**
    * Redacts all stored secret tokens from `text`, replacing occurrences with
-   * `[REDACTED:<connectorId>]`.
+   * `[REDACTED:<connectorId>]` in `O(text)` using a cached Aho-Corasick trie.
    */
   redact(text: string): string {
     if (!text) {
       return text;
     }
-
-    const rows = this.db
-      .prepare(`SELECT connector_id, access_token, refresh_token FROM tokens`)
-      .all() as Array<{
-      connector_id: string;
-      access_token: string;
-      refresh_token: string | null;
-    }>;
-
-    const secrets: Array<{ secret: string; connectorId: string }> = [];
-    for (const row of rows) {
-      const access = this.decrypt(row.access_token);
-      if (access.length > 0) {
-        secrets.push({ secret: access, connectorId: row.connector_id });
-      }
-      if (row.refresh_token !== null) {
-        const refresh = this.decrypt(row.refresh_token);
-        if (refresh.length > 0) {
-          secrets.push({ secret: refresh, connectorId: row.connector_id });
-        }
-      }
+    if (this.closed) {
+      throw new Error("TokenVault is closed");
     }
-
-    // Replace longer secrets first to avoid partial masking
-    secrets.sort((a, b) => b.secret.length - a.secret.length);
-
-    let output = text;
-    for (const { secret, connectorId } of secrets) {
-      if (output.includes(secret)) {
-        output = output.split(secret).join(`[REDACTED:${connectorId}]`);
-      }
-    }
-    return output;
+    return this.getRedactionCache().redact(text);
   }
 
   /**
@@ -349,6 +733,8 @@ export class TokenVault {
   close(): void {
     if (!this.closed) {
       this.closed = true;
+      this.redactionCache = null;
+      this.keyBuffer.fill(0);
       this.db.close();
     }
   }
