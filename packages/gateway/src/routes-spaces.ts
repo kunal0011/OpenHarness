@@ -280,6 +280,21 @@ export function registerSpacesAndWebhooksRoutes(
   });
 
   app.post("/api/spaces", async (c) => {
+    const remoteEnabled =
+      process.env.HARNESS_ENABLE_REMOTE_EXECUTION === "1" ||
+      ctx.cloudMode ||
+      Boolean(ctx.spaceSandboxFactory);
+    if (!remoteEnabled) {
+      return c.json(
+        {
+          ok: false,
+          code: "REMOTE_EXECUTION_DISABLED",
+          error:
+            "Remote execution is disabled in this release. Use Local or Worktree environments.",
+        },
+        503,
+      );
+    }
     if (!ctx.spaceMgr) return spaceNotConfigured(c);
     const auth = ctx.getRequestAuth(c.req.raw);
 

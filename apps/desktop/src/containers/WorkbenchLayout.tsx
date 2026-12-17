@@ -1203,6 +1203,7 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
             registeredAgents={registeredAgents}
             skills={skills}
             spaces={spaces}
+            cloudSpacesAvailable={cloudSpacesAvailable}
             cronJobs={cronJobs}
             onSelectCategory={setSettingsCategory}
             onClose={() => setSettingsOpen(false)}

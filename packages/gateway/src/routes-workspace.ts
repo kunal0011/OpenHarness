@@ -2167,9 +2167,19 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
   });
 
   app.get("/api/health/diagnostics", async (c) => {
-    const spaceCaps = ctx.spaceSandboxFactory
-      ? { available: true, backend: "custom", reason: undefined }
-      : await checkSpaceSandboxCapabilities(ctx.spaceSandboxOptions ?? {});
+    const remoteEnabled =
+      process.env.HARNESS_ENABLE_REMOTE_EXECUTION === "1" ||
+      ctx.cloudMode ||
+      Boolean(ctx.spaceSandboxFactory);
+    const spaceCaps = !remoteEnabled
+      ? {
+          available: false,
+          backend: null,
+          reason: "Remote execution is disabled in this release",
+        }
+      : ctx.spaceSandboxFactory
+        ? { available: true, backend: "custom", reason: undefined }
+        : await checkSpaceSandboxCapabilities(ctx.spaceSandboxOptions ?? {});
     return c.json({
       ok: true,
       hostname: ctx.hostname,

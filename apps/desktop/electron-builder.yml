@@ -42,7 +42,7 @@ linux:
         - arm64
 win:
   icon: resources/icons/icon.ico
-  artifactName: Harness-windows-${arch}.${ext}
+  artifactName: AIHarness-windows-${arch}.${ext}
   target:
     - target: nsis
       arch:

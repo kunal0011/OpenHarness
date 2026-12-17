@@ -78,6 +78,7 @@ export interface SettingsViewProps {
   registeredAgents?: readonly RegisteredAgentSummary[];
   skills?: readonly SkillSummary[];
   spaces?: readonly SpaceSummary[];
+  cloudSpacesAvailable?: boolean;
   cronJobs?: readonly CronJobRecord[];
   onSelectCategory?: (category: SettingsCategoryId) => void;
   onClose?: () => void;
@@ -210,6 +211,7 @@ export function SettingsView({
   registeredAgents = [],
   skills = [],
   spaces = [],
+  cloudSpacesAvailable = false,
   cronJobs = [],
   onSelectCategory,
   onClose,
@@ -852,17 +854,28 @@ export function SettingsView({
           {currentCat === "environments" && (
             <div className="settings-page">
               <h1 className="type-display">Environments</h1>
-              <SpacesView
-                spaces={spaces}
-                activeRoomSpaceId={activeRoomSpaceId}
-                roomAwareness={roomAwareness}
-                roomApprovals={roomApprovals}
-                onRefresh={onRefreshSpaces ?? (() => {})}
-                onCreateSpace={onCreateSpace ?? (() => {})}
-                onDeleteSpace={onDeleteSpace ?? (() => {})}
-                onSelectSpaceSession={onSelectSpaceSession ?? (() => {})}
-                onResolveRoomApproval={onResolveRoomApproval}
-              />
+              {!cloudSpacesAvailable && spaces.length === 0 ? (
+                <div className="setting-group-block">
+                  <div className="setting-label">Local-First Mode</div>
+                  <div className="setting-desc">
+                    Remote cloud execution is disabled in this release. AIHarness runs
+                    locally on your machine with full support for Local workspaces and
+                    isolated Git Worktrees.
+                  </div>
+                </div>
+              ) : (
+                <SpacesView
+                  spaces={spaces}
+                  activeRoomSpaceId={activeRoomSpaceId}
+                  roomAwareness={roomAwareness}
+                  roomApprovals={roomApprovals}
+                  onRefresh={onRefreshSpaces ?? (() => {})}
+                  onCreateSpace={onCreateSpace ?? (() => {})}
+                  onDeleteSpace={onDeleteSpace ?? (() => {})}
+                  onSelectSpaceSession={onSelectSpaceSession ?? (() => {})}
+                  onResolveRoomApproval={onResolveRoomApproval}
+                />
+              )}
             </div>
           )}
 
