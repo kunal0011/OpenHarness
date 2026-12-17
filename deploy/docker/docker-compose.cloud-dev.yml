@@ -1,0 +1,52 @@
+# Local Cloud-Mode E2E Development Stack (Gateway Control Plane + envd Sandbox)
+# Usage:
+#   HARNESS_ENVD_TOKEN=dev-envd-secret HARNESS_DAEMON_TOKEN=dev-gateway-token \
+#     docker compose -f deploy/docker/docker-compose.cloud-dev.yml up --build
+
+services:
+  envd-sandbox:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/space-sandbox.Dockerfile
+    environment:
+      HARNESS_ENVD_HOST: "0.0.0.0"
+      HARNESS_ENVD_PORT: "49983"
+      HARNESS_WORKSPACE_DIR: "/workspace"
+      HARNESS_ENVD_TOKEN: "${HARNESS_ENVD_TOKEN:-dev-envd-secret}"
+    ports:
+      - "127.0.0.1:49983:49983"
+    read_only: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:49983/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  gateway-cloud:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gateway.Dockerfile
+    depends_on:
+      envd-sandbox:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      HARNESS_CLOUD_MODE: "1"
+      HARNESS_ENABLE_REMOTE_EXECUTION: "1"
+      HARNESS_DAEMON_TOKEN: "${HARNESS_DAEMON_TOKEN:-dev-gateway-token}"
+      HARNESS_ENVD_URL: "http://envd-sandbox:49983"
+      HARNESS_ENVD_TOKEN: "${HARNESS_ENVD_TOKEN:-dev-envd-secret}"
+      GOOGLE_GENERATIVE_AI_API_KEY: "${GOOGLE_GENERATIVE_AI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:8080/health'); if (!r.ok) process.exit(1);"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
