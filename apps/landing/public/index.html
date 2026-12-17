@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AIHarness — Local-First Autonomous Coding Workbench &amp; CLI | Novalo</title>
+    <title>AIHarness — Autonomous Coding Workbench &amp; CLI | Novalo</title>
     <meta
       name="description"
-      content="Download AIHarness for macOS and Windows. A local-first autonomous AI coding workbench and CLI with multi-provider models, diff review, subagent orchestration, MCP, and Skills."
+      content="Download AIHarness for macOS and Windows. An autonomous AI coding workbench and CLI with multi-provider models, diff review, subagent orchestration, MCP, and Skills."
     />
     <meta name="theme-color" content="#F8F7F4" />
     <link rel="canonical" href="https://ai.novalo.in/" />
@@ -18,10 +18,10 @@
       rel="stylesheet"
     />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="AIHarness — Local-First Autonomous Coding Workbench" />
+    <meta property="og:title" content="AIHarness — Autonomous Coding Workbench & CLI" />
     <meta
       property="og:description"
-      content="Desktop workbench and standalone CLI for macOS & Windows. Bring your own API keys or local Ollama models. Your code stays on your machine."
+      content="Desktop workbench and standalone CLI for macOS & Windows. Bring your own API keys or Ollama models. Runs locally today with remote cloud execution coming soon."
     />
     <meta property="og:url" content="https://ai.novalo.in/" />
     <meta property="og:image" content="https://ai.novalo.in/harness-logo.png" />
@@ -583,13 +583,13 @@
         <div class="container">
           <div class="pill">
             <span class="pill-dot"></span>
-            <span id="version-pill">v0.2.0 · Local-First Beta · macOS &amp; Windows</span>
+            <span id="version-pill">v0.2.0 · Beta Release · macOS &amp; Windows</span>
           </div>
-          <h1>The local-first autonomous <em>coding workbench</em>.</h1>
+          <h1>The autonomous <em>coding workbench</em> built with quiet precision.</h1>
           <p class="hero-lead">
-            AIHarness combines a fast native desktop IDE companion and standalone CLI with
-            multi-provider models (Gemini, Claude, GPT-5, local Ollama), structured tool traces,
-            subagent orchestration, MCP, and Skills — running directly on your machine.
+            AIHarness pairs a native desktop IDE companion and standalone CLI with multi-provider
+            models (Gemini, Claude, GPT-5, Ollama), structured execution traces, subagent
+            orchestration, MCP, and Skills.
           </p>
           <div class="hero-actions" id="hero-actions">
             <a
@@ -609,7 +609,7 @@
             <a class="btn btn-secondary" href="#cli">CLI Binaries</a>
           </div>
           <p class="hero-meta">
-            100% local execution (Local &amp; Git Worktrees) · Bring your own API keys or Ollama ·
+            Runs natively on your machine (Local &amp; Git Worktrees) · Remote cloud execution coming soon ·
             <a href="https://downloads.novalo.in/aiharness/v0.2.0/SHA256SUMS.txt">SHA-256 Checksums</a>
           </p>
 
@@ -708,11 +708,11 @@
               </p>
             </div>
             <div class="card">
-              <span class="tag">PRIVACY</span>
-              <h3>Local-First &amp; Fail-Closed</h3>
+              <span class="tag">EXECUTION &amp; ROADMAP</span>
+              <h3>Local Today, Remote Coming Soon</h3>
               <p>
-                Remote cloud execution is disabled by default. Your repository, checkpoints, and
-                OS-keychain API secrets stay strictly on your local machine.
+                Executes natively in your local workspace and isolated Git worktrees with OS-keychain
+                secret storage. Sandboxed remote cloud execution will be released in a future update.
               </p>
             </div>
             <div class="card">
@@ -890,7 +890,7 @@ Get-FileHash .\AIHarness-Setup-windows-x64.exe -Algorithm SHA256</div>
 
     <footer>
       <div class="container footer-row">
-        <div>© 2026 Novalo · AIHarness Local-First Coding Workbench</div>
+        <div>© 2026 Novalo · AIHarness Autonomous Coding Workbench</div>
         <div class="footer-links">
           <a href="https://www.novalo.in">Novalo Home</a>
           <a href="https://chat.novalo.in">Novalo Chat</a>
@@ -921,7 +921,7 @@ Get-FileHash .\AIHarness-Setup-windows-x64.exe -Algorithm SHA256</div>
           const manifest = await res.json();
           const version = manifest.version || "0.2.0";
           if (pill) {
-            pill.textContent = `v${version} · Local-First Beta · macOS & Windows`;
+            pill.textContent = `v${version} · Beta Release · macOS & Windows`;
           }
           const mac = manifest.desktop?.macosArm64;
           const win = manifest.desktop?.windowsX64;
