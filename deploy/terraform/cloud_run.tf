@@ -75,6 +75,21 @@ resource "google_cloud_run_v2_service" "gateway" {
       }
 
       env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+
+      env {
+        name  = "GCP_ZONE"
+        value = var.zone
+      }
+
+      env {
+        name  = "HARNESS_CLOUD_RUN_JOB_NAME"
+        value = "harness-headless-batch"
+      }
+
+      env {
         name  = "HARNESS_GCS_BUCKET"
         value = google_storage_bucket.state.name
       }
