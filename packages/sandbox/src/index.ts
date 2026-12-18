@@ -87,7 +87,9 @@ export {
 } from "./backends/microvm";
 export {
   GceSpotGvisorProvider,
+  buildTenantWorkspaceGcsPrefix,
   createEnvdWssExecClient,
+  mintEphemeralEnvdToken,
   type EnvdExecClient,
   type GceSpotClient,
   type GceSpotGvisorProviderOptions,

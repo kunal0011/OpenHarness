@@ -132,7 +132,8 @@ resource "google_compute_instance_template" "spot_sandbox" {
       mountpoint -q /run/harness/token || mount -t tmpfs -o mode=0700,nosuid,nodev,noexec tmpfs /run/harness/token
       chmod 0700 /run/harness/secrets /run/harness/token
 
-      gcloud storage cp "gs://$${STATE_BUCKET}/spaces/$${INSTANCE_NAME}/workspace.tar.gz" /tmp/workspace.tar.gz 2>/dev/null \
+      SPACE_PREFIX="$(curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/space-prefix 2>/dev/null || echo "spaces/$${INSTANCE_NAME}")"
+      gcloud storage cp "gs://$${STATE_BUCKET}/$${SPACE_PREFIX}/workspace.tar.gz" /tmp/workspace.tar.gz 2>/dev/null \
         && tar -xzf /tmp/workspace.tar.gz -C /var/lib/harness-workspace || true
 
       # 30-second ACPI SIGTERM Spot preemption handler
@@ -141,9 +142,10 @@ resource "google_compute_instance_template" "spot_sandbox" {
       set -euo pipefail
       STATE_BUCKET="$(curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/state-bucket)"
       INSTANCE_NAME="$(curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/name)"
+      SPACE_PREFIX="$(curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/space-prefix 2>/dev/null || echo "spaces/$${INSTANCE_NAME}")"
       docker stop -t 10 harness-space || true
       tar -czf /tmp/workspace-sync.tar.gz -C /var/lib/harness-workspace . || true
-      gcloud storage cp /tmp/workspace-sync.tar.gz "gs://$${STATE_BUCKET}/spaces/$${INSTANCE_NAME}/workspace.tar.gz" || true
+      gcloud storage cp /tmp/workspace-sync.tar.gz "gs://$${STATE_BUCKET}/$${SPACE_PREFIX}/workspace.tar.gz" || true
       SHUTDOWN_EOF
       chmod 0755 /usr/local/bin/harness-spot-sync.sh
 

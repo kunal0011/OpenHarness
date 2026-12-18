@@ -1,3 +1,5 @@
+import type { FirestoreClientLike } from "@harness/storage";
+
 /** Subscription plan tiers for Managed Novalo Cloud. */
 export type BillingPlanId = "free" | "pro" | "team";
 
@@ -117,6 +119,114 @@ export class InMemoryQuotaStore implements QuotaStoreLike {
 
   async saveUsage(record: MonthlyUsageRecord): Promise<void> {
     this.usage.set(`${record.userId}:${record.periodKey}`, { ...record });
+  }
+}
+
+/**
+ * Durable Firestore-backed {@link QuotaStoreLike} for multi-instance Cloud Run
+ * deployments (survives cold starts and horizontal autoscaling).
+ */
+export class FirestoreQuotaStore implements QuotaStoreLike {
+  private readonly firestore: FirestoreClientLike;
+  private readonly entitlementsCollection: string;
+  private readonly usageCollection: string;
+
+  constructor(
+    firestore: FirestoreClientLike,
+    options: { collectionPrefix?: string } = {},
+  ) {
+    this.firestore = firestore;
+    const prefix = options.collectionPrefix?.trim()
+      ? `${options.collectionPrefix.trim()}_`
+      : "";
+    this.entitlementsCollection = `${prefix}billing_entitlements`;
+    this.usageCollection = `${prefix}billing_usage`;
+  }
+
+  private sanitizeDocId(raw: string): string {
+    return raw.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 128);
+  }
+
+  async getEntitlement(userId: string): Promise<UserEntitlement | null> {
+    const doc = await this.firestore.getDoc<Record<string, unknown>>(
+      this.entitlementsCollection,
+      this.sanitizeDocId(userId),
+    );
+    if (!doc) return null;
+    const planId =
+      doc.planId === "pro" || doc.planId === "team" ? doc.planId : "free";
+    const status =
+      doc.status === "past_due" || doc.status === "canceled"
+        ? doc.status
+        : "active";
+    return {
+      userId: typeof doc.userId === "string" ? doc.userId : userId,
+      planId,
+      status,
+      stripeCustomerId:
+        typeof doc.stripeCustomerId === "string"
+          ? doc.stripeCustomerId
+          : undefined,
+      stripeSubscriptionId:
+        typeof doc.stripeSubscriptionId === "string"
+          ? doc.stripeSubscriptionId
+          : undefined,
+      updatedAt: typeof doc.updatedAt === "number" ? doc.updatedAt : Date.now(),
+    };
+  }
+
+  async saveEntitlement(record: UserEntitlement): Promise<void> {
+    await this.firestore.setDoc(
+      this.entitlementsCollection,
+      this.sanitizeDocId(record.userId),
+      {
+        userId: record.userId,
+        planId: record.planId,
+        status: record.status,
+        ...(record.stripeCustomerId
+          ? { stripeCustomerId: record.stripeCustomerId }
+          : {}),
+        ...(record.stripeSubscriptionId
+          ? { stripeSubscriptionId: record.stripeSubscriptionId }
+          : {}),
+        updatedAt: record.updatedAt,
+      },
+    );
+  }
+
+  async getUsage(
+    userId: string,
+    periodKey: string,
+  ): Promise<MonthlyUsageRecord | null> {
+    const docId = `${this.sanitizeDocId(userId)}__${this.sanitizeDocId(periodKey)}`;
+    const doc = await this.firestore.getDoc<Record<string, unknown>>(
+      this.usageCollection,
+      docId,
+    );
+    if (!doc) return null;
+    return {
+      userId: typeof doc.userId === "string" ? doc.userId : userId,
+      periodKey: typeof doc.periodKey === "string" ? doc.periodKey : periodKey,
+      spotVmMinutes:
+        typeof doc.spotVmMinutes === "number" ? doc.spotVmMinutes : 0,
+      cloudRunJobs: typeof doc.cloudRunJobs === "number" ? doc.cloudRunJobs : 0,
+      storageBytes: typeof doc.storageBytes === "number" ? doc.storageBytes : 0,
+      apiRequests: typeof doc.apiRequests === "number" ? doc.apiRequests : 0,
+      updatedAt: typeof doc.updatedAt === "number" ? doc.updatedAt : Date.now(),
+    };
+  }
+
+  async saveUsage(record: MonthlyUsageRecord): Promise<void> {
+    const docId = `${this.sanitizeDocId(record.userId)}__${this.sanitizeDocId(record.periodKey)}`;
+    await this.firestore.setDoc(this.usageCollection, docId, {
+      userId: record.userId,
+      periodKey: record.periodKey,
+      spotVmMinutes: record.spotVmMinutes,
+      cloudRunJobs: record.cloudRunJobs,
+      storageBytes: record.storageBytes,
+      apiRequests: record.apiRequests,
+      updatedAt: record.updatedAt,
+    });
   }
 }
 

@@ -8,9 +8,11 @@ import {
   GcpComputeSpotClient,
   SpaceSandboxSession,
   SpaceSandboxUnavailableError,
+  buildTenantWorkspaceGcsPrefix,
   checkSpaceSandboxCapabilities,
   createEnvdWssExecClient,
   createGcpAccessTokenProvider,
+  mintEphemeralEnvdToken,
   type GceSpotStartConfig,
 } from "../index";
 
@@ -466,5 +468,18 @@ describe("Terraform HCL & Spot Sandbox Security Invariants (V4-E09-S03)", () => 
     const budgetTf = readRepoFile("deploy/terraform/budget_guard.tf");
     expect(budgetTf).toContain('runtime     = "nodejs22"');
     expect(budgetTf).toContain('entry_point = "budgetGuardHandler"');
+  });
+
+  test("mintEphemeralEnvdToken and buildTenantWorkspaceGcsPrefix enforce tenant isolation", () => {
+    const t1 = mintEphemeralEnvdToken();
+    const t2 = mintEphemeralEnvdToken();
+    expect(t1.length).toBeGreaterThanOrEqual(40);
+    expect(t1).not.toBe(t2);
+
+    expect(buildTenantWorkspaceGcsPrefix("user-123", "space-abc")).toBe(
+      "spaces/user-123/space-abc",
+    );
+    expect(() => buildTenantWorkspaceGcsPrefix("../other", "space-1")).toThrow();
+    expect(() => buildTenantWorkspaceGcsPrefix("user-1", "a/b")).toThrow();
   });
 });

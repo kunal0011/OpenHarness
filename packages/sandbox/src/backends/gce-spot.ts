@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { MicroVmProvider } from "./microvm";
 import {
   sanitizeSandboxEnv,
@@ -7,6 +7,31 @@ import {
 } from "./types";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const SAFE_TENANT_SEGMENT = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+
+/** Mints a high-entropy (256-bit) per-VM ephemeral bearer token for `harness-envd`. */
+export function mintEphemeralEnvdToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+/**
+ * Builds a strictly validated tenant-isolated GCS workspace prefix:
+ * `spaces/<userId>/<spaceId>`. Rejects path traversal (`..`), slashes, or empty segments.
+ */
+export function buildTenantWorkspaceGcsPrefix(
+  userId: string,
+  spaceId: string,
+): string {
+  const uid = userId.trim();
+  const sid = spaceId.trim();
+  if (!SAFE_TENANT_SEGMENT.test(uid) || uid.includes("..")) {
+    throw new Error(`Invalid tenant userId for GCS workspace prefix: ${userId}`);
+  }
+  if (!SAFE_TENANT_SEGMENT.test(sid) || sid.includes("..")) {
+    throw new Error(`Invalid spaceId for GCS workspace prefix: ${spaceId}`);
+  }
+  return `spaces/${uid}/${sid}`;
+}
 
 export type GceSpotMachineType = "e2-medium" | "e2-standard-2";
 export type GceSpotVmState = "stopped" | "starting" | "running" | "draining";

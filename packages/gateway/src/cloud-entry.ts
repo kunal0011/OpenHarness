@@ -62,7 +62,7 @@ import {
   type VerifiedJwtClaims,
 } from "./auth-middleware";
 import { createFirebaseJwtVerifier } from "./firebase-auth";
-import { QuotaManager } from "./quota-manager";
+import { FirestoreQuotaStore, QuotaManager } from "./quota-manager";
 import { StripeBillingService } from "./stripe-billing";
 import { CronScheduler } from "./cron";
 import { PairingManager } from "./pairing";
@@ -629,6 +629,7 @@ export async function createCloudGatewayFromEnv(
   try {
     let storageAdapter: StorageAdapter;
     let gcsBucketClient: GcsBucketLike | undefined;
+    let firestoreClient: FirestoreClientLike | undefined;
     if (overrides.storageAdapter) {
       storageAdapter = overrides.storageAdapter;
     } else if (storageMode === "sqlite" && store) {
@@ -641,6 +642,7 @@ export async function createCloudGatewayFromEnv(
           databaseId: env.HARNESS_FIRESTORE_DATABASE_ID?.trim() || "(default)",
           fetchFn: overrides.fetchFn,
         });
+      firestoreClient = firestore;
       const gcs =
         overrides.gcs ??
         new RestGcsBucket({
@@ -944,7 +946,15 @@ export async function createCloudGatewayFromEnv(
       rawDefaultPlan === "pro" || rawDefaultPlan === "team"
         ? rawDefaultPlan
         : "free";
-    const quotaManager = new QuotaManager({ defaultPlan });
+    const quotaStore = firestoreClient
+      ? new FirestoreQuotaStore(firestoreClient, {
+          collectionPrefix: env.HARNESS_FIRESTORE_PREFIX?.trim() || undefined,
+        })
+      : undefined;
+    const quotaManager = new QuotaManager({
+      ...(quotaStore ? { store: quotaStore } : {}),
+      defaultPlan,
+    });
     const stripeWebhookSecret = env.HARNESS_STRIPE_WEBHOOK_SECRET?.trim();
     const stripeBilling = stripeWebhookSecret
       ? new StripeBillingService(quotaManager, {

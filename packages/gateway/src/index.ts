@@ -66,6 +66,7 @@ export {
   QuotaManager,
   QuotaExceededError,
   InMemoryQuotaStore,
+  FirestoreQuotaStore,
   PLAN_LIMITS,
   type BillingPlanId,
   type PlanLimits,
