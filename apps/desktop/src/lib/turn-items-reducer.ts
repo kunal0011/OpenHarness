@@ -326,6 +326,31 @@ export function appendOptimisticUserPrompt(
 }
 
 /**
+ * Clears any stuck optimistic/running turn state for a session when turn submission fails
+ * or when the user stops a turn that is no longer active on the gateway.
+ */
+export function abortActiveTurnInTimeline(
+  store: TimelineStoreState,
+  sessionId: SessionId,
+  finalStatus: "failed" | "interrupted",
+): TimelineStoreState {
+  const session = store.get(sessionId);
+  if (!session) return store;
+  const now = Date.now();
+  const nextTurns: TurnView[] = session.turns.map((t) =>
+    t.status === "running"
+      ? { ...t, status: finalStatus, endedAt: t.endedAt ?? now }
+      : t,
+  );
+  return withUpdatedSession(store, sessionId, {
+    ...session,
+    turns: nextTurns,
+    activeTurnId: undefined,
+    status: finalStatus === "failed" ? "failed" : "idle",
+  });
+}
+
+/**
  * Replace a session's timeline with canonical hydrated `TurnView[]` from `GET /api/sessions/:id/turns`.
  */
 export function hydrateSessionTurns(

@@ -1260,13 +1260,17 @@ export class ModelRegistry {
    */
   resolveModelId(input: ModelResolutionInput = {}): string {
     const roleOverride = input.role ? this.roleOverrides[input.role] : undefined;
+    const clean = (v?: string): string | undefined => {
+      const t = v?.trim();
+      return t && t.toLowerCase() !== "default" ? t : undefined;
+    };
     const candidate =
-      input.sessionOverride ??
-      input.cliFlag ??
-      input.envModel ??
-      roleOverride ??
-      input.settingsModel ??
-      input.defaultModel ??
+      clean(input.sessionOverride) ??
+      clean(input.cliFlag) ??
+      clean(input.envModel) ??
+      clean(roleOverride) ??
+      clean(input.settingsModel) ??
+      clean(input.defaultModel) ??
       this.defaultModel;
 
     const canonical = this.canonicalizeForAllowlist(candidate, input.mode);
@@ -1292,7 +1296,12 @@ export class ModelRegistry {
    * capability descriptor, and clamped `EffortLevel`.
    */
   resolve(modelId: string, options: ResolveModelOptions = {}): ResolvedModel {
-    const canonical = this.canonicalizeForAllowlist(modelId, options.mode);
+    const trimmed = modelId?.trim() ?? "";
+    const effectiveModelId =
+      !trimmed || trimmed.toLowerCase() === "default"
+        ? this.resolveModelId({ mode: options.mode })
+        : trimmed;
+    const canonical = this.canonicalizeForAllowlist(effectiveModelId, options.mode);
     this.assertAllowed(canonical);
 
     const capabilities = this.resolveCapabilities(canonical);

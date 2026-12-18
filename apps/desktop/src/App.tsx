@@ -1,6 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { getElectronDesktopBridge, pickWorkspaceDirectory } from "./lib/desktop-bridge";
 import {
+  abortActiveTurnInTimeline,
   appendOptimisticUserPrompt,
   clearSessionDoneRecent,
   createEmptySessionTimeline,
@@ -646,6 +647,13 @@ export function App({
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        setTimelineStore((prev) =>
+          abortActiveTurnInTimeline(
+            prev,
+            sid,
+            /cancel|abort/i.test(msg) ? "interrupted" : "failed",
+          ),
+        );
         if (!/cancel|abort/i.test(msg)) {
           pushToast("Failed to send message", {
             message: msg,
@@ -761,10 +769,18 @@ export function App({
   );
 
   const handleCancelTurn = useCallback(async () => {
+    const sid = activeSessionRef.current;
     try {
-      await clientRef.current?.cancelTurn(activeSessionRef.current, "User stopped");
+      const res = await clientRef.current?.cancelTurn(sid, "User stopped");
+      if (!res || res.cancelled === false) {
+        setTimelineStore((prev) =>
+          abortActiveTurnInTimeline(prev, sid, "interrupted"),
+        );
+      }
     } catch {
-      // Ignore cancel race
+      setTimelineStore((prev) =>
+        abortActiveTurnInTimeline(prev, sid, "interrupted"),
+      );
     }
   }, [clientRef]);
 
