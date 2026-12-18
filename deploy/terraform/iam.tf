@@ -106,7 +106,7 @@ resource "google_storage_bucket_iam_member" "spot_sandbox_state_bucket" {
   condition {
     title       = "spot-sandbox-spaces-prefix-only"
     description = "Restrict Spot sandbox GCS object access strictly to the spaces/ workspace-pack prefix."
-    expression  = "resource.name.startsWith('projects/_/buckets/${google_storage_bucket.state.name}/objects/spaces/')"
+    expression  = "resource.type == 'storage.googleapis.com/Bucket' || resource.name.startsWith('projects/_/buckets/${google_storage_bucket.state.name}/objects/spaces/')"
   }
 }
 

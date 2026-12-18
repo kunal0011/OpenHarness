@@ -213,6 +213,8 @@ resource "google_compute_instance_template" "spot_sandbox" {
       fi
 
       CONTAINER_UID="$(docker run --rm --entrypoint id "$SANDBOX_IMAGE" -u 2>/dev/null || echo 100)"
+      chown -R "$${CONTAINER_UID}:0" /var/lib/harness-workspace
+      chmod 0755 /var/lib/harness-workspace
       chown "$${CONTAINER_UID}:0" /run/harness/activity
       chmod 0700 /run/harness/activity
       touch /run/harness/activity/last-activity
