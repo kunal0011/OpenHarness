@@ -280,17 +280,13 @@ export function registerSpacesAndWebhooksRoutes(
   });
 
   app.post("/api/spaces", async (c) => {
-    const remoteEnabled =
-      process.env.HARNESS_ENABLE_REMOTE_EXECUTION === "1" ||
-      ctx.cloudMode ||
-      Boolean(ctx.spaceSandboxFactory);
-    if (!remoteEnabled) {
+    if (process.env.HARNESS_DISABLE_REMOTE_EXECUTION === "1") {
       return c.json(
         {
           ok: false,
           code: "REMOTE_EXECUTION_DISABLED",
           error:
-            "Remote execution is disabled in this release. Use Local or Worktree environments.",
+            "Remote execution is disabled via HARNESS_DISABLE_REMOTE_EXECUTION=1.",
         },
         503,
       );

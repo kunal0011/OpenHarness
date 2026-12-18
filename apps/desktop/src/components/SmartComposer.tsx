@@ -1026,15 +1026,15 @@ export function SmartComposer({
                     label: "Worktree",
                     description: "Isolated git branch & worktree",
                   },
-                  ...(cloudSpacesAvailable
-                    ? [
-                        {
-                          id: "cloud",
-                          label: "Cloud",
-                          description: "Remote gVisor Space",
-                        },
-                      ]
-                    : []),
+                  {
+                    id: "cloud",
+                    label: cloudSpacesAvailable
+                      ? "Cloud"
+                      : "Cloud (configure gateway)",
+                    description: cloudSpacesAvailable
+                      ? "Remote gVisor Space"
+                      : "Connect a self-hosted Cloud Run or envd gateway",
+                  },
                 ]}
                 onSelect={(id) => {
                   if (id === "cloud" && !cloudSpacesAvailable) return;

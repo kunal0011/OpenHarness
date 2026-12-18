@@ -574,7 +574,7 @@
           <a href="https://chat.novalo.in">Novalo Chat</a>
           <a href="https://www.novalo.in">Novalo</a>
         </nav>
-        <a class="btn btn-primary btn-sm" href="#downloads">Download v0.2.0</a>
+        <a class="btn btn-primary btn-sm" href="#downloads">Download v0.3.0</a>
       </div>
     </header>
 
@@ -583,7 +583,7 @@
         <div class="container">
           <div class="pill">
             <span class="pill-dot"></span>
-            <span id="version-pill">v0.2.0 · Beta Release · macOS &amp; Windows</span>
+            <span id="version-pill">v0.3.0 · Beta Release · macOS &amp; Windows</span>
           </div>
           <h1>The autonomous <em>coding workbench</em> built with quiet precision.</h1>
           <p class="hero-lead">
@@ -595,22 +595,22 @@
             <a
               id="primary-dl-btn"
               class="btn btn-primary"
-              href="https://downloads.novalo.in/aiharness/v0.2.0/AIHarness-darwin-arm64.dmg"
+              href="https://downloads.novalo.in/aiharness/v0.3.0/AIHarness-darwin-arm64.dmg"
             >
               Download for macOS (Apple Silicon)
             </a>
             <a
               id="secondary-dl-btn"
               class="btn btn-secondary"
-              href="https://downloads.novalo.in/aiharness/v0.2.0/AIHarness-Setup-windows-x64.exe"
+              href="https://downloads.novalo.in/aiharness/v0.3.0/AIHarness-Setup-windows-x64.exe"
             >
               Download for Windows (x64)
             </a>
             <a class="btn btn-secondary" href="#cli">CLI Binaries</a>
           </div>
           <p class="hero-meta">
-            Runs natively on your machine (Local &amp; Git Worktrees) · Remote cloud execution coming soon ·
-            <a href="https://downloads.novalo.in/aiharness/v0.2.0/SHA256SUMS.txt">SHA-256 Checksums</a>
+            Runs locally (Workspaces &amp; Git Worktrees) or via self-hosted Cloud Run + gVisor Spaces ·
+            <a href="https://downloads.novalo.in/aiharness/v0.3.0/SHA256SUMS.txt">SHA-256 Checksums</a>
           </p>
 
           <div class="showcase" aria-label="AIHarness Workbench Preview">
@@ -708,11 +708,12 @@
               </p>
             </div>
             <div class="card">
-              <span class="tag">EXECUTION &amp; ROADMAP</span>
-              <h3>Local Today, Remote Coming Soon</h3>
+              <span class="tag">EXECUTION &amp; CLOUD RUN</span>
+              <h3>Local &amp; Self-Hosted Cloud Spaces</h3>
               <p>
-                Executes natively in your local workspace and isolated Git worktrees with OS-keychain
-                secret storage. Sandboxed remote cloud execution will be released in a future update.
+                Executes natively in local workspaces and Git worktrees, or connects to your
+                self-hosted Cloud Run + GCE Spot gVisor sandbox gateway. Managed Novalo Cloud
+                accounts coming in Phase B.
               </p>
             </div>
             <div class="card">
@@ -746,13 +747,13 @@
                   Native Electron desktop app with bundled <code>harness-daemon</code> sidecar,
                   integrated terminal, diff reviewer, and OS Keychain support.
                 </p>
-                <div class="dl-meta" id="mac-meta">AIHarness-darwin-arm64.dmg · v0.2.0</div>
+                <div class="dl-meta" id="mac-meta">AIHarness-darwin-arm64.dmg · v0.3.0</div>
               </div>
               <div class="dl-actions">
                 <a
                   id="mac-dmg-link"
                   class="btn btn-primary"
-                  href="https://downloads.novalo.in/aiharness/v0.2.0/AIHarness-darwin-arm64.dmg"
+                  href="https://downloads.novalo.in/aiharness/v0.3.0/AIHarness-darwin-arm64.dmg"
                   download
                 >
                   Download .dmg (Apple Silicon)
@@ -768,13 +769,13 @@
                   Native Windows desktop package with bundled <code>harness-daemon.exe</code>
                   sidecar, integrated terminal, diff reviewer, and local workspace sandboxing.
                 </p>
-                <div class="dl-meta" id="win-meta">AIHarness-Setup-windows-x64.exe · v0.2.0</div>
+                <div class="dl-meta" id="win-meta">AIHarness-Setup-windows-x64.exe · v0.3.0</div>
               </div>
               <div class="dl-actions">
                 <a
                   id="win-app-link"
                   class="btn btn-primary"
-                  href="https://downloads.novalo.in/aiharness/v0.2.0/AIHarness-Setup-windows-x64.exe"
+                  href="https://downloads.novalo.in/aiharness/v0.3.0/AIHarness-Setup-windows-x64.exe"
                   download
                 >
                   Download .exe Installer (x64)
@@ -807,21 +808,21 @@
               <div>
                 <span class="tag">macOS CLI</span>
                 <h3>macOS Apple Silicon &amp; Intel</h3>
-                <div class="code-box">curl -fsSL https://downloads.novalo.in/aiharness/v0.2.0/aiharness-cli-darwin-arm64 -o aiharness
+                <div class="code-box">curl -fsSL https://downloads.novalo.in/aiharness/v0.3.0/aiharness-cli-darwin-arm64 -o aiharness
 chmod +x aiharness
 ./aiharness --help</div>
               </div>
               <div class="dl-actions">
                 <a
                   class="btn btn-secondary btn-sm"
-                  href="https://downloads.novalo.in/aiharness/v0.2.0/aiharness-cli-darwin-arm64"
+                  href="https://downloads.novalo.in/aiharness/v0.3.0/aiharness-cli-darwin-arm64"
                   download
                 >
                   darwin-arm64 (62 MB)
                 </a>
                 <a
                   class="btn btn-secondary btn-sm"
-                  href="https://downloads.novalo.in/aiharness/v0.2.0/aiharness-cli-darwin-x64"
+                  href="https://downloads.novalo.in/aiharness/v0.3.0/aiharness-cli-darwin-x64"
                   download
                 >
                   darwin-x64 Intel (69 MB)
@@ -833,20 +834,20 @@ chmod +x aiharness
               <div>
                 <span class="tag">Windows CLI</span>
                 <h3>Windows x64 &amp; ARM64</h3>
-                <div class="code-box">irm https://downloads.novalo.in/aiharness/v0.2.0/aiharness-cli-windows-x64.exe -OutFile aiharness.exe
+                <div class="code-box">irm https://downloads.novalo.in/aiharness/v0.3.0/aiharness-cli-windows-x64.exe -OutFile aiharness.exe
 .\aiharness.exe --help</div>
               </div>
               <div class="dl-actions">
                 <a
                   class="btn btn-secondary btn-sm"
-                  href="https://downloads.novalo.in/aiharness/v0.2.0/aiharness-cli-windows-x64.exe"
+                  href="https://downloads.novalo.in/aiharness/v0.3.0/aiharness-cli-windows-x64.exe"
                   download
                 >
                   windows-x64.exe (97 MB)
                 </a>
                 <a
                   class="btn btn-secondary btn-sm"
-                  href="https://downloads.novalo.in/aiharness/v0.2.0/aiharness-cli-windows-arm64.exe"
+                  href="https://downloads.novalo.in/aiharness/v0.3.0/aiharness-cli-windows-arm64.exe"
                   download
                 >
                   windows-arm64.exe (93 MB)
@@ -864,7 +865,7 @@ chmod +x aiharness
             <p>
               Compare your downloaded binary against the published
               <a
-                href="https://downloads.novalo.in/aiharness/v0.2.0/SHA256SUMS.txt"
+                href="https://downloads.novalo.in/aiharness/v0.3.0/SHA256SUMS.txt"
                 style="color: var(--accent-primary); text-decoration: underline"
               >
                 SHA256SUMS.txt

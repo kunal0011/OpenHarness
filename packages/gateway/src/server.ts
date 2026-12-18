@@ -2176,19 +2176,16 @@ export class GatewayServer implements GatewayHandle {
     }
 
     app.get("/health", async (c) => {
-      const remoteEnabled =
-        process.env.HARNESS_ENABLE_REMOTE_EXECUTION === "1" ||
-        this.cloudMode ||
-        Boolean(this.spaceSandboxFactory);
-      const spaceCaps = !remoteEnabled
-        ? {
-            available: false,
-            backend: null,
-            reason: "Remote execution is disabled in this release",
-          }
-        : this.spaceSandboxFactory
-          ? { available: true, backend: "custom", reason: undefined }
-          : await checkSpaceSandboxCapabilities(this.spaceSandboxOptions ?? {});
+      const spaceCaps =
+        process.env.HARNESS_DISABLE_REMOTE_EXECUTION === "1"
+          ? {
+              available: false,
+              backend: null,
+              reason: "Remote execution is disabled via HARNESS_DISABLE_REMOTE_EXECUTION=1",
+            }
+          : this.spaceSandboxFactory
+            ? { available: true, backend: "custom", reason: undefined }
+            : await checkSpaceSandboxCapabilities(this.spaceSandboxOptions ?? {});
       return c.json({
         ok: true,
         hostname: this.hostname,

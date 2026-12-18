@@ -854,28 +854,26 @@ export function SettingsView({
           {currentCat === "environments" && (
             <div className="settings-page">
               <h1 className="type-display">Environments</h1>
-              {!cloudSpacesAvailable && spaces.length === 0 ? (
+              {!cloudSpacesAvailable && (
                 <div className="setting-group-block">
-                  <div className="setting-label">Local-First Mode</div>
+                  <div className="setting-label">Self-Hosted Cloud Run &amp; gVisor Spaces</div>
                   <div className="setting-desc">
-                    Remote cloud execution is disabled in this release. AIHarness runs
-                    locally on your machine with full support for Local workspaces and
-                    isolated Git Worktrees.
+                    Remote execution is enabled. Connect AIHarness to your self-hosted Cloud Run
+                    Gateway or local Docker/envd runtime to launch isolated gVisor Spaces.
                   </div>
                 </div>
-              ) : (
-                <SpacesView
-                  spaces={spaces}
-                  activeRoomSpaceId={activeRoomSpaceId}
-                  roomAwareness={roomAwareness}
-                  roomApprovals={roomApprovals}
-                  onRefresh={onRefreshSpaces ?? (() => {})}
-                  onCreateSpace={onCreateSpace ?? (() => {})}
-                  onDeleteSpace={onDeleteSpace ?? (() => {})}
-                  onSelectSpaceSession={onSelectSpaceSession ?? (() => {})}
-                  onResolveRoomApproval={onResolveRoomApproval}
-                />
               )}
+              <SpacesView
+                spaces={spaces}
+                activeRoomSpaceId={activeRoomSpaceId}
+                roomAwareness={roomAwareness}
+                roomApprovals={roomApprovals}
+                onRefresh={onRefreshSpaces ?? (() => {})}
+                onCreateSpace={onCreateSpace ?? (() => {})}
+                onDeleteSpace={onDeleteSpace ?? (() => {})}
+                onSelectSpaceSession={onSelectSpaceSession ?? (() => {})}
+                onResolveRoomApproval={onResolveRoomApproval}
+              />
             </div>
           )}
 
