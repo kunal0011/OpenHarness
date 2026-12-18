@@ -1,3 +1,7 @@
+data "google_project" "current" {
+  project_id = var.project_id
+}
+
 resource "google_pubsub_topic" "budget_alerts" {
   name = "budget-alerts"
 }
@@ -7,13 +11,13 @@ resource "google_billing_budget" "monthly_cap" {
   display_name    = "harness-monthly-${var.monthly_budget_usd}-guard"
 
   budget_filter {
-    projects = ["projects/${var.project_id}"]
+    projects = ["projects/${data.google_project.current.number}"]
   }
 
   amount {
     specified_amount {
-      currency_code = "USD"
-      units         = tostring(var.monthly_budget_usd)
+      currency_code = var.budget_currency_code
+      units         = tostring(coalesce(var.monthly_budget_amount, var.monthly_budget_usd))
     }
   }
 
@@ -44,7 +48,7 @@ resource "google_cloudfunctions2_function" "budget_guard" {
   description = "3-tier automated budget circuit breaker ($25 warn / $35 throttle / $40 hard cap)"
 
   build_config {
-    runtime     = "nodejs20"
+    runtime     = "nodejs22"
     entry_point = "budgetGuardHandler"
 
     source {

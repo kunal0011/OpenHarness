@@ -21,7 +21,7 @@ variable "zone" {
 }
 
 variable "monthly_budget_usd" {
-  description = "Hard monthly GCP credit budget cap in USD."
+  description = "Hard monthly GCP credit budget cap in USD (used when budget_currency_code is USD)."
   type        = number
   default     = 40
 
@@ -29,6 +29,18 @@ variable "monthly_budget_usd" {
     condition     = var.monthly_budget_usd > 0 && var.monthly_budget_usd <= 40
     error_message = "monthly_budget_usd must be between 1 and 40 to enforce the <$40/mo credit guardrail."
   }
+}
+
+variable "budget_currency_code" {
+  description = "ISO-4217 currency code matching the GCP billing account (e.g. USD or INR)."
+  type        = string
+  default     = "USD"
+}
+
+variable "monthly_budget_amount" {
+  description = "Optional explicit monthly budget amount in budget_currency_code (defaults to monthly_budget_usd when null)."
+  type        = number
+  default     = null
 }
 
 variable "enable_billing_killswitch" {
@@ -61,4 +73,10 @@ variable "budget_guard_source_bucket" {
 variable "budget_guard_source_object" {
   description = "GCS object path to the zipped budget-guard Cloud Function source archive."
   type        = string
+}
+
+variable "gateway_ingress" {
+  description = "Cloud Run ingress setting for harness-gateway (default: internal + load balancer)."
+  type        = string
+  default     = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
 }

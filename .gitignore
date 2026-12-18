@@ -14,3 +14,6 @@ apps/desktop/resources/bin/harness-daemon*
 !.env.example
 
 *.bun-build
+deploy/terraform/*.tfvars
+deploy/terraform/*.tfstate
+deploy/terraform/*.tfstate.*

@@ -19,44 +19,11 @@ COPY apps/web/package.json apps/web/
 RUN bun install --frozen-lockfile --ignore-scripts
 
 COPY packages/core packages/core
+COPY packages/sandbox packages/sandbox
 COPY packages/tools packages/tools
 COPY apps/envd apps/envd
 
-RUN cat <<'EOF' > /src/envd-entry.ts
-import { EnvdServer, bootstrapFromTokenFile } from "./apps/envd/src/index.ts";
-
-const hostname = process.env.HARNESS_ENVD_HOST ?? "127.0.0.1";
-const port = Number.parseInt(process.env.HARNESS_ENVD_PORT ?? "49983", 10);
-const workspaceDir = process.env.HARNESS_WORKSPACE_DIR ?? "/workspace";
-const tokenFile = process.env.HARNESS_ENVD_TOKEN_FILE;
-const inlineToken = process.env.HARNESS_ENVD_TOKEN;
-
-const server = tokenFile
-  ? await bootstrapFromTokenFile(tokenFile, { hostname, port, workspaceDir })
-  : new EnvdServer({
-      token: inlineToken ?? (() => { throw new Error("Set HARNESS_ENVD_TOKEN_FILE or HARNESS_ENVD_TOKEN"); })(),
-      hostname,
-      port,
-      workspaceDir,
-    });
-
-if (!tokenFile) {
-  await server.start();
-}
-
-let stopping = false;
-const shutdown = async () => {
-  if (stopping) return;
-  stopping = true;
-  await server.shutdown();
-  process.exit(0);
-};
-
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
-EOF
-
-RUN bun build /src/envd-entry.ts \
+RUN bun build /src/apps/envd/src/entry.ts \
   --target=bun \
   --minify \
   --outfile=/out/harness-envd.js

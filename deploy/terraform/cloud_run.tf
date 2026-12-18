@@ -26,9 +26,10 @@ resource "google_artifact_registry_repository" "harness" {
 }
 
 resource "google_cloud_run_v2_service" "gateway" {
-  name     = "harness-gateway"
-  location = var.region
-  ingress  = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+  name                = "harness-gateway"
+  location            = var.region
+  ingress             = var.gateway_ingress
+  deletion_protection = false
 
   template {
     service_account                  = google_service_account.gateway.email
@@ -119,8 +120,9 @@ resource "google_cloud_run_v2_service_iam_member" "gateway_invoker_budget_guard"
 }
 
 resource "google_cloud_run_v2_job" "headless_batch" {
-  name     = "harness-headless-batch"
-  location = var.region
+  name                = "harness-headless-batch"
+  location            = var.region
+  deletion_protection = false
 
   template {
     template {
