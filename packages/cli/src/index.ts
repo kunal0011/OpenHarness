@@ -2248,6 +2248,69 @@ export function createGatewayRuntime(
         }
       }
 
+      if (provider === "openai-compatible") {
+        const targetBase = (
+          baseUrl ??
+          process.env.OPENAI_COMPATIBLE_BASE_URL ??
+          ""
+        ).replace(/\/+$/, "");
+        if (!targetBase) {
+          return {
+            ok: false,
+            message: "Missing OpenAI-Compatible base URL",
+          };
+        }
+        try {
+          new URL(targetBase);
+        } catch {
+          return { ok: false, message: "Invalid OpenAI-Compatible baseUrl" };
+        }
+        const resolvedCompatKey =
+          apiKey ?? process.env.OPENAI_COMPATIBLE_API_KEY?.trim();
+        const modelsUrl = targetBase.endsWith("/v1")
+          ? `${targetBase}/models`
+          : `${targetBase}/v1/models`;
+        const headers: Record<string, string> = {};
+        if (resolvedCompatKey) {
+          headers.authorization = `Bearer ${resolvedCompatKey}`;
+        }
+        try {
+          const res = await fetch(modelsUrl, {
+            method: "GET",
+            headers,
+            signal: AbortSignal.timeout(4_000),
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              message: `OpenAI-Compatible endpoint returned HTTP ${res.status}`,
+            };
+          }
+          const payload = (await res.json().catch(() => ({}))) as {
+            data?: Array<{ id?: string }>;
+          };
+          const models = (payload.data ?? [])
+            .map((m) => m.id ?? "")
+            .filter(Boolean);
+          return {
+            ok: true,
+            message:
+              models.length > 0
+                ? `Connected to OpenAI-Compatible API (${models.length} model${models.length === 1 ? "" : "s"})`
+                : "Connected to OpenAI-Compatible API",
+            models,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            message:
+              err instanceof Error
+                ? err.message
+                : "Failed to reach OpenAI-Compatible endpoint",
+          };
+        }
+      }
+
       const defaultModelByProvider: Record<string, string> = {
         anthropic: DEFAULT_MODEL,
         openai: "openai/gpt-4.1",

@@ -1356,7 +1356,7 @@ export function App({
   }, [activeSessionId, activeTurns, globalTasks]);
 
   const overviewBackgroundTasks = useMemo(
-    () => globalTasks.filter((t) => t.kind !== "subagent"),
+    () => globalTasks,
     [globalTasks],
   );
 

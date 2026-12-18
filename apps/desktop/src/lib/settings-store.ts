@@ -62,6 +62,7 @@ export interface WorkbenchSettings {
   showThinkingTraces: boolean;
   showTokenUsage: boolean;
   ollamaHost: string;
+  openaiCompatibleBaseUrl?: string;
 
   // Agents & Security
   defaultRewindScope: RewindScope;

@@ -705,6 +705,25 @@ export function SmartComposer({
   const contextWarn = utilizationPct >= 80;
   const canSend = promptDraft.trim().length > 0;
 
+  const openInlineBelow = (() => {
+    if (!showMentionPopover && !showSlashPopover) return false;
+    const rect = composerRef.current?.getBoundingClientRect();
+    return rect ? rect.top < 340 : false;
+  })();
+
+  useEffect(() => {
+    if (!modelPopoverOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setModelPopoverOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modelPopoverOpen]);
+
   return (
     <div
       ref={composerRef}
@@ -712,7 +731,9 @@ export function SmartComposer({
     >
       {/* Inline @file mention popover */}
       {showMentionPopover && (
-        <div className="composer-inline-popover">
+        <div
+          className={`composer-inline-popover ${openInlineBelow ? "is-open-below" : ""}`.trim()}
+        >
           <div className="composer-popover-header">
             <div id={mentionTitleId} className="composer-popover-title">
               <Icon icon={AtSign} size="meta" />
@@ -785,7 +806,9 @@ export function SmartComposer({
 
       {/* Inline /slash command popover */}
       {showSlashPopover && (
-        <div className="composer-inline-popover">
+        <div
+          className={`composer-inline-popover ${openInlineBelow ? "is-open-below" : ""}`.trim()}
+        >
           <div className="composer-popover-header">
             <div id={slashTitleId} className="composer-popover-title">
               <Icon icon={Sparkles} size="meta" />

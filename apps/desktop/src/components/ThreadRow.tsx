@@ -5,6 +5,7 @@ import {
   GitBranch,
   Loader2,
   MoreHorizontal,
+  Pencil,
   Pin,
   Trash2,
   XCircle,
@@ -49,6 +50,7 @@ export const ThreadRow = React.memo(function ThreadRow({
   onPin,
   onArchive,
   onDelete,
+  onRename,
 }: ThreadRowProps): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuHostRef = useRef<HTMLDivElement | null>(null);
@@ -137,6 +139,11 @@ export const ThreadRow = React.memo(function ThreadRow({
       >
         <span className="thread-row-glyph">{statusGlyph}</span>
         <span className="thread-row-title">{title}</span>
+        {pinned && (
+          <span className="status-glyph" aria-label="Pinned thread" title="Pinned">
+            <Icon icon={Pin} size="meta" />
+          </span>
+        )}
         {diffCounts && (diffCounts.additions > 0 || diffCounts.deletions > 0) && (
           <span className="session-diff-counts">
             {diffCounts.additions > 0 && (
@@ -152,7 +159,7 @@ export const ThreadRow = React.memo(function ThreadRow({
         </span>
       </button>
 
-      {(onPin || onArchive || onDelete) && (
+      {(onRename || onPin || onArchive || onDelete) && (
         <div ref={menuHostRef} className="thread-row-menu-host">
           <button
             type="button"
@@ -168,6 +175,23 @@ export const ThreadRow = React.memo(function ThreadRow({
           </button>
           {menuOpen && (
             <div className="thread-row-popover" role="menu">
+              {onRename && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="thread-row-menu-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    const next = window.prompt("Rename thread", title);
+                    if (next && next.trim() && next.trim() !== title) {
+                      onRename(session.id, next.trim());
+                    }
+                  }}
+                >
+                  <Icon icon={Pencil} size="meta" />
+                  <span>Rename</span>
+                </button>
+              )}
               {onPin && (
                 <button
                   type="button"

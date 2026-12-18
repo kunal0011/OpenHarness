@@ -66,7 +66,11 @@ export function TasksDrawer({
         type="button"
         className={`tasks-pill-btn ${runningCount > 0 ? "is-running" : ""}`.trim()}
         aria-expanded={open}
-        aria-label={`${runningCount} running tasks`}
+        aria-label={
+          runningCount > 0
+            ? `${runningCount} running tasks`
+            : `${tasks.length} background tasks`
+        }
         onClick={onToggleOpen}
       >
         <Icon icon={Activity} size="meta" />

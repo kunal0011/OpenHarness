@@ -33,6 +33,7 @@ export interface SidebarProps {
   cloudSpacesAvailable?: boolean;
   onSelectSession: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
+  onRenameSession?: (sessionId: string, nextTitle: string) => void;
   onNewSession: (
     environment: "local" | "worktree" | "cloud",
     workspaceDir?: string,
@@ -119,6 +120,7 @@ export function Sidebar({
   inboxCount = 0,
   onSelectSession,
   onDeleteSession,
+  onRenameSession,
   onNewSession,
   onAddProject,
   onRemoveProject,
@@ -300,6 +302,7 @@ export function Sidebar({
                   onPin={togglePin}
                   onArchive={archiveSession}
                   onDelete={onDeleteSession}
+                  onRename={onRenameSession}
                 />
               ))}
             </div>
@@ -401,6 +404,7 @@ export function Sidebar({
                             onPin={togglePin}
                             onArchive={archiveSession}
                             onDelete={onDeleteSession}
+                            onRename={onRenameSession}
                           />
                         ))}
                       </React.Fragment>
@@ -441,6 +445,7 @@ export function Sidebar({
                 onPin={togglePin}
                 onArchive={archiveSession}
                 onDelete={onDeleteSession}
+                onRename={onRenameSession}
               />
             ))}
           </div>

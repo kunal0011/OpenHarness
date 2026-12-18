@@ -83,6 +83,12 @@ function SinglePtyInstance({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const fitAddonRef = useRef<{ fit: () => void } | null>(null);
   const termRef = useRef<import("@xterm/xterm").Terminal | null>(null);
+  const getPtyWsUrlRef = useRef(getPtyWsUrl);
+  const getPtyWsProtocolsRef = useRef(getPtyWsProtocols);
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  getPtyWsUrlRef.current = getPtyWsUrl;
+  getPtyWsProtocolsRef.current = getPtyWsProtocols;
+  onSelectionChangeRef.current = onSelectionChange;
 
   useEffect(() => {
     if (typeof window === "undefined" || !hostRef.current) {
@@ -126,6 +132,7 @@ function SinglePtyInstance({
       const fitAddon = new fitMod.FitAddon();
       terminal.loadAddon(fitAddon);
       terminal.loadAddon(new linksMod.WebLinksAddon());
+      hostRef.current.innerHTML = "";
       terminal.open(hostRef.current);
       try {
         fitAddon.fit();
@@ -139,13 +146,18 @@ function SinglePtyInstance({
 
       terminal.onSelectionChange(() => {
         const sel = terminal.getSelection();
-        onSelectionChange?.(sel);
+        onSelectionChangeRef.current?.(sel);
       });
 
       const cols = Math.max(40, terminal.cols || 80);
       const rows = Math.max(10, terminal.rows || 24);
-      const url = getPtyWsUrl(cols, rows, workspaceDir ?? undefined, remotePtyId);
-      const protocols = getPtyWsProtocols?.();
+      const url = getPtyWsUrlRef.current(
+        cols,
+        rows,
+        workspaceDir ?? undefined,
+        remotePtyId,
+      );
+      const protocols = getPtyWsProtocolsRef.current?.();
       ws =
         protocols && protocols.length > 0
           ? new WebSocket(url, protocols)
@@ -234,8 +246,6 @@ function SinglePtyInstance({
     remotePtyId,
     workspaceDir,
     restartCount,
-    getPtyWsUrl,
-    getPtyWsProtocols,
     preferences?.theme,
     preferences?.fontSize,
     preferences?.cursorBlink,

@@ -88,6 +88,7 @@ export interface SettingsViewProps {
   onSwitchDaemonTarget: (url: string, token?: string) => void;
   onRestartDaemon?: () => void;
   onUpdateOllamaHost?: (host: string) => void;
+  onUpdateOpenAiCompatible?: (baseUrl: string, apiKey?: string) => void;
   onModeChange: (mode: ApprovalMode) => void;
   onModelChange: (modelId: string) => void;
   onChangeGlobalShortcut?: (shortcut: string) => void;
@@ -121,7 +122,7 @@ export interface SettingsViewProps {
     command?: string;
     args?: string[];
     url?: string;
-  }) => Promise<void> | void;
+  }) => Promise<boolean | void> | boolean | void;
   onRemoveMcpServer?: (name: string) => Promise<void> | void;
   onRefreshCron?: () => void;
   onCreateCronJob?: (job: CronJobRecord) => void;
@@ -221,6 +222,7 @@ export function SettingsView({
   onSwitchDaemonTarget,
   onRestartDaemon,
   onUpdateOllamaHost,
+  onUpdateOpenAiCompatible,
   onModeChange,
   onModelChange,
   onChangeGlobalShortcut,
@@ -255,6 +257,10 @@ export function SettingsView({
   const [daemonDraft, setDaemonDraft] = useState(daemonUrl);
   const [daemonTokenDraft, setDaemonTokenDraft] = useState("");
   const [ollamaDraft, setOllamaDraft] = useState(settings.ollamaHost);
+  const [openaiCompatBaseDraft, setOpenaiCompatBaseDraft] = useState(
+    settings.openaiCompatibleBaseUrl ?? "",
+  );
+  const [openaiCompatKeyDraft, setOpenaiCompatKeyDraft] = useState("");
   const [shortcutDraft, setShortcutDraft] = useState(globalShortcut);
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [providerTestStatuses, setProviderTestStatuses] = useState<
@@ -697,6 +703,81 @@ export function SettingsView({
                 </div>
               )}
 
+              <div className="setting-row">
+                <div className="setting-copy">
+                  <div className="setting-label">OpenAI-Compatible Endpoint</div>
+                  <div className="setting-desc">
+                    Custom OpenAI-compatible API server (vLLM, LiteLLM, LM Studio, Colab tunnel).
+                  </div>
+                </div>
+                <div className="setting-inline-input">
+                  <input
+                    type="url"
+                    className="text-input"
+                    value={openaiCompatBaseDraft}
+                    onChange={(e) => setOpenaiCompatBaseDraft(e.target.value)}
+                    placeholder="https://.../v1"
+                    aria-label="OpenAI-Compatible Base URL"
+                  />
+                  <input
+                    type="password"
+                    className="text-input"
+                    value={openaiCompatKeyDraft}
+                    onChange={(e) => setOpenaiCompatKeyDraft(e.target.value)}
+                    placeholder="API key (optional)"
+                    aria-label="OpenAI-Compatible API Key"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-subtle"
+                    onClick={() => {
+                      const cleanBase = openaiCompatBaseDraft.trim();
+                      const cleanKey = openaiCompatKeyDraft.trim() || undefined;
+                      onUpdateSettings({ openaiCompatibleBaseUrl: cleanBase });
+                      onUpdateOpenAiCompatible?.(cleanBase, cleanKey);
+                      if (cleanKey) setOpenaiCompatKeyDraft("");
+                    }}
+                  >
+                    Apply
+                  </button>
+                  {onTestConnection && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-subtle"
+                      disabled={
+                        providerTestStatuses["openai-compatible"]?.state === "testing"
+                      }
+                      onClick={() =>
+                        void runProviderTest("openai-compatible", {
+                          provider: "openai-compatible",
+                          ...(openaiCompatBaseDraft.trim()
+                            ? { baseUrl: openaiCompatBaseDraft.trim() }
+                            : {}),
+                          ...(openaiCompatKeyDraft.trim()
+                            ? { apiKey: openaiCompatKeyDraft.trim() }
+                            : {}),
+                        })
+                      }
+                    >
+                      {providerTestStatuses["openai-compatible"]?.state === "testing"
+                        ? "Testing…"
+                        : "Test"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {providerTestStatuses["openai-compatible"]?.text && (
+                <div
+                  className={`setting-desc ${
+                    providerTestStatuses["openai-compatible"].state === "error"
+                      ? "text-danger"
+                      : "text-success"
+                  }`}
+                >
+                  {providerTestStatuses["openai-compatible"].text}
+                </div>
+              )}
+
               <ToggleRow
                 label="Expand Thinking Traces by Default"
                 description="Keep model reasoning traces expanded instead of collapsed."
@@ -964,23 +1045,28 @@ export function SettingsView({
                       const cleanName = mcpNameDraft.trim();
                       const cleanTarget = mcpTargetDraft.trim();
                       if (!cleanName || !cleanTarget) return;
-                      if (mcpTransport === "stdio") {
-                        const parts = cleanTarget.split(/\s+/).filter(Boolean);
-                        void onAddMcpServer({
-                          name: cleanName,
-                          transport: "stdio",
-                          command: parts[0],
-                          args: parts.slice(1),
-                        });
-                      } else {
-                        void onAddMcpServer({
-                          name: cleanName,
-                          transport: mcpTransport,
-                          url: cleanTarget,
-                        });
-                      }
-                      setMcpNameDraft("");
-                      setMcpTargetDraft("");
+                      void (async () => {
+                        let ok: boolean | void = false;
+                        if (mcpTransport === "stdio") {
+                          const parts = cleanTarget.split(/\s+/).filter(Boolean);
+                          ok = await onAddMcpServer({
+                            name: cleanName,
+                            transport: "stdio",
+                            command: parts[0],
+                            args: parts.slice(1),
+                          });
+                        } else {
+                          ok = await onAddMcpServer({
+                            name: cleanName,
+                            transport: mcpTransport,
+                            url: cleanTarget,
+                          });
+                        }
+                        if (ok !== false) {
+                          setMcpNameDraft("");
+                          setMcpTargetDraft("");
+                        }
+                      })();
                     }}
                   >
                     <div className="setting-label">Add MCP Server</div>

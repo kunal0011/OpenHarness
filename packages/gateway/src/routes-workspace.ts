@@ -2033,6 +2033,61 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
       }
     }
 
+    if (provider === "openai-compatible") {
+      const targetBase = (
+        baseUrl ??
+        process.env.OPENAI_COMPATIBLE_BASE_URL ??
+        ""
+      ).replace(/\/+$/, "");
+      if (!targetBase) {
+        return c.json({
+          ok: false,
+          message: "Missing OpenAI-Compatible base URL",
+        });
+      }
+      const resolvedCompatKey =
+        apiKey ?? process.env.OPENAI_COMPATIBLE_API_KEY?.trim();
+      const modelsUrl = targetBase.endsWith("/v1")
+        ? `${targetBase}/models`
+        : `${targetBase}/v1/models`;
+      const headers: Record<string, string> = {};
+      if (resolvedCompatKey) {
+        headers.authorization = `Bearer ${resolvedCompatKey}`;
+      }
+      try {
+        const res = await ctx.fetchFn(modelsUrl, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(4_000),
+        });
+        if (!res.ok) {
+          return c.json({
+            ok: false,
+            message: `OpenAI-Compatible endpoint returned HTTP ${res.status}`,
+          });
+        }
+        const payload = (await res.json().catch(() => ({}))) as {
+          data?: unknown[];
+        };
+        const count = Array.isArray(payload.data) ? payload.data.length : undefined;
+        return c.json({
+          ok: true,
+          message:
+            count !== undefined
+              ? `Connected to OpenAI-Compatible API (${count} model${count === 1 ? "" : "s"})`
+              : "Connected to OpenAI-Compatible API",
+        });
+      } catch (err) {
+        return c.json({
+          ok: false,
+          message:
+            err instanceof Error
+              ? err.message
+              : "Failed to reach OpenAI-Compatible endpoint",
+        });
+      }
+    }
+
     const envKeyMap: Record<string, string> = {
       anthropic: "ANTHROPIC_API_KEY",
       openai: "OPENAI_API_KEY",
@@ -2146,6 +2201,19 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
     }
     if (isValidApprovalMode(body.defaultApprovalMode)) {
       ctx.setApprovalMode(body.defaultApprovalMode);
+    }
+    if (typeof body.openaiCompatibleBaseUrl === "string") {
+      const nextUrl = body.openaiCompatibleBaseUrl.trim();
+      if (nextUrl) {
+        process.env.OPENAI_COMPATIBLE_BASE_URL = nextUrl;
+      }
+    }
+    if (typeof body.openaiCompatibleApiKey === "string") {
+      const nextKey = body.openaiCompatibleApiKey.trim();
+      if (nextKey) {
+        process.env.OPENAI_COMPATIBLE_API_KEY = nextKey;
+      }
+      delete body.openaiCompatibleApiKey;
     }
     Object.assign(ctx.settingsState, body);
     await ctx.onUpdateSettings?.(body);

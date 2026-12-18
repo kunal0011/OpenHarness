@@ -3153,6 +3153,12 @@ textarea {
   z-index: 90;
 }
 
+.composer-inline-popover.is-open-below {
+  top: calc(100% + 8px);
+  bottom: auto;
+  transform-origin: top center;
+}
+
 .composer-popover-header {
   display: flex;
   align-items: center;
@@ -4397,7 +4403,7 @@ textarea {
 /* Toast (top-right, --r-lg, --shadow-popover, never occludes composer controls) */
 .toast-viewport {
   position: fixed;
-  top: var(--s-4);
+  top: 52px;
   right: var(--s-4);
   left: auto;
   bottom: auto;

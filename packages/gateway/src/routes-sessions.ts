@@ -1069,6 +1069,17 @@ export function registerSessionRoutes(app: Hono, ctx: GatewayContext): void {
       };
       const rawMsg =
         err instanceof Error ? err.message : String(err);
+      const isAborted =
+        (err instanceof Error && err.name === "AbortError") ||
+        /\b(abort(?:ed)?|cancel(?:led|ed)?|interrupted|user stopped)\b/i.test(rawMsg);
+      if (isAborted) {
+        return c.json({
+          ok: true,
+          sessionId,
+          cancelled: true,
+          reason: rawMsg,
+        });
+      }
       const responseBody =
         typeof errObj?.responseBody === "string" ? errObj.responseBody : "";
       const isRateLimited =

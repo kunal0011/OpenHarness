@@ -527,6 +527,12 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
       cloudSpacesAvailable={cloudSpacesAvailable}
       onSelectSession={handleSelectSession}
       onDeleteSession={(id) => void handleDeleteSession(id)}
+      onRenameSession={(id, nextTitle) => {
+        setSessions((prev) =>
+          prev.map((s) => (s.id === id ? { ...s, title: nextTitle } : s)),
+        );
+        pushToast(`Renamed thread to "${nextTitle}"`, { tone: "neutral" });
+      }}
       onNewSession={(env, wsDir, standalone) =>
         void handleNewSession(env, wsDir, standalone)
       }
@@ -557,6 +563,44 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
       onCloseInspectorTabItem={handleCloseInspectorTabItem}
       compactMode={isOverlaySidebar}
       inspectedSubagent={inspectedSubagent}
+      terminalSlot={
+        <XtermTerminal
+          visible={inspectorVisible && inspectorTab === "terminal"}
+          activeTab="pty"
+          getPtyWsUrl={(c, r, _cwd, ptyId) =>
+            clientRef.current?.getPtyWsUrl(c, r, undefined, ptyId) ??
+            `ws://127.0.0.1:18789/ws/pty?cols=${c}&rows=${r}`
+          }
+          getPtyWsProtocols={() => clientRef.current?.getWsProtocols()}
+          workspaceDir={activeSession?.workspaceDir ?? workspaceDir}
+          preferences={{
+            theme: settings.theme,
+            fontSize: settings.terminalFontSize,
+            cursorBlink: settings.terminalCursorBlink,
+            cursorStyle: settings.terminalCursorStyle,
+            scrollback: settings.terminalScrollback,
+          }}
+          onCreatePty={(cwd) =>
+            clientRef.current?.createPty({
+              sessionId: activeSessionRef.current,
+              cwd,
+            }) ?? Promise.resolve(null)
+          }
+          onRestartPty={(ptyId) =>
+            clientRef.current?.restartPty(ptyId) ?? Promise.resolve(false)
+          }
+          onDeletePty={(ptyId) =>
+            clientRef.current?.deletePty(ptyId) ?? Promise.resolve(false)
+          }
+          onSendSelectionToAgent={(snippet) => {
+            setPromptDraft((prev) =>
+              prev ? `${prev}\n\n\`\`\`\n${snippet}\n\`\`\`` : `\`\`\`\n${snippet}\n\`\`\``,
+            );
+            pushToast("Attached terminal selection to composer");
+          }}
+          onChangeTab={() => {}}
+        />
+      }
       workspaceDir={workspaceDir}
       gitStatus={gitStatus}
       sessions={sessions}
@@ -811,11 +855,7 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
             } else if (cmd === "/clear") {
               void handleNewSession("local");
             } else if (cmd === "/fork") {
-              if (checkpoints[0]) {
-                void handleForkFromCheckpoint(checkpoints[0].id);
-              } else {
-                pushToast("No checkpoint to fork yet", { tone: "warn" });
-              }
+              void handleForkFromCheckpoint("");
             } else if (cmd === "/redo") {
               void handleRedo();
             } else if (cmd === "/cost") {
@@ -1092,9 +1132,7 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
                 pushToast("Copied thread response", { tone: "neutral" });
               }}
               onFork={() => {
-                if (checkpoints[0]) {
-                  void handleForkFromCheckpoint(checkpoints[0].id);
-                }
+                void handleForkFromCheckpoint("");
               }}
               onPlugins={() => {
                 setSettingsCategory("extensions");
@@ -1122,10 +1160,13 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
                   title: "Files",
                 })
               }
-              onOpenTerminal={() => {
-                setBottomTab("pty");
-                setBottomVisible(true);
-              }}
+              onOpenTerminal={() =>
+                openInspectorTab({
+                  id: "terminal",
+                  kind: "terminal",
+                  title: "Terminal",
+                })
+              }
               onOpenPlugins={() => {
                 setSettingsCategory("extensions");
                 setSettingsOpen(true);
@@ -1254,6 +1295,18 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
                 await clientRef.current?.updateOllamaHost(host).catch(() => {});
               }
             }}
+            onUpdateOpenAiCompatible={async (baseUrl, apiKey) => {
+              const res = await clientRef.current?.updateDaemonSettings({
+                openaiCompatibleBaseUrl: baseUrl,
+                ...(apiKey ? { openaiCompatibleApiKey: apiKey } : {}),
+              });
+              pushToast(
+                res?.ok
+                  ? "Updated OpenAI-Compatible endpoint"
+                  : "Failed to update OpenAI-Compatible endpoint",
+                { tone: res?.ok ? "success" : "danger" },
+              );
+            }}
             onModeChange={(nextMode) => {
               setMode(nextMode);
               void clientRef.current?.setMode(activeSessionRef.current, nextMode);
@@ -1343,11 +1396,13 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
                 await clientRef.current?.addMcpServer(config);
                 await refreshSettingsData();
                 pushToast(`Connected MCP server "${config.name}"`, { tone: "success" });
+                return true;
               } catch (err) {
                 pushToast("Failed to add MCP server", {
                   message: err instanceof Error ? err.message : String(err),
                   tone: "danger",
                 });
+                return false;
               }
             }}
             onRemoveMcpServer={async (name) => {
@@ -1416,8 +1471,20 @@ export function WorkbenchLayout(props: WorkbenchLayoutProps): React.JSX.Element 
               await refreshSettingsData();
             }}
             onRunCronJob={async (id) => {
-              await clientRef.current?.runCronJob(id);
-              pushToast("Triggered automation");
+              try {
+                const res = await clientRef.current?.runCronJob(id);
+                if (res?.ok === false || res?.result?.skipped) {
+                  const reason = res?.result?.reason ?? "precheck_false";
+                  pushToast(`Automation skipped (${reason})`, { tone: "warn" });
+                } else {
+                  pushToast("Triggered automation", { tone: "success" });
+                }
+              } catch (err) {
+                pushToast("Failed to trigger automation", {
+                  message: err instanceof Error ? err.message : String(err),
+                  tone: "danger",
+                });
+              }
             }}
             onDeleteCronJob={async (id) => {
               await clientRef.current?.deleteCronJob(id);

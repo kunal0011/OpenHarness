@@ -917,14 +917,17 @@ export class DaemonClient {
 
   async forkCheckpoint(
     sessionId: SessionId,
-    checkpointId: string,
+    checkpointId?: string,
     title?: string,
   ): Promise<{ session: DesktopSessionRecord; checkpoint?: DesktopCheckpointRecord }> {
     return this.requestJson(
       `/api/sessions/${encodeURIComponent(sessionId)}/fork`,
       {
         method: "POST",
-        body: JSON.stringify({ checkpointId, ...(title ? { title } : {}) }),
+        body: JSON.stringify({
+          ...(checkpointId ? { checkpointId } : {}),
+          ...(title ? { title } : {}),
+        }),
       },
     );
   }
@@ -1560,7 +1563,9 @@ export class DaemonClient {
     return Boolean(data.ok);
   }
 
-  async runCronJob(id: string): Promise<unknown> {
+  async runCronJob(
+    id: string,
+  ): Promise<{ ok?: boolean; result?: { skipped?: boolean; reason?: string } }> {
     return this.requestJson(`/api/cron/${encodeURIComponent(id)}/run`, {
       method: "POST",
     });
