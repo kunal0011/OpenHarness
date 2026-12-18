@@ -2133,6 +2133,20 @@ export function createGatewayRuntime(
     costTracker: runtime.costTracker,
     worktreeManagerFactory: (repoDir) =>
       new WorktreeManager({ repoDir, worktreeStore: runtime.store }),
+    ...(process.env.HARNESS_ENVD_URL?.trim() &&
+    process.env.HARNESS_DISABLE_REMOTE_EXECUTION !== "1"
+      ? {
+          spaceSandboxOptions: {
+            envdEndpoint: {
+              wsUrl: process.env.HARNESS_ENVD_URL.trim(),
+              token:
+                process.env.HARNESS_ENVD_TOKEN?.trim() ||
+                options.daemonToken ||
+                "",
+            },
+          },
+        }
+      : {}),
     approvalPolicy: runtime.approvalPolicy,
     checkpointManager: runtime.checkpointManager,
     shadowGit: runtime.shadowGit,

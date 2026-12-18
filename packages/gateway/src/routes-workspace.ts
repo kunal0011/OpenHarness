@@ -96,7 +96,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
     const sessionId =
       typeof body.sessionId === "string" && body.sessionId.trim()
         ? body.sessionId.trim()
-        : undefined;
+        : c.req.query("sessionId")?.trim() || undefined;
     if (
       !(await canAccessWorkspaceControlSession(c.req.raw, sessionId, "write"))
     ) {
@@ -148,7 +148,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
     const sessionId =
       typeof body.sessionId === "string" && body.sessionId.trim()
         ? body.sessionId.trim()
-        : undefined;
+        : c.req.query("sessionId")?.trim() || undefined;
     if (
       !(await canAccessWorkspaceControlSession(c.req.raw, sessionId, "write"))
     ) {
@@ -204,7 +204,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
     const sessionId =
       typeof body.sessionId === "string" && body.sessionId.trim()
         ? body.sessionId.trim()
-        : undefined;
+        : c.req.query("sessionId")?.trim() || undefined;
     if (
       !(await canAccessWorkspaceControlSession(c.req.raw, sessionId, "write"))
     ) {
@@ -243,7 +243,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
     const sessionId =
       typeof body.sessionId === "string" && body.sessionId.trim()
         ? body.sessionId.trim()
-        : undefined;
+        : c.req.query("sessionId")?.trim() || undefined;
     if (
       !(await canAccessWorkspaceControlSession(c.req.raw, sessionId, "write"))
     ) {
@@ -1083,7 +1083,7 @@ export function registerWorkspaceRoutes(app: Hono, ctx: GatewayContext): void {
     const sessionId =
       typeof body.sessionId === "string" && body.sessionId.trim()
         ? body.sessionId.trim()
-        : undefined;
+        : c.req.query("sessionId")?.trim() || undefined;
     if (!auth.isServiceAdmin) {
       if (
         !sessionId ||

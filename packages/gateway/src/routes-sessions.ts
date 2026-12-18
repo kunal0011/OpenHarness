@@ -266,7 +266,8 @@ export function registerSessionRoutes(app: Hono, ctx: GatewayContext): void {
             spaceId,
             sessionId,
             workspaceDir:
-              effectiveWorkspaceDir ?? ctx.workspaceDir ?? "/workspace",
+              effectiveWorkspaceDir ??
+              (caps.backend === "docker" ? (ctx.workspaceDir ?? "/workspace") : "."),
             ...(repoUrl ? { repoUrl } : {}),
           });
         }
@@ -693,6 +694,31 @@ export function registerSessionRoutes(app: Hono, ctx: GatewayContext): void {
         : 30_000;
     const timeoutMs = Math.max(500, Math.min(120_000, Math.floor(rawTimeout)));
     const startedAt = Date.now();
+    if (session?.metadata?.environment === "cloud") {
+      const cloudSandbox = ctx.cloudSessionSandboxes.get(sessionId);
+      if (!cloudSandbox) {
+        return c.json(
+          {
+            ok: false,
+            code: "CLOUD_SANDBOX_UNAVAILABLE",
+            error: `Cloud sandbox session "${sessionId}" is not active`,
+          },
+          503,
+        );
+      }
+      const res = await cloudSandbox.exec(command, { timeoutMs });
+      return c.json({
+        ok: res.exitCode === 0,
+        sessionId,
+        command,
+        cwd: cloudSandbox.workspaceDir,
+        exitCode: res.exitCode,
+        timedOut: Boolean(res.timedOut),
+        stdout: res.stdout,
+        stderr: res.stderr,
+        durationMs: Date.now() - startedAt,
+      });
+    }
     if (ctx.sandboxBackendInstance) {
       let sandboxAvailable = false;
       try {
