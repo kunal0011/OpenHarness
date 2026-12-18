@@ -439,7 +439,9 @@ describe("Terraform HCL & Spot Sandbox Security Invariants (V4-E09-S03)", () => 
     expect(iamTf).not.toContain('role    = "roles/run.admin"');
 
     const cloudRunTf = readRepoFile("deploy/terraform/cloud_run.tf");
-    expect(cloudRunTf).toContain('ingress  = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"');
+    const variablesTf = readRepoFile("deploy/terraform/variables.tf");
+    expect(cloudRunTf).toContain("ingress             = var.gateway_ingress");
+    expect(variablesTf).toContain('default     = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"');
     expect(cloudRunTf).not.toContain("INGRESS_TRAFFIC_ALL");
     expect(cloudRunTf).toContain('egress = "PRIVATE_RANGES_ONLY"');
     expect(cloudRunTf).toContain('resource "google_cloud_run_v2_service_iam_member" "gateway_invoker_self"');
@@ -462,7 +464,7 @@ describe("Terraform HCL & Spot Sandbox Security Invariants (V4-E09-S03)", () => 
     }
 
     const budgetTf = readRepoFile("deploy/terraform/budget_guard.tf");
-    expect(budgetTf).toContain('runtime     = "nodejs20"');
+    expect(budgetTf).toContain('runtime     = "nodejs22"');
     expect(budgetTf).toContain('entry_point = "budgetGuardHandler"');
   });
 });

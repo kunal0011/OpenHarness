@@ -101,6 +101,9 @@ import {
 import { PtyHost } from "./pty-host";
 import type { RoomManager } from "./room-actor";
 import { registerSessionRoutes } from "./routes-sessions";
+import type { QuotaManager } from "./quota-manager";
+import { registerBillingRoutes } from "./routes-billing";
+import type { StripeBillingService } from "./stripe-billing";
 import { registerSpacesAndWebhooksRoutes } from "./routes-spaces";
 import { registerWorkspaceRoutes } from "./routes-workspace";
 import { resolveWorkspacePath } from "./workspace-api";
@@ -326,6 +329,8 @@ export class GatewayServer implements GatewayHandle {
   private readonly skillLoaderInstance?: SkillLoader;
   private readonly mcpManagerInstance?: McpManager;
   private readonly tokenVaultInstance?: TokenVault;
+  private readonly quotaManagerInstance?: QuotaManager;
+  private readonly stripeBillingInstance?: StripeBillingService;
   private readonly appBridgeHostInstance?: AppBridgeHost;
   private readonly spaceMgr?: SpaceManager;
   private readonly roomMgr?: RoomManager;
@@ -456,6 +461,8 @@ export class GatewayServer implements GatewayHandle {
     this.skillLoaderInstance = options.skillLoader;
     this.mcpManagerInstance = options.mcpManager;
     this.tokenVaultInstance = options.tokenVault;
+    this.quotaManagerInstance = options.quotaManager;
+    this.stripeBillingInstance = options.stripeBilling;
     this.appBridgeHostInstance = options.appBridgeHost;
     this.spaceMgr = options.spaceManager;
     this.roomMgr = options.roomManager;
@@ -555,6 +562,8 @@ export class GatewayServer implements GatewayHandle {
       skillLoaderInstance: this.skillLoaderInstance,
       mcpManagerInstance: this.mcpManagerInstance,
       tokenVaultInstance: this.tokenVaultInstance,
+      quotaManager: this.quotaManagerInstance,
+      stripeBilling: this.stripeBillingInstance,
       appBridgeHostInstance: this.appBridgeHostInstance,
       spaceMgr: this.spaceMgr,
       roomMgr: this.roomMgr,
@@ -2362,6 +2371,7 @@ export class GatewayServer implements GatewayHandle {
     });
 
     registerSessionRoutes(app, this.ctx);
+    registerBillingRoutes(app, this.ctx);
     registerSpacesAndWebhooksRoutes(app, this.ctx);
     registerWorkspaceRoutes(app, this.ctx);
     registerPtyRoutes(app, this.ctx);

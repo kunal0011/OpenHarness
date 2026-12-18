@@ -83,6 +83,8 @@ export interface GcpComputeSpotClientOptions extends GcpAuthOptions {
   projectId: string;
   zone: string;
   instanceName: string;
+  /** Optional GCE Instance Template self-link/name for auto-provisioning missing per-user Spot VMs. */
+  sourceInstanceTemplate?: string;
   computeApiBase?: string;
 }
 
@@ -94,6 +96,7 @@ export class GcpComputeSpotClient implements GceSpotClient {
   private readonly projectId: string;
   private readonly zone: string;
   private readonly instanceName: string;
+  private readonly sourceInstanceTemplate?: string;
   private readonly computeApiBase: string;
   private readonly fetchFn: typeof fetch;
   private readonly getToken: GcpAccessTokenProvider;
@@ -102,6 +105,7 @@ export class GcpComputeSpotClient implements GceSpotClient {
     this.projectId = options.projectId;
     this.zone = options.zone;
     this.instanceName = options.instanceName;
+    this.sourceInstanceTemplate = options.sourceInstanceTemplate?.trim() || undefined;
     this.computeApiBase = (
       options.computeApiBase ?? DEFAULT_COMPUTE_API_BASE
     ).replace(/\/+$/, "");
@@ -157,10 +161,47 @@ export class GcpComputeSpotClient implements GceSpotClient {
         metadata: config.metadata,
       }),
     });
+    if (res.status === 404 && this.sourceInstanceTemplate) {
+      await this.createInstanceFromTemplate({
+        projectId: config.projectId,
+        zone: config.zone,
+        instanceName: config.instanceName,
+        sourceInstanceTemplate: this.sourceInstanceTemplate,
+      });
+      return;
+    }
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
       throw new Error(
         `GCE startInstance failed (HTTP ${res.status}): ${detail || res.statusText}`,
+      );
+    }
+  }
+
+  /** Auto-provisions a new per-user GCE Spot VM from a configured instance template. */
+  async createInstanceFromTemplate(params: {
+    projectId: string;
+    zone: string;
+    instanceName: string;
+    sourceInstanceTemplate: string;
+  }): Promise<void> {
+    const token = await this.getToken();
+    const templateRef = params.sourceInstanceTemplate.includes("/")
+      ? params.sourceInstanceTemplate
+      : `projects/${encodeURIComponent(params.projectId)}/global/instanceTemplates/${encodeURIComponent(params.sourceInstanceTemplate)}`;
+    const url = `${this.computeApiBase}/projects/${encodeURIComponent(params.projectId)}/zones/${encodeURIComponent(params.zone)}/instances?sourceInstanceTemplate=${encodeURIComponent(templateRef)}`;
+    const res = await this.fetchFn(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: params.instanceName }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(
+        `GCE createInstanceFromTemplate failed (HTTP ${res.status}): ${detail || res.statusText}`,
       );
     }
   }

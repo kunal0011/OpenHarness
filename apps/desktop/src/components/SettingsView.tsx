@@ -854,15 +854,29 @@ export function SettingsView({
           {currentCat === "environments" && (
             <div className="settings-page">
               <h1 className="type-display">Environments</h1>
-              {!cloudSpacesAvailable && (
-                <div className="setting-group-block">
-                  <div className="setting-label">Self-Hosted Cloud Run &amp; gVisor Spaces</div>
-                  <div className="setting-desc">
-                    Remote execution is enabled. Connect AIHarness to your self-hosted Cloud Run
-                    Gateway or local Docker/envd runtime to launch isolated gVisor Spaces.
-                  </div>
+              <div className="setting-group-block">
+                <div className="setting-label">
+                  {cloudSpacesAvailable
+                    ? "Cloud Run & gVisor Spaces Connected"
+                    : "Novalo Cloud & Self-Hosted Cloud Run"}
                 </div>
-              )}
+                <div className="setting-desc">
+                  {cloudSpacesAvailable
+                    ? "Your remote Cloud Run / gVisor sandbox runtime is active. Create or join Spaces below."
+                    : "Connect to Managed Novalo Cloud (cloud.novalo.in) or your own self-hosted Cloud Run Gateway to launch isolated gVisor Spaces."}
+                </div>
+                <div style={{ display: "flex", gap: "8px", marginTop: "10px", flexWrap: "wrap" }}>
+                  <a
+                    className="btn-secondary"
+                    href="https://cloud.novalo.in/auth/desktop?redirect=harness://auth/callback"
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ textDecoration: "none", display: "inline-flex", alignItems: "center" }}
+                  >
+                    Sign in to Novalo Cloud
+                  </a>
+                </div>
+              </div>
               <SpacesView
                 spaces={spaces}
                 activeRoomSpaceId={activeRoomSpaceId}

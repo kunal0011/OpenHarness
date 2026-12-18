@@ -50,3 +50,7 @@ win:
     - target: msi
       arch:
         - x64
+afterSign: scripts/notarize.cjs
+publish:
+  provider: generic
+  url: https://downloads.novalo.in/aiharness

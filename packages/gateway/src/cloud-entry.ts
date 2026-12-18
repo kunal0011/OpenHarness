@@ -61,6 +61,9 @@ import {
   isValidAgentCapabilityRole,
   type VerifiedJwtClaims,
 } from "./auth-middleware";
+import { createFirebaseJwtVerifier } from "./firebase-auth";
+import { QuotaManager } from "./quota-manager";
+import { StripeBillingService } from "./stripe-billing";
 import { CronScheduler } from "./cron";
 import { PairingManager } from "./pairing";
 import { RoomManager } from "./room-actor";
@@ -148,6 +151,11 @@ const APP_CONFIG_ALIASES: Record<string, string> = {
   corsOrigins: "HARNESS_CORS_ORIGINS",
   rateLimitMax: "HARNESS_RATE_LIMIT_MAX",
   rateLimitWindowMs: "HARNESS_RATE_LIMIT_WINDOW_MS",
+  firebaseProjectId: "HARNESS_FIREBASE_PROJECT_ID",
+  requireEmailVerified: "HARNESS_REQUIRE_EMAIL_VERIFIED",
+  stripeSecretKey: "HARNESS_STRIPE_SECRET_KEY",
+  stripeWebhookSecret: "HARNESS_STRIPE_WEBHOOK_SECRET",
+  defaultBillingPlan: "HARNESS_DEFAULT_BILLING_PLAN",
 };
 
 function stringifyConfigValue(value: unknown): string | undefined {
@@ -525,20 +533,42 @@ export async function createCloudGatewayFromEnv(
   const jwtSecret = env.HARNESS_JWT_SECRET?.trim();
   const jwtIssuer = env.HARNESS_JWT_ISSUER?.trim() || undefined;
   const jwtAudience = env.HARNESS_JWT_AUDIENCE?.trim() || undefined;
+  const firebaseProjectId = env.HARNESS_FIREBASE_PROJECT_ID?.trim() || undefined;
+  const requireEmailVerified =
+    env.HARNESS_REQUIRE_EMAIL_VERIFIED === "1" ||
+    env.HARNESS_REQUIRE_EMAIL_VERIFIED === "true";
+
+  const hs256Verifier = jwtSecret
+    ? createHs256JwtVerifier(jwtSecret, {
+        issuer: jwtIssuer,
+        audience: jwtAudience,
+      })
+    : undefined;
+  const firebaseVerifier = firebaseProjectId
+    ? createFirebaseJwtVerifier({
+        projectId: firebaseProjectId,
+        requireEmailVerified,
+        fetchFn: overrides.fetchFn,
+      })
+    : undefined;
+
   const verifyJwt =
     overrides.verifyJwt ??
-    (jwtSecret
-      ? createHs256JwtVerifier(jwtSecret, {
-          issuer: jwtIssuer,
-          audience: jwtAudience,
-        })
-      : undefined);
+    (firebaseVerifier && hs256Verifier
+      ? async (token: string): Promise<VerifiedJwtClaims> => {
+          try {
+            return await firebaseVerifier(token);
+          } catch {
+            return await hs256Verifier(token);
+          }
+        }
+      : firebaseVerifier ?? hs256Verifier);
 
   // Fail closed: Cloud gateway MUST have authentication configured
   if (!daemonToken && !verifyJwt) {
     throw new CloudGatewayConfigError(
-      "Cloud gateway requires authentication: set HARNESS_DAEMON_TOKEN or HARNESS_JWT_SECRET (or provide overrides.verifyJwt).",
-      ["HARNESS_DAEMON_TOKEN|HARNESS_JWT_SECRET"],
+      "Cloud gateway requires authentication: set HARNESS_DAEMON_TOKEN, HARNESS_JWT_SECRET, or HARNESS_FIREBASE_PROJECT_ID (or provide overrides.verifyJwt).",
+      ["HARNESS_DAEMON_TOKEN|HARNESS_JWT_SECRET|HARNESS_FIREBASE_PROJECT_ID"],
     );
   }
 
@@ -856,6 +886,7 @@ export async function createCloudGatewayFromEnv(
         projectId: gcpProjectId,
         zone: gceZone,
         instanceName: gceInstanceName,
+        sourceInstanceTemplate: env.HARNESS_GCE_INSTANCE_TEMPLATE?.trim() || undefined,
         fetchFn: overrides.fetchFn,
       });
       const envdUrl = env.HARNESS_ENVD_URL?.trim() || "ws://127.0.0.1:49983";
@@ -908,6 +939,21 @@ export async function createCloudGatewayFromEnv(
       env.PORT !== undefined ? Number.parseInt(env.PORT, 10) : undefined;
     const trustProxy =
       env.HARNESS_TRUST_PROXY === "1" || env.HARNESS_TRUST_PROXY === "true";
+    const rawDefaultPlan = env.HARNESS_DEFAULT_BILLING_PLAN?.trim();
+    const defaultPlan =
+      rawDefaultPlan === "pro" || rawDefaultPlan === "team"
+        ? rawDefaultPlan
+        : "free";
+    const quotaManager = new QuotaManager({ defaultPlan });
+    const stripeWebhookSecret = env.HARNESS_STRIPE_WEBHOOK_SECRET?.trim();
+    const stripeBilling = stripeWebhookSecret
+      ? new StripeBillingService(quotaManager, {
+          webhookSecret: stripeWebhookSecret,
+          apiSecretKey: env.HARNESS_STRIPE_SECRET_KEY?.trim() || undefined,
+          fetchFn: overrides.fetchFn,
+        })
+      : undefined;
+
     const server = new GatewayServer({
       cloudMode: true,
       trustProxy,
@@ -933,6 +979,8 @@ export async function createCloudGatewayFromEnv(
       marketplaceManager,
       agentRegistry,
       tokenVault,
+      quotaManager,
+      ...(stripeBilling ? { stripeBilling } : {}),
       appBridgeHost,
       spaceManager,
       roomManager,

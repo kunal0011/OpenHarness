@@ -53,7 +53,9 @@ import type { ChannelAdapter } from "./channel-adapter";
 import type { CronScheduler } from "./cron";
 import type { PairingManager } from "./pairing";
 import type { PtyHost } from "./pty-host";
+import type { QuotaManager } from "./quota-manager";
 import type { RoomManager } from "./room-actor";
+import type { StripeBillingService } from "./stripe-billing";
 
 export const DEFAULT_GATEWAY_HOST = "127.0.0.1";
 export const DEFAULT_GATEWAY_PORT = 18789;
@@ -233,6 +235,8 @@ export interface GatewayServerOptions {
   skillLoader?: SkillLoader;
   mcpManager?: McpManager;
   tokenVault?: TokenVault;
+  quotaManager?: QuotaManager;
+  stripeBilling?: StripeBillingService;
   appBridgeHost?: AppBridgeHost;
   spaceManager?: SpaceManager;
   roomManager?: RoomManager;
@@ -550,6 +554,8 @@ export interface GatewayContext {
   ): Promise<EventLogEntry[]>;
   scheduleRoomPersist(spaceId: string): void;
   hydrateSessionSeq(sessionId: SessionId): Promise<void>;
+  quotaManager?: QuotaManager;
+  stripeBilling?: StripeBillingService;
 }
 
 export function isValidPermissionDecision(

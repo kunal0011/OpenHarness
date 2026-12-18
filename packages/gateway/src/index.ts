@@ -56,6 +56,33 @@ export {
   type VerifiedJwtClaims,
 } from "./auth-middleware";
 
+export {
+  createFirebaseJwtVerifier,
+  FIREBASE_X509_CERTS_URL,
+  type FirebaseJwtVerifierOptions,
+} from "./firebase-auth";
+
+export {
+  QuotaManager,
+  QuotaExceededError,
+  InMemoryQuotaStore,
+  PLAN_LIMITS,
+  type BillingPlanId,
+  type PlanLimits,
+  type UserEntitlement,
+  type MonthlyUsageRecord,
+  type QuotaStoreLike,
+  type QuotaManagerOptions,
+} from "./quota-manager";
+
+export {
+  StripeBillingService,
+  StripeSignatureError,
+  verifyStripeWebhookSignature,
+  type StripeBillingOptions,
+  type StripeWebhookEvent,
+} from "./stripe-billing";
+
 export * as Y from "yjs";
 
 export {

@@ -1,0 +1,20 @@
+# Phase B Managed Novalo Cloud (aiharness-prod-novalo) — Copy to prod.tfvars (gitignored)
+project_id                 = "aiharness-prod-novalo"
+billing_account_id         = "01AE69-FFE1BA-94EE4B"
+region                     = "us-central1"
+zone                       = "us-central1-a"
+budget_currency_code       = "INR"
+monthly_budget_amount      = 3300
+monthly_budget_usd         = 40
+enable_billing_killswitch  = false
+enable_e2_micro_solo       = false
+gateway_image              = "us-central1-docker.pkg.dev/aiharness-prod-novalo/aiharness/gateway:v0.3.0"
+sandbox_image              = "us-central1-docker.pkg.dev/aiharness-prod-novalo/aiharness/space-sandbox:v0.3.0"
+budget_guard_source_bucket = "aiharness-prod-novalo-artifacts"
+budget_guard_source_object = "budget-guard/budget-guard-v0.3.0.zip"
+
+# Enable ONLY after Firebase RS256 auth + Stripe billing secrets are populated in Secret Manager
+gateway_ingress             = "INGRESS_TRAFFIC_ALL"
+enable_managed_cloud_domain = true
+enable_firebase_auth_only   = true
+managed_cloud_domain        = "cloud.novalo.in"

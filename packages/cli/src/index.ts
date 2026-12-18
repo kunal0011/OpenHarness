@@ -78,6 +78,7 @@ import {
   type PluginScope,
 } from "@harness/extensibility";
 import { WorkspaceTrustStore } from "../../extensibility/src/trust-policy";
+import { runCloudAuthCommand } from "./cloud-auth";
 import {
   CronScheduler,
   DEFAULT_GATEWAY_HOST,
@@ -2606,6 +2607,10 @@ export async function runCli(
   const stdout = overrides.stdout ?? process.stdout;
   const stderr = overrides.stderr ?? process.stderr;
   const stdin = overrides.stdin ?? process.stdin;
+
+  if (argv[0] === "login" || argv[0] === "logout" || argv[0] === "whoami") {
+    return runCloudAuthCommand(argv, { stdout, stderr });
+  }
 
   const parsed = parseCliArgs(argv);
 

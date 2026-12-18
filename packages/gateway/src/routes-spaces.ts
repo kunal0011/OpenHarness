@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Hono } from "hono";
+import { QuotaExceededError } from "./quota-manager";
 import {
   SpaceNotFoundError,
   isValidSpaceRole,
@@ -318,6 +319,19 @@ export function registerSpacesAndWebhooksRoutes(
         );
       }
       effectiveOwnerId = auth.actor.userId;
+      if (ctx.quotaManager && ctx.stripeBilling) {
+        try {
+          await ctx.quotaManager.assertCanSpawnSpotVm(effectiveOwnerId);
+        } catch (err) {
+          if (err instanceof QuotaExceededError) {
+            return c.json(
+              { ok: false, code: err.code, error: err.message },
+              err.status,
+            );
+          }
+          throw err;
+        }
+      }
     } else if (!effectiveOwnerId) {
       return c.json(
         { ok: false, error: "Field 'ownerId' must be a non-empty string" },

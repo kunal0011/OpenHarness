@@ -80,3 +80,21 @@ variable "gateway_ingress" {
   type        = string
   default     = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
 }
+
+variable "enable_managed_cloud_domain" {
+  description = "Phase B: Enable custom domain mapping (cloud.novalo.in), uptime check, and public Cloud Run invoker (requires enable_firebase_auth_only = true)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_firebase_auth_only" {
+  description = "Phase B safety latch: Must be true before enabling public Cloud Run invocation on managed cloud."
+  type        = bool
+  default     = false
+}
+
+variable "managed_cloud_domain" {
+  description = "Custom domain mapped to harness-gateway in Managed Novalo Cloud mode."
+  type        = string
+  default     = "cloud.novalo.in"
+}
