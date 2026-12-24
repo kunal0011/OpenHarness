@@ -11,6 +11,7 @@
     <meta name="theme-color" content="#F8F7F4" />
     <link rel="canonical" href="https://ai.novalo.in/" />
     <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/openharness-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -18,47 +19,49 @@
       rel="stylesheet"
     />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Novalo" />
     <meta property="og:title" content="OpenHarness — Autonomous Coding Workbench & CLI" />
     <meta
       property="og:description"
-      content="Desktop workbench and standalone CLI for macOS & Windows. Bring your own API keys or Ollama models. Runs locally today with remote cloud execution coming soon."
+      content="Desktop workbench and standalone CLI for macOS & Windows. Bring your own API keys or Ollama models. Runs locally or via isolated remote cloud sandboxes."
     />
     <meta property="og:url" content="https://ai.novalo.in/" />
-    <meta property="og:image" content="https://ai.novalo.in/harness-logo.png" />
+    <meta property="og:image" content="https://ai.novalo.in/openharness-icon.png" />
     <style>
       :root {
         --bg-canvas: #F8F7F4;
         --bg-surface: #FFFFFF;
         --bg-subtle: #EFECE6;
-        --bg-glass: rgba(248, 247, 244, 0.84);
+        --bg-glass: rgba(248, 247, 244, 0.86);
 
-        --ink-primary: #141517;
-        --ink-secondary: #5C5A55;
-        --ink-muted: #7B7871;
+        --ink-primary: #111317;
+        --ink-secondary: #52514C;
+        --ink-muted: #76736C;
 
         --accent-primary: #0F766E;
         --accent-hover: #0B5D57;
         --accent-tint: rgba(15, 118, 110, 0.08);
         --accent-border: rgba(15, 118, 110, 0.22);
 
-        --rule-hairline: rgba(20, 21, 23, 0.09);
-        --rule-strong: rgba(20, 21, 23, 0.16);
+        --rule-hairline: rgba(17, 19, 23, 0.09);
+        --rule-strong: rgba(17, 19, 23, 0.16);
 
         --font-display: 'Instrument Serif', Georgia, 'Times New Roman', serif;
         --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
         --container-max: 1180px;
-        --gutter: clamp(1.25rem, 4vw, 3.5rem);
+        --gutter: clamp(1.25rem, 4vw, 3.25rem);
         --nav-height: 68px;
 
         --radius-sm: 10px;
         --radius-md: 16px;
-        --radius-lg: 24px;
+        --radius-lg: 22px;
         --radius-pill: 999px;
 
-        --shadow-pill: 0 8px 30px rgba(20, 21, 23, 0.07), 0 1px 2px rgba(20, 21, 23, 0.04);
-        --shadow-card: 0 2px 12px rgba(20, 21, 23, 0.03);
+        --shadow-pill: 0 8px 30px rgba(17, 19, 23, 0.07), 0 1px 2px rgba(17, 19, 23, 0.04);
+        --shadow-card: 0 2px 10px rgba(17, 19, 23, 0.035);
+        --shadow-hover: 0 14px 36px rgba(17, 19, 23, 0.08), 0 2px 6px rgba(17, 19, 23, 0.04);
       }
 
       *,
@@ -204,8 +207,25 @@
 
       /* Hero */
       .hero {
+        position: relative;
+        overflow: hidden;
         padding: clamp(4.2rem, 8vw, 6.2rem) 0 3.5rem;
         text-align: center;
+      }
+
+      .hero-canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 0;
+        opacity: 0.88;
+      }
+
+      .hero > .container {
+        position: relative;
+        z-index: 1;
       }
 
       .pill {
@@ -562,7 +582,7 @@
     <header class="site-header">
       <div class="header-inner">
         <a class="brand-mark" href="/">
-          <img src="/harness-logo.png" alt="OpenHarness logo" />
+          <img src="/openharness-icon.png" alt="OpenHarness" />
           <span>OpenHarness</span>
           <span class="brand-sub">by Novalo</span>
         </a>
@@ -581,6 +601,7 @@
 
     <main>
       <section class="hero">
+        <canvas id="hero-canvas" class="hero-canvas" aria-hidden="true"></canvas>
         <div class="container">
           <div class="pill">
             <span class="pill-dot"></span>
@@ -968,5 +989,6 @@ Get-FileHash .\OpenHarness-Setup-windows-x64.exe -Algorithm SHA256</div>
         }
       })();
     </script>
+    <script type="module" src="/hero-lattice.js"></script>
   </body>
 </html>
