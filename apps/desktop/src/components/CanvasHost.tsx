@@ -355,7 +355,7 @@ export function CanvasHost({
                       setSteerDraft("");
                     }}
                   >
-                    Ask Braid to change this
+                    Ask OpenHarness to change this
                   </button>
                 )}
                 {onSelectCanvas && (
@@ -377,7 +377,7 @@ export function CanvasHost({
                   className="comment-steer-input"
                   value={steerDraft}
                   onChange={(e) => setSteerDraft(e.target.value)}
-                  placeholder={`Ask Braid to adjust "${surface.title}"…`}
+                  placeholder={`Ask OpenHarness to adjust "${surface.title}"…`}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && steerDraft.trim()) {
                       onCommentToSteer(surface, steerDraft.trim());

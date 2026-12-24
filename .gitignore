@@ -17,3 +17,4 @@ apps/desktop/resources/bin/harness-daemon*
 deploy/terraform/*.tfvars
 deploy/terraform/*.tfstate
 deploy/terraform/*.tfstate.*
+.wrangler/

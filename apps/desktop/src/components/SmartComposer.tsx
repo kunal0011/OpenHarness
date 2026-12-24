@@ -908,7 +908,7 @@ export function SmartComposer({
             onPromptDraftChange(val);
           }}
           onKeyDown={handleKeyDown}
-          placeholder="Ask Braid to build, fix, or explain…"
+          placeholder="Ask OpenHarness to build, fix, or explain…"
           aria-label="Prompt composer"
           role="combobox"
           aria-autocomplete="list"

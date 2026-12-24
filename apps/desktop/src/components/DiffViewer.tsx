@@ -397,9 +397,9 @@ export function DiffViewer({
                       setSteerHunkId(steerHunkId === hunk.id ? null : hunk.id);
                       setSteerDraft("");
                     }}
-                    title="Ask Braid to change this hunk"
+                    title="Ask OpenHarness to change this hunk"
                   >
-                    Ask Braid to change this
+                    Ask OpenHarness to change this
                   </button>
                 </div>
               </div>
@@ -411,7 +411,7 @@ export function DiffViewer({
                     className="comment-steer-input"
                     value={steerDraft}
                     onChange={(e) => setSteerDraft(e.target.value)}
-                    placeholder={`Ask Braid about ${activeDiff.path}:${hunk.newStart}…`}
+                    placeholder={`Ask OpenHarness about ${activeDiff.path}:${hunk.newStart}…`}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && steerDraft.trim()) {
                         onCommentToSteer?.(

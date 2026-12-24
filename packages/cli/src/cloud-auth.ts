@@ -77,7 +77,7 @@ export interface CloudAuthCommandDeps {
 }
 
 /**
- * Handles `aiharness login`, `aiharness logout`, and `aiharness whoami` for
+ * Handles `openharness login`, `openharness logout`, and `openharness whoami` for
  * Managed Novalo Cloud (`cloud.novalo.in`) and self-hosted Cloud Run gateways.
  */
 export async function runCloudAuthCommand(
@@ -92,8 +92,8 @@ export async function runCloudAuthCommand(
     const removed = clearCloudAuthConfig(filePath);
     deps.stdout.write(
       removed
-        ? "Signed out of AIHarness Cloud (credentials removed).\n"
-        : "Not currently signed in to AIHarness Cloud.\n",
+        ? "Signed out of OpenHarness Cloud (credentials removed).\n"
+        : "Not currently signed in to OpenHarness Cloud.\n",
     );
     return 0;
   }
@@ -119,7 +119,7 @@ export async function runCloudAuthCommand(
         email = arg.slice("--email=".length).trim();
       } else if (arg === "--help" || arg === "-h") {
         deps.stdout.write(
-          "Usage: aiharness login [--gateway https://cloud.novalo.in] --token <jwt-or-bearer>\n",
+          "Usage: openharness login [--gateway https://cloud.novalo.in] --token <jwt-or-bearer>\n",
         );
         return 0;
       }
@@ -128,7 +128,7 @@ export async function runCloudAuthCommand(
     if (!token) {
       deps.stderr.write(
         `To sign in via browser, visit ${gatewayUrl.replace(/\/+$/, "")}/auth/cli and pass the issued token with:\n` +
-          `  aiharness login --gateway ${gatewayUrl.replace(/\/+$/, "")} --token <TOKEN>\n`,
+          `  openharness login --gateway ${gatewayUrl.replace(/\/+$/, "")} --token <TOKEN>\n`,
       );
       return 1;
     }

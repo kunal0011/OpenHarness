@@ -1,4 +1,4 @@
-# AIHarness Agent Instructions
+# OpenHarness Agent Instructions
 
 Multi-channel autonomous agent harness (`packages/*`, `apps/desktop`, `apps/web`, `apps/envd`, `deploy/budget-guard`).
 

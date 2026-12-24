@@ -27,7 +27,7 @@ export function HarnessLogo({
         src={src}
         width={size}
         height={size}
-        alt="Braid"
+        alt="OpenHarness"
         className={`harness-logo-img ${className}`.trim()}
         draggable={false}
       />

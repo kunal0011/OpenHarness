@@ -544,7 +544,7 @@ export function useDaemonConnection(opts: UseDaemonConnectionOptions) {
             if (!isActive && cur.settingsRef.current.enableNotifications) {
               cur.pushToast("Background thread completed", { tone: "success" });
               void getElectronDesktopBridge()?.showNotification?.({
-                title: "Braid thread completed",
+                title: "OpenHarness thread completed",
                 body: `Session ${ev.sessionId} finished its turn.`,
                 sessionId: ev.sessionId,
               });

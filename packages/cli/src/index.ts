@@ -157,7 +157,7 @@ export {
   type DiscoverDaemonResult,
 } from "./daemon-discovery";
 
-const CLI_VERSION = "0.2.0";
+const CLI_VERSION = "0.4.0";
 const DEFAULT_MODEL = "anthropic/claude-sonnet-4-6";
 
 function hasConfiguredCloudProviderEnv(
@@ -545,7 +545,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 
 export function formatHelpText(): string {
   return [
-    `harness v${CLI_VERSION} — Universal Multi-Channel Agent Harness`,
+    `OpenHarness v${CLI_VERSION} — Universal Multi-Channel Agent Harness`,
     "",
     "Usage:",
     "  harness [options]                  Start interactive Ink TUI",

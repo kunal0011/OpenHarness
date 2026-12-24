@@ -457,7 +457,7 @@ describe("Interleaved TurnBlock, CommandCard ANSI, TasksDrawer, Onboarding & Key
         onDismiss: () => {},
       }),
     );
-    expect(onboardHtml).toContain("Set up Braid Desktop");
+    expect(onboardHtml).toContain("Set up OpenHarness Desktop");
     expect(onboardHtml).toContain("Test Connection");
 
     const resolved = resolveKeybindings({

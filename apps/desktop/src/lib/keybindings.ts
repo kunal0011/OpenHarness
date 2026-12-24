@@ -87,7 +87,7 @@ export const DEFAULT_KEYBINDINGS: Record<KeybindingCommandId, KeybindingDefiniti
     id: "open_settings",
     label: "Settings",
     chord: "Mod+,",
-    description: "Open Braid Settings",
+    description: "Open OpenHarness Settings",
   },
   cycle_access_mode: {
     id: "cycle_access_mode",

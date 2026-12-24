@@ -170,7 +170,7 @@ export function CommandPalette({
       }}
     >
       <div className="cmdk-surface">
-        <Command label="Braid Command Palette">
+        <Command label="OpenHarness Command Palette">
           <Command.Input
             autoFocus
             className="cmdk-input"

@@ -73,14 +73,14 @@ export function OnboardingModal({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Welcome to Braid"
+      aria-label="Welcome to OpenHarness"
     >
       <div className="modal-card onboarding-modal-card">
         <div className="onboarding-head">
           <div className="onboarding-brand">
             <HarnessLogo size={24} variant="app" />
             <div>
-              <h2 className="type-title">Set up Braid Desktop</h2>
+              <h2 className="type-title">Set up OpenHarness Desktop</h2>
               <p className="type-meta">
                 Choose a workspace and connect at least one local or cloud model provider.
               </p>

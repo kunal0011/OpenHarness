@@ -384,7 +384,7 @@ export function SettingsView({
                 <div className="setting-copy">
                   <div className="setting-label">Global Quick-Summon Hotkey</div>
                   <div className="setting-desc">
-                    System-wide shortcut to summon or focus Braid Desktop.
+                    System-wide shortcut to summon or focus OpenHarness Desktop.
                   </div>
                 </div>
                 <div className="setting-inline-input">
